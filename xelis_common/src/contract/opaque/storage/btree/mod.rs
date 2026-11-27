@@ -1,7 +1,6 @@
 use std::{
     cmp::Ordering,
     collections::hash_map::Entry,
-    hash::{Hash as StdHash, Hasher},
     pin::Pin,
     future::Future,
 };
@@ -44,15 +43,16 @@ pub(super) const PREFIX: &[u8] = b"\x00btree:";
 const ERR_MISSING_NODE: &str = "missing node";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Opaque)]
-#[opaque(hash, eq)]
+#[opaque(
+    hash_cost = self.namespace.len() as u64 * 2,
+    eq_cost = self.namespace.len() as u64,
+)]
 pub struct OpaqueBTreeStore {
     namespace: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Opaque)]
 #[opaque(
-    hash,
-    eq,
     children = self.cached_value.iter(),
     deep_clone = Self {
         cached_value: self.cached_value.as_ref().map(OwnedValue::clone),
@@ -70,30 +70,6 @@ pub struct OpaqueBTreeCursor {
     // without advancing. This is used after deletion to return the
     // element that moved into the current slot.
     skip_next_step: bool,
-}
-
-// Runtime-only, cannot be persisted
-
-impl PartialEq for OpaqueBTreeCursor {
-    fn eq(&self, other: &Self) -> bool {
-        self.contract == other.contract
-            && self.namespace == other.namespace
-            && self.current_node == other.current_node
-            && self.ascending == other.ascending
-            && self.skip_next_step == other.skip_next_step
-    }
-}
-
-impl Eq for OpaqueBTreeCursor {}
-
-impl StdHash for OpaqueBTreeCursor {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.contract.hash(state);
-        self.namespace.hash(state);
-        self.current_node.hash(state);
-        self.ascending.hash(state);
-        self.skip_next_step.hash(state);
-    }
 }
 
 #[derive(Debug, Clone)]

@@ -38,8 +38,8 @@ use crate::{
 pub use btree::*;
 pub use read_only::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Opaque)]
-#[opaque(hash, eq)]
+#[derive(Debug, Clone, Opaque)]
+#[opaque(name = "Storage")]
 pub struct OpaqueStorage;
 
 // Maximum size of a value in the storage

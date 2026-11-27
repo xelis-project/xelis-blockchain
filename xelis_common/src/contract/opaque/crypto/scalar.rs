@@ -18,6 +18,7 @@ use xelis_vm::{
 
 use crate::{
     contract::{
+        HASH_32_BYTES_GAS,
         ModuleMetadata,
         ContractMetadata,
         OpaqueRistrettoPoint,
@@ -31,7 +32,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Opaque)]
-#[opaque(name = "Scalar", json, serializable, hash, eq)]
+#[opaque(name = "Scalar", json, serializable, hash_cost = HASH_32_BYTES_GAS, eq_cost = 100)]
 pub struct OpaqueScalar(pub Scalar);
 
 impl DynSerializable for OpaqueScalar {

@@ -14,6 +14,8 @@ use xelis_vm::{
 };
 use crate::{
     contract::{
+        HASH_32_BYTES_GAS,
+        EQ_32_BYTES_GAS,
         vm::ContractCaller,
         ChainState,
         ContractMetadata,
@@ -25,7 +27,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Opaque)]
-#[opaque(hash, eq)]
+#[opaque(hash_cost = HASH_32_BYTES_GAS, eq_cost = EQ_32_BYTES_GAS)]
 pub struct OpaqueTransaction {
     pub hash: Hash,
     pub inner: Arc<Transaction>

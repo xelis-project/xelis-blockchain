@@ -26,11 +26,11 @@ use std::{
 };
 use matriochka::{Error, OptionExt, ResultExt};
 use curve25519_dalek::Scalar;
-use indexmap::IndexMap;
 use log::{debug, log};
 use silex_builder::{EnvironmentBuilder, xstd::*};
 use xelis_vm::{
     RuntimeValue,
+    RuntimeMap,
     Heap,
     PrimitiveInteger,
     VMContext,
@@ -2879,14 +2879,14 @@ fn get_deposit_for_asset(_: FnInstance, params: FnParams<'_>, metadata: &ModuleM
     Ok(SysCallResult::Return(value.into()))
 }
 
-fn get_deposits(_: FnInstance, _: FnParams<'_>, metadata: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
-    let mut map = IndexMap::new();
+fn get_deposits(_: FnInstance, _: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let mut map = RuntimeMap::new();
 
     for (asset, deposit) in metadata.metadata.deposits.iter() {
         if let ContractDeposit::Public(amount) = deposit {
-            let key = OwnedValue::Opaque(asset.clone().into()).into();
+            let key = OwnedValue::Opaque(asset.clone().into());
             let value = heap.insert(Primitive::Integer(PrimitiveInteger::U64(*amount)).into());
-            map.insert(key, value);
+            map.insert(key, value, context.gas_meter())?;
         }
     }
 

@@ -43,6 +43,8 @@ use crate::{
         ContractProvider,
         ContractMetadata,
         ModuleMetadata,
+        EQ_32_BYTES_GAS,
+        HASH_32_BYTES_GAS,
         Source,
         MAX_VALUE_SIZE,
     },
@@ -181,22 +183,54 @@ impl Serializer for ScheduledExecution {
 }
 
 #[derive(Debug, Clone, Opaque)]
-#[opaque(hash, eq)]
+#[opaque(hash_cost = HASH_32_BYTES_GAS, eq_cost = EQ_32_BYTES_GAS)]
 pub struct OpaqueScheduledExecution {
     kind: ScheduledExecutionKind,
     hash: Hash,
 }
 
+impl hash::Hash for OpaqueScheduledExecution {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
 impl PartialEq for OpaqueScheduledExecution {
-    fn eq(&self, _: &Self) -> bool {
-        false
+    fn eq(&self, other: &Self) -> bool {
+        // Registration and lookup both identify the execution by this hash.
+        self.hash == other.hash
     }
 }
 
 impl Eq for OpaqueScheduledExecution {}
 
-impl hash::Hash for OpaqueScheduledExecution {
-    fn hash<H: hash::Hasher>(&self, _: &mut H) {}
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, hash::{BuildHasher, RandomState}};
+
+    use super::*;
+
+    #[test]
+    fn opaque_scheduled_execution_uses_execution_hash_as_identity() {
+        let executor = Hash::zero();
+        let at_topoheight = |execution_topoheight, registration_topoheight| {
+            let kind = ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight };
+            OpaqueScheduledExecution { kind, hash: kind.get_hash(&executor) }
+        };
+        let registered = at_topoheight(10, 1);
+        let lookup = at_topoheight(10, 2);
+        let different = at_topoheight(11, 1);
+        let block_end = ScheduledExecutionKind::BlockEnd;
+        let block_end = OpaqueScheduledExecution { kind: block_end, hash: block_end.get_hash(&executor) };
+
+        let mut executions = HashSet::from([registered.clone()]);
+        assert_eq!(registered, lookup);
+        let hasher = RandomState::new();
+        assert_eq!(hasher.hash_one(&registered), hasher.hash_one(&registered.hash));
+        assert!(executions.contains(&lookup));
+        assert!(executions.insert(different));
+        assert!(executions.insert(block_end));
+    }
 }
 
 async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
@@ -445,7 +479,7 @@ pub fn scheduled_execution_get_pending<'a, 'ty, 'r>(
 
     if state.executions.contains_key(&hash) {
         Ok(SysCallResult::Return(OpaqueScheduledExecution {
-            hash: hash,
+            hash,
             kind,
         }.into()))
     } else {

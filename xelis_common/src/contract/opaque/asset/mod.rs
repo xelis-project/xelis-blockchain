@@ -17,6 +17,8 @@ use xelis_vm::{
 };
 use crate::{
     contract::{
+        HASH_32_BYTES_GAS,
+        EQ_32_BYTES_GAS,
         from_context,
         get_asset_changes_for_hash,
         get_asset_changes_for_hash_mut,
@@ -36,7 +38,7 @@ pub use manager::*;
 // It only holds the asset hash because the AssetData
 // may be updated at any time in the chain state
 #[derive(Clone, Debug, Opaque)]
-#[opaque(name = "Asset", hash, eq)]
+#[opaque(name = "Asset", hash_cost = HASH_32_BYTES_GAS, eq_cost = EQ_32_BYTES_GAS)]
 pub struct OpaqueAsset {
     pub hash: Hash
 }

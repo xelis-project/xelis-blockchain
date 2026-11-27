@@ -25,8 +25,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Opaque)]
-#[opaque(hash, eq)]
+#[derive(Clone, Debug, PartialEq, Opaque)]
 pub struct OpaqueRandom;
 
 fn random_fill_buffer(random: Option<&mut DeterministicRandom>, buffer: &mut [u8]) -> Result<(), Error> {

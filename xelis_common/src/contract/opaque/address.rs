@@ -79,6 +79,10 @@ pub fn address_from_string(_: FnInstance, params: FnParams<'_>, _: &ModuleMetada
     let address = Address::from_string(string)
         .map_err(|_| EnvironmentError::InvalidParameter)?;
 
+    if !address.is_normal() {
+        return Err(EnvironmentError::InvalidParameter);
+    }
+
     Ok(SysCallResult::Return(RuntimeValue::Opaque(address.into()).into()))
 }
 
@@ -89,6 +93,10 @@ pub fn address_from_bytes(_: FnInstance, params: FnParams<'_>, _: &ModuleMetadat
 
     let address = Address::from_bytes(&bytes)
         .map_err(|_| EnvironmentError::InvalidParameter)?;
+
+    if !address.is_normal() {
+        return Err(EnvironmentError::InvalidParameter);
+    }
 
     Ok(SysCallResult::Return(RuntimeValue::Opaque(address.into()).into()))
 }

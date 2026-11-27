@@ -97,7 +97,7 @@ async fn repeated_loads_share_legacy_children_but_not_root_shape() {
 
 static WAIT_ENTERED: AtomicBool = AtomicBool::new(false);
 
-fn resume(_: NativeState, _: &mut NativeScope<'_, ContractMetadata>) -> Result<(), EnvironmentError> { Ok(()) }
+fn resume(_: NativeState, _: &mut NativeScope<'_, ContractMetadata>, _: &mut VMContext) -> Result<(), EnvironmentError> { Ok(()) }
 
 fn wait(scope: &mut NativeScope<'_, ContractMetadata>, _: &ModuleMetadata<'_>, _: &mut VMContext) -> Result<(), EnvironmentError> {
     WAIT_ENTERED.store(true, Ordering::SeqCst);

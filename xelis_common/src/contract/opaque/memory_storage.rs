@@ -25,8 +25,8 @@ use crate::{
 };
 
 // Shareable data across invoke call on the same Contract in the same Block
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Opaque)]
-#[opaque(hash, eq)]
+#[derive(Debug, Clone, Opaque)]
+#[opaque(name = "MemoryStorage")]
 pub struct OpaqueMemoryStorage {
     // is the storage shared across the TXs from same contract?
     shared: bool,

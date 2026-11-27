@@ -15,11 +15,13 @@ use crate::contract::{
     ContractMetadata,
     ModuleMetadata,
     state_from_context,
+    EQ_32_BYTES_GAS,
+    HASH_32_BYTES_GAS,
 };
 use super::OpaqueTransaction;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Opaque)]
-#[opaque(hash, eq)]
+#[opaque(name = "Block", hash_cost = HASH_32_BYTES_GAS, eq_cost = EQ_32_BYTES_GAS)]
 pub struct OpaqueBlock;
 
 pub fn block_current(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {

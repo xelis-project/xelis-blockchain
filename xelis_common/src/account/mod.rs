@@ -9,7 +9,8 @@ use std::{
 use schemars::JsonSchema;
 use serde::{Serialize, Deserialize};
 use crate::{
-        crypto::elgamal::{
+    contract::{POINT_COMPRESSION_GAS_COST, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS},
+    crypto::elgamal::{
         Ciphertext,
         CompressedCiphertext,
         DecompressionError,
@@ -31,7 +32,12 @@ pub use nonce::{VersionedNonce, Nonce};
 
 // Represents a Ciphertext that can be lazily decompressed and compressed
 #[derive(Clone, Debug, JsonSchema, Opaque)]
-#[opaque(name = "Ciphertext", json, display, serializable, hash, eq)]
+#[opaque(
+    name = "Ciphertext",
+    json, display, serializable,
+    hash_cost = (2 * HASH_32_BYTES_GAS) + self.compression_gas(),
+    eq_cost = (2 * EQ_32_BYTES_GAS) + self.compression_gas()
+)]
 pub enum CiphertextCache {
     Compressed(CompressedCiphertext),
     #[schemars(skip)]
@@ -39,6 +45,14 @@ pub enum CiphertextCache {
 }
 
 impl CiphertextCache {
+    fn compression_gas(&self) -> u64 {
+        if matches!(self, Self::Decompressed(None, _)) {
+            2 * POINT_COMPRESSION_GAS_COST
+        } else {
+            0
+        }
+    }
+
     pub fn computable(&mut self) -> Result<&mut Ciphertext, DecompressionError> {
         Ok(match self {
             Self::Compressed(c) => {

@@ -11,11 +11,8 @@ mod contract;
 use bulletproofs::RangeProof;
 use curve25519_dalek::{ristretto::CompressedRistretto, Scalar};
 use log::debug;
-use std::fmt::{Formatter, Result as FmtResult};
-use serde_json::Value;
-use matriochka::ResultExt;
 use silex_types::register_opaque_json;
-use xelis_vm::{Opaque, OpaqueValue, OpaqueWrapper, ValueError, tid, traits::{DynEq, DynHash, DynSerializable, JSONHelper, JSON_REGISTRY}};
+use xelis_vm::{OpaqueWrapper, ValueError, tid, traits::JSON_REGISTRY};
 use crate::{
     account::CiphertextCache,
     block::Block,
@@ -40,6 +37,10 @@ pub use crypto::*;
 pub use memory_storage::*;
 pub use contract::*;
 
+// At 50 XEL/s and 10^8 gas/XEL, one nanosecond of work costs about five gas.
+pub(crate) const HASH_32_BYTES_GAS: u64 = 30;
+pub(crate) const EQ_32_BYTES_GAS: u64 = 15;
+
 // Unique IDs for opaque types serialization
 pub const HASH_OPAQUE_ID: u8 = 0;
 pub const ADDRESS_OPAQUE_ID: u8 = 1;
@@ -53,50 +54,6 @@ pub const OWNERSHIP_PROOF_OPAQUE_ID: u8 = 8;
 pub const BALANCE_PROOF_OPAQUE_ID: u8 = 9;
 pub const RISTRETTO_OPAQUE_ID: u8 = 10;
 pub const SCALAR_OPAQUE_ID: u8 = 11;
-
-impl Opaque for Address {
-    fn clone_box(&self) -> Box<dyn Opaque> {
-        Box::new(self.clone())
-    }
-
-}
-
-impl OpaqueValue for Address {
-    fn as_serializable(&self) -> Option<&dyn DynSerializable> {
-        Some(self)
-    }
-
-    fn as_hashable(&self) -> Option<&dyn DynHash> {
-        Some(self)
-    }
-
-    fn as_eq(&self) -> Option<&dyn DynEq> {
-        Some(self)
-    }
-
-    fn display(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(f, "Address({})", self)
-    }
-
-    fn validate(&self) -> Result<(), ValueError> {
-        // Only allow normal addresses
-        if !self.is_normal() {
-            return Err(ValueError::InvalidOpaqueTypeMismatch);
-        }
-
-        Ok(())
-    }
-}
-
-impl JSONHelper for Address {
-    fn serialize_json(&self) -> Result<Value, SerializationError> {
-        serde_json::to_value(self).context("serializing Address to JSON")
-    }
-
-    fn is_json_supported(&self) -> bool {
-        true
-    }
-}
 
 // Injectable context data
 tid!(ChainState<'_>);

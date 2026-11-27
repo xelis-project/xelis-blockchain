@@ -14,6 +14,8 @@ use xelis_vm::{
 use crate::{
     block::BlockVersion,
     contract::{
+        HASH_32_BYTES_GAS,
+        EQ_32_BYTES_GAS,
         from_context,
         get_cache_for_contract,
         get_optional_cache_for_contract,
@@ -27,7 +29,7 @@ use crate::{
 use super::check_storage_key;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Opaque)]
-#[opaque(hash, eq)]
+#[opaque(hash_cost = HASH_32_BYTES_GAS, eq_cost = EQ_32_BYTES_GAS)]
 pub struct OpaqueReadOnlyStorage(Hash);
 
 pub async fn read_only_storage<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, parameters: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {

@@ -1,4 +1,4 @@
-use xelis_vm::DynType;
+use xelis_vm::{Opaque, ValueError};
 use std::{
     fmt::{Display, Formatter},
     hash::{Hash, Hasher},
@@ -43,9 +43,16 @@ pub enum AddressType {
 
 /// A XELIS address represented as a Bech32 encoded string.
 /// It contains a public key and an address type (normal or data).
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Opaque)]
 #[schemars(with = "String")]
-#[derive(DynType)]
+#[opaque(
+    name = "Address",
+    eq,
+    hash,
+    serializable,
+    json,
+    validate = self.is_normal().then_some(()).ok_or(ValueError::InvalidOpaqueTypeMismatch),
+)]
 pub struct Address {
     mainnet: bool,
     addr_type: AddressType,

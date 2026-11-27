@@ -12,6 +12,7 @@ use serde::{
 use sha3::{Digest, Sha3_512};
 use crate::{
     crypto::proofs::H,
+    contract::{HASH_32_BYTES_GAS, EQ_32_BYTES_GAS},
     serializer::{
         Error as SerializationError,
         Readable,
@@ -27,10 +28,9 @@ use super::{PublicKey, SCALAR_SIZE};
 pub const SIGNATURE_SIZE: usize = SCALAR_SIZE * 2;
 
 /// An ElGamal signature consisting of two Scalars (s and e)
-#[derive(Clone, Debug, Eq, PartialEq, Hash, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, JsonSchema, Opaque)]
 #[schemars(with = "String")]
-#[derive(Opaque)]
-#[opaque(json, serializable, hash, eq)]
+#[opaque(name = "Signature", json, serializable, hash_cost = HASH_32_BYTES_GAS * 2, eq_cost = EQ_32_BYTES_GAS * 2)]
 pub struct Signature {
     s: Scalar,
     e: Scalar,

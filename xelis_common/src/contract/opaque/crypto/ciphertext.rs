@@ -294,6 +294,10 @@ mod tests {
         hash::Hasher,
     };
 
+    use crate::contract::POINT_COMPRESSION_GAS_COST;
+    use silex_types::GasMeter;
+    use xelis_vm::{GasMapKey, OpaqueValue, OwnedValue};
+
     use super::*;
 
     fn opaque_hash(value: &CiphertextCache) -> u64 {
@@ -310,5 +314,32 @@ mod tests {
 
         assert_eq!(opaque_hash(&first), opaque_hash(&second));
         assert_ne!(opaque_hash(&first), opaque_hash(&third));
+    }
+
+    #[test]
+    fn ciphertext_opaque_costs_include_uncached_compression() {
+        let compressed = CiphertextCache::Compressed(CompressedCiphertext::zero());
+        let uncached = CiphertextCache::Decompressed(None, Ciphertext::zero());
+        let cached = CiphertextCache::Decompressed(Some(CompressedCiphertext::zero()), Ciphertext::zero());
+
+        for value in [&compressed, &cached] {
+            let mut gas = GasMeter::new(1_000);
+            value.pre_hash_cost(&mut gas).unwrap();
+            assert_eq!(gas.used(), 50);
+            value.pre_eq_cost(&mut gas).unwrap();
+            assert_eq!(gas.used(), 80);
+        }
+
+        let mut gas = GasMeter::new(100_000);
+        uncached.pre_hash_cost(&mut gas).unwrap();
+        assert_eq!(gas.used(), 50 + 2 * POINT_COMPRESSION_GAS_COST);
+        assert!(uncached.pre_hash_cost(&mut GasMeter::new(1_000)).is_err());
+
+        let compressed = OwnedValue::Opaque(compressed.into());
+        let uncached = OwnedValue::Opaque(uncached.into());
+        assert!(compressed.equals(&compressed.clone(), &mut GasMeter::new(1_000)).unwrap());
+        assert!(compressed.equals(&uncached, &mut GasMeter::new(1_000)).is_err());
+        assert!(uncached.equals(&compressed, &mut GasMeter::new(1_000)).is_err());
+        assert!(uncached.equals(&compressed, &mut GasMeter::new(100_000)).unwrap());
     }
 }

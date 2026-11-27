@@ -19,7 +19,7 @@ use xelis_vm::{
 };
 
 use crate::{
-    contract::{ModuleMetadata, ContractMetadata, OpaqueScalar, RISTRETTO_OPAQUE_ID},
+    contract::{ModuleMetadata, ContractMetadata, OpaqueScalar, RISTRETTO_OPAQUE_ID, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS},
     crypto::{elgamal::RISTRETTO_COMPRESSED_SIZE, proofs::G},
     serializer::{
         Error as SerializationError,
@@ -30,8 +30,14 @@ use crate::{
 
 pub const POINT_COMPRESSION_GAS_COST: u64 = 21_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Opaque)]
-#[opaque(name = "RistrettoPoint", json, serializable, hash, eq)]
+#[derive(Debug, Clone, Opaque)]
+#[opaque(
+    name = "RistrettoPoint",
+    json,
+    serializable,
+    hash_cost = HASH_32_BYTES_GAS + self.compression_gas(),
+    eq_cost = EQ_32_BYTES_GAS + self.compression_gas()
+)]
 pub enum OpaqueRistrettoPoint {
     /// Compressed representation of a Ristretto point
     Compressed(CompressedRistretto),
@@ -46,9 +52,25 @@ impl hash::Hash for OpaqueRistrettoPoint {
     }
 }
 
+impl PartialEq for OpaqueRistrettoPoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.compressed() == other.compressed()
+    }
+}
+
+impl Eq for OpaqueRistrettoPoint {}
+
 impl OpaqueRistrettoPoint {
+    fn compression_gas(&self) -> u64 {
+        if self.is_compressed() {
+            0
+        } else {
+            POINT_COMPRESSION_GAS_COST
+        }
+    }
+
     pub fn is_compressed(&self) -> bool {
-        matches!(self, OpaqueRistrettoPoint::Compressed(_))
+        matches!(self, OpaqueRistrettoPoint::Compressed(_) | OpaqueRistrettoPoint::Decompressed(Some(_), _))
     }
 
     pub fn is_decompressed(&self) -> bool {
