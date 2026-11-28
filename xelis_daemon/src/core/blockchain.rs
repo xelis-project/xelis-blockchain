@@ -6,6 +6,7 @@ use linked_hash_table::LinkedHashSet;
 use indexmap::{IndexMap, IndexSet};
 use metrics::{counter, gauge, histogram};
 use serde_json::{Value, json};
+use strum::VariantArray;
 use xelis_common::{
     api::{
         daemon::{
@@ -257,8 +258,9 @@ impl<S: Storage> Blockchain<S> {
         config.validate(network)?;
 
         let on_disk = storage.has_blocks().await?;
-        let environments = ContractVersion::variants()
-            .into_iter()
+        let environments = ContractVersion::VARIANTS
+            .iter()
+            .copied()
             .map(|version| (version, Arc::new(build_environment::<S>(version).build())))
             .collect();
 
