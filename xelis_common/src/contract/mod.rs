@@ -2886,7 +2886,7 @@ fn get_deposits(_: FnInstance, _: FnParams<'_>, metadata: &ModuleMetadata<'_>, c
         if let ContractDeposit::Public(amount) = deposit {
             let key = OwnedValue::Opaque(asset.clone().into());
             let value = heap.insert(Primitive::Integer(PrimitiveInteger::U64(*amount)).into());
-            map.insert(key, value, context.gas_meter())?;
+            map.insert(key, value, context)?;
         }
     }
 

@@ -8,6 +8,7 @@ use std::{
 use crate::{
     api::{DataElement, ValueType, DataValue},
     config::{PREFIX_ADDRESS, TESTNET_PREFIX_ADDRESS},
+    contract::{v2_opaque_cost, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS},
     serializer::{
         DecodeError,
         Error as SerializationError,
@@ -47,8 +48,8 @@ pub enum AddressType {
 #[schemars(with = "String")]
 #[opaque(
     name = "Address",
-    eq,
-    hash,
+    eq_cost = v2_opaque_cost(context, EQ_32_BYTES_GAS),
+    hash_cost = v2_opaque_cost(context, HASH_32_BYTES_GAS),
     serializable,
     json,
     validate = self.is_normal().then_some(()).ok_or(ValueError::InvalidOpaqueTypeMismatch),
@@ -311,9 +312,33 @@ impl Display for Address {
 
 #[cfg(test)]
 mod tests {
+    use crate::contract::{ContractVersion, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS};
     use crate::crypto::{KeyPair, NORMAL_ADDRESS_LEN};
+    use xelis_vm::{OpaqueValue, VMContext};
 
     use super::{Address, AddressType};
+
+    #[test]
+    fn address_opaque_costs_are_charged_only_in_v2() {
+        let (pub_key, _) = KeyPair::new().split();
+        let address = Address::new(false, AddressType::Normal, pub_key.compress());
+        for (version, hash_cost, eq_cost) in [
+            (None, 0, 0),
+            (Some(ContractVersion::V0), 0, 0),
+            (Some(ContractVersion::V1), 0, 0),
+            (Some(ContractVersion::V2), HASH_32_BYTES_GAS, EQ_32_BYTES_GAS),
+        ] {
+            let mut context = VMContext::with_gas_limit(1_000);
+            if let Some(version) = version {
+                context.insert(version);
+            }
+
+            address.pre_hash_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), hash_cost);
+            address.pre_eq_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), hash_cost + eq_cost);
+        }
+    }
 
     #[test]
     fn test_serde() {

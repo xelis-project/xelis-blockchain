@@ -12,7 +12,7 @@ use bulletproofs::RangeProof;
 use curve25519_dalek::{ristretto::CompressedRistretto, Scalar};
 use log::debug;
 use silex_types::register_opaque_json;
-use xelis_vm::{OpaqueWrapper, ValueError, tid, traits::JSON_REGISTRY};
+use xelis_vm::{OpaqueWrapper, ValueError, VMContext, tid, traits::JSON_REGISTRY};
 use crate::{
     account::CiphertextCache,
     block::Block,
@@ -25,7 +25,7 @@ use crate::{
     serializer::{Error as SerializationError, *},
     transaction::Transaction
 };
-use super::ChainState;
+use super::{ChainState, ContractVersion};
 
 pub use transaction::*;
 pub use random::*;
@@ -40,6 +40,14 @@ pub use contract::*;
 // At 50 XEL/s and 10^8 gas/XEL, one nanosecond of work costs about five gas.
 pub(crate) const HASH_32_BYTES_GAS: u64 = 30;
 pub(crate) const EQ_32_BYTES_GAS: u64 = 15;
+
+pub(crate) fn v2_opaque_cost(context: &VMContext, cost: u64) -> u64 {
+    if context.get::<ContractVersion>() >= Some(&ContractVersion::V2) {
+        cost
+    } else {
+        0
+    }
+}
 
 // Unique IDs for opaque types serialization
 pub const HASH_OPAQUE_ID: u8 = 0;

@@ -11,7 +11,7 @@ use thiserror::Error;
 use curve25519_dalek::Scalar;
 use log::{debug, log, trace, warn};
 use indexmap::IndexMap;
-use xelis_vm::{ModuleMetadata, Reference, VM, VMError, OwnedValue};
+use xelis_vm::{ModuleMetadata, Reference, VM, VMError, OwnedValue, EnvironmentError};
 
 use crate::{
     block::BlockVersion,
@@ -225,6 +225,7 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
 
     let mut original_storage = HashMap::new();
     let mut vm = VM::default();
+    vm.context_mut().insert(contract_environment.version);
 
     // Insert the module to load
     let metadata = ContractMetadata {
@@ -308,7 +309,7 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
                                     Ok(()) => ExitValue::Payload(res),
                                     Err(e) => {
                                         log!(log_level, "Invoke contract {} cannot pay payload gas cost: {:#}", contract, e);
-                                        ExitValue::Error(e.into())
+                                        ExitValue::Error(EnvironmentError::from(e).into())
                                     }
                                 }
                             }

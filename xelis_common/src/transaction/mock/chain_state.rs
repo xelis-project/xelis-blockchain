@@ -11,6 +11,7 @@ use curve25519_dalek::{ristretto::CompressedRistretto, traits::Identity};
 use indexmap::{IndexMap, IndexSet};
 use log::{Level, warn};
 use silex_builder::EnvironmentBuilder;
+use strum::VariantArray;
 use xelis_vm::{Environment, Module};
 
 use super::MockStorageProvider;
@@ -100,8 +101,9 @@ impl MockChainState {
         );
 
         let env_builders: HashMap<ContractVersion, Arc<EnvironmentBuilder<ContractMetadata>>> =
-            ContractVersion::variants()
-                .into_iter()
+            ContractVersion::VARIANTS
+                .iter()
+                .copied()
                 .map(|version| {
                     let env = build_environment::<MockStorageProvider>(version);
                     (version, Arc::new(env))

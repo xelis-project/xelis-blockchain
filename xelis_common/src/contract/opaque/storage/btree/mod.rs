@@ -120,7 +120,7 @@ impl StorageUsage {
         let total_cost = cost.checked_add(self.extra_gas)
             .ok_or(EnvironmentError::GasOverflow)?;
 
-        context.increase_gas_usage(total_cost)
+        context.increase_gas_usage(total_cost).map_err(EnvironmentError::from)
     }
 }
 

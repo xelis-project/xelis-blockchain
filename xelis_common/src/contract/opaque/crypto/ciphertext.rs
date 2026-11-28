@@ -294,8 +294,7 @@ mod tests {
         hash::Hasher,
     };
 
-    use crate::contract::POINT_COMPRESSION_GAS_COST;
-    use silex_types::GasMeter;
+    use crate::contract::{EQ_32_BYTES_GAS, HASH_32_BYTES_GAS, POINT_COMPRESSION_GAS_COST};
     use xelis_vm::{GasMapKey, OpaqueValue, OwnedValue};
 
     use super::*;
@@ -323,23 +322,23 @@ mod tests {
         let cached = CiphertextCache::Decompressed(Some(CompressedCiphertext::zero()), Ciphertext::zero());
 
         for value in [&compressed, &cached] {
-            let mut gas = GasMeter::new(1_000);
-            value.pre_hash_cost(&mut gas).unwrap();
-            assert_eq!(gas.used(), 50);
-            value.pre_eq_cost(&mut gas).unwrap();
-            assert_eq!(gas.used(), 80);
+            let mut context = VMContext::with_gas_limit(1_000);
+            value.pre_hash_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), 2 * HASH_32_BYTES_GAS);
+            value.pre_eq_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), 2 * (HASH_32_BYTES_GAS + EQ_32_BYTES_GAS));
         }
 
-        let mut gas = GasMeter::new(100_000);
-        uncached.pre_hash_cost(&mut gas).unwrap();
-        assert_eq!(gas.used(), 50 + 2 * POINT_COMPRESSION_GAS_COST);
-        assert!(uncached.pre_hash_cost(&mut GasMeter::new(1_000)).is_err());
+        let mut context = VMContext::with_gas_limit(100_000);
+        uncached.pre_hash_cost(&mut context).unwrap();
+        assert_eq!(context.current_gas_usage(), 2 * (HASH_32_BYTES_GAS + POINT_COMPRESSION_GAS_COST));
+        assert!(uncached.pre_hash_cost(&mut VMContext::with_gas_limit(1_000)).is_err());
 
         let compressed = OwnedValue::Opaque(compressed.into());
         let uncached = OwnedValue::Opaque(uncached.into());
-        assert!(compressed.equals(&compressed.clone(), &mut GasMeter::new(1_000)).unwrap());
-        assert!(compressed.equals(&uncached, &mut GasMeter::new(1_000)).is_err());
-        assert!(uncached.equals(&compressed, &mut GasMeter::new(1_000)).is_err());
-        assert!(uncached.equals(&compressed, &mut GasMeter::new(100_000)).unwrap());
+        assert!(compressed.equals(&compressed.clone(), &mut VMContext::with_gas_limit(1_000)).unwrap());
+        assert!(compressed.equals(&uncached, &mut VMContext::with_gas_limit(1_000)).is_err());
+        assert!(uncached.equals(&compressed, &mut VMContext::with_gas_limit(1_000)).is_err());
+        assert!(uncached.equals(&compressed, &mut VMContext::with_gas_limit(100_000)).unwrap());
     }
 }
