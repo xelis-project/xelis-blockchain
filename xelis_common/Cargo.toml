@@ -93,6 +93,8 @@ silex-parser = { workspace = true }
 silex-lexer = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
+# Mock WebSocket server for the RPC client tests
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [features]
 tokio = ["dep:tokio", "dep:tokio_with_wasm", "dep:futures", "dep:pin-project-lite"]

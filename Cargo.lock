@@ -3597,7 +3597,7 @@ dependencies = [
 [[package]]
 name = "silex-assembler"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "log",
  "silex-bytecode",
@@ -3608,7 +3608,7 @@ dependencies = [
 [[package]]
 name = "silex-ast"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "indexmap",
  "silex-types",
@@ -3617,7 +3617,7 @@ dependencies = [
 [[package]]
 name = "silex-builder"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "hex",
  "log",
@@ -3632,7 +3632,7 @@ dependencies = [
 [[package]]
 name = "silex-bytecode"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "hex",
  "indexmap",
@@ -3645,7 +3645,7 @@ dependencies = [
 [[package]]
 name = "silex-compiler"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "log",
  "silex-ast",
@@ -3658,7 +3658,7 @@ dependencies = [
 [[package]]
 name = "silex-environment"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "better_any",
  "futures",
@@ -3673,7 +3673,7 @@ dependencies = [
 [[package]]
 name = "silex-lexer"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "log",
  "silex-ast",
@@ -3684,7 +3684,7 @@ dependencies = [
 [[package]]
 name = "silex-parser"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "indexmap",
  "log",
@@ -3700,7 +3700,7 @@ dependencies = [
 [[package]]
 name = "silex-types"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "hashbrown 0.17.1",
  "hex",
@@ -3719,7 +3719,7 @@ dependencies = [
 [[package]]
 name = "silex-types-macros"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -4961,7 +4961,7 @@ dependencies = [
 [[package]]
 name = "xelis-vm"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#3c59b5aa5a2d0c3e6b7753b4b80c167b6c1b7666"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
 dependencies = [
  "futures",
  "indexmap",
@@ -5030,6 +5030,7 @@ dependencies = [
  "strum",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.28.0",
  "tokio-tungstenite-wasm",
  "tokio_with_wasm",
  "web-time",
