@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Context;
 
 use futures::{SinkExt, StreamExt};
-use log::{debug, error};
+use log::{debug, error, warn};
 use serde_json::json;
 use tokio_tungstenite_wasm::{
     WebSocketStream,
@@ -17,7 +17,7 @@ use xelis_common::{
         select,
         spawn_task,
         time::sleep,
-        sync::{Mutex, mpsc},
+        sync::{broadcast::error::RecvError, Mutex, mpsc},
         task
     }
 };
@@ -44,10 +44,18 @@ pub struct ClientImpl {
 pub type Client = Arc<ClientImpl>;
 
 impl ClientImpl {
-    async fn clear_event_listeners(&self) {
-        let mut events = self.events.lock().await;
-        for (_, handle) in events.drain() {
-            handle.abort();
+    // Stop forwarding all the daemon events to the application
+    async fn stop_event_listeners<W>(&self, relayer: &XSWDRelayerShared<W>)
+    where
+        W: ShareableTid<'static> + XSWDHandler
+    {
+        let listeners = {
+            let mut events = self.events.lock().await;
+            events.drain().collect::<Vec<_>>()
+        };
+
+        for (event, listener) in listeners {
+            relayer.stop_node_event_listener(&event, listener).await;
         }
     }
 
@@ -118,7 +126,7 @@ impl ClientImpl {
                     }
                 }
 
-                client.clear_event_listeners().await;
+                client.stop_event_listeners(&relayer).await;
                 relayer.on_close(state).await;
 
                 client.task_handle.lock().await.take();
@@ -219,28 +227,40 @@ impl ClientImpl {
                                 None => continue,
                             },
                             XSWDResponse::Event(event, stream, value) => {
-                                let mut lock = client.events.lock().await;
-
                                 match stream {
                                     Some((mut stream, id)) => {
-                                        if !lock.contains_key(&event) {
-                                            // spawn a task to handle the event stream
-                                            let client = client.clone();
-                                            let handle = spawn_task("xswd-relayer-event-listener", async move {
-                                                while let Ok(value) = stream.recv().await {
-                                                    let response = json!(RpcResponse::new(Cow::Borrowed(&id), Cow::Borrowed(&value)));
-                                                    if !client.send_message(response.to_string()).await {
-                                                        break;
-                                                    }
-                                                }
-                                            });
+                                        // spawn a task to handle the event stream
+                                        let listener_client = client.clone();
+                                        let handle = spawn_task("xswd-relayer-event-listener", async move {
+                                            loop {
+                                                let value = match stream.recv().await {
+                                                    Ok(value) => value,
+                                                    // The application is too slow, skip the missed events and continue
+                                                    Err(RecvError::Lagged(skipped)) => {
+                                                        warn!("Application lagged behind, {} events skipped", skipped);
+                                                        continue;
+                                                    },
+                                                    Err(RecvError::Closed) => break,
+                                                };
 
-                                            lock.insert(event, handle);
+                                                let response = json!(RpcResponse::new(Cow::Borrowed(&id), Cow::Borrowed(&value)));
+                                                if !listener_client.send_message(response.to_string()).await {
+                                                    break;
+                                                }
+                                            }
+                                        });
+
+                                        // XSWD only returns a stream for a new subscription of the app,
+                                        // a listener still registered is a stale one
+                                        let previous = client.events.lock().await.insert(event, handle);
+                                        if let Some(previous) = previous {
+                                            previous.abort();
                                         }
                                     },
                                     None => {
-                                        if let Some(handle) = lock.remove(&event) {
-                                            handle.abort();
+                                        let listener = client.events.lock().await.remove(&event);
+                                        if let Some(listener) = listener {
+                                            relayer.stop_node_event_listener(&event, listener).await;
                                         }
                                     }
                                 }

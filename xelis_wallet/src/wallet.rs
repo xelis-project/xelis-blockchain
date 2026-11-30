@@ -102,7 +102,7 @@ use {
 
 #[cfg(feature = "xswd")]
 use {
-    serde_json::json,
+    serde_json::{json, Value},
     async_trait::async_trait,
     crate::api::{
         ApplicationDataRelayer,
@@ -134,10 +134,7 @@ use {
             },
             oneshot,
         },
-        api::{
-            SubscribeParams,
-            daemon::NotifyEvent as DaemonNotifyEvent,
-        },
+        api::daemon::NotifyEvent as DaemonNotifyEvent,
         crypto::elgamal::PublicKey as DecompressedPublicKey
     }
 };
@@ -1605,6 +1602,16 @@ pub enum XSWDEvent {
     PrefetchPermissions(AppStateShared, XSWDPrefetchPermissions, oneshot::Sender<Result<IndexMap<String, Permission>, Error>>),
 }
 
+// Error returned when no daemon connection is available, with the context of the operation
+#[cfg(feature = "xswd")]
+fn not_online_error(context: String) -> InternalRpcError {
+    let error = WalletError::NotOnlineMode;
+    InternalRpcError::Any {
+        kind: error.kind(),
+        error: Error::from(error).context(context),
+    }
+}
+
 #[cfg(feature = "xswd")]
 #[async_trait]
 impl XSWDHandler for Arc<Wallet> {
@@ -1673,7 +1680,7 @@ impl XSWDHandler for Arc<Wallet> {
         Ok(self.get_keypair().get_public_key())
     }
 
-    async fn call_node_with(&self, _: &AppStateShared, mut request: RpcRequest) -> Result<XSWDResponse, RpcResponseError> {
+    async fn call_node_with(&self, _: &AppStateShared, request: RpcRequest) -> Result<XSWDResponse, RpcResponseError> {
         let id = request.id;
         #[cfg(feature = "network_handler")]
         {
@@ -1681,42 +1688,6 @@ impl XSWDHandler for Arc<Wallet> {
             if let Some(network_handler) = network_handler.as_ref() {
                 if network_handler.is_running().await {
                     let api = network_handler.get_api();
-
-                    // Special case: handle subscribe/unsubscribe methods
-                    if matches!(request.method.as_str(), "subscribe" | "unsubscribe") {
-                        let params: SubscribeParams<DaemonNotifyEvent> = serde_json::from_value(
-                            request.params.take()
-                                .ok_or_else(|| RpcResponseError::new(id.clone(), InternalRpcError::InvalidParams("Missing event parameter".into())))?
-                        ).map_err(|e| RpcResponseError::new(id.clone(), e))?;
-
-                        let event = params.notify.into_owned();
-
-                        if request.method == "subscribe" {
-                            let stream = api.client()
-                                .subscribe_event_raw(event.clone(), api.capacity()).await
-                                .map_err(|e| RpcResponseError::new(id.clone(), e))?;
-    
-                            let response = if id.is_some() {
-                                Some(json!(RpcResponse::new(Cow::Owned(id.clone()), Cow::Owned(json!(true)))))
-                            } else {
-                                None
-                            };
-    
-                            // subscribe to event and return the stream
-                            return Ok(XSWDResponse::Event(event, Some((stream, id)), response));
-                        } else if request.method == "unsubscribe" {
-                            let response = if id.is_some() {
-                                // we just return true for unsubscribe as there is no real unsubscribe on our side
-                                // because we don't want to cut the event for others apps
-                                Some(json!(RpcResponse::new(Cow::Owned(id), Cow::Owned(json!(true)))))
-                            } else {
-                                None
-                            };
-
-                            return Ok(XSWDResponse::Event(event, None, response));
-                        }
-                    }
-
                     let response = if id.is_some() {
                         let response = api.client()
                             .call_with(&request.method, &request.params).await
@@ -1737,6 +1708,38 @@ impl XSWDHandler for Arc<Wallet> {
         }
 
         Err(RpcResponseError::new(id, WalletError::NotOnlineMode))
+    }
+
+    async fn subscribe_node_event(&self, _: &AppStateShared, event: DaemonNotifyEvent) -> Result<broadcast::Receiver<Value>, InternalRpcError> {
+        #[cfg(feature = "network_handler")]
+        {
+            let network_handler = self.network_handler.lock().await;
+            if let Some(network_handler) = network_handler.as_ref() {
+                if network_handler.is_running().await {
+                    let api = network_handler.get_api();
+                    // Shared with the wallet and the other applications:
+                    // the event stays subscribed as long as one of them holds a receiver
+                    let receiver = api.client().subscribe_event_raw(event, api.capacity()).await?;
+
+                    return Ok(receiver);
+                }
+            }
+        }
+
+        Err(not_online_error(format!("subscribing to the daemon event {:?}", event)))
+    }
+
+    async fn release_node_event(&self, event: &DaemonNotifyEvent) -> Result<(), InternalRpcError> {
+        #[cfg(feature = "network_handler")]
+        {
+            let network_handler = self.network_handler.lock().await;
+            if let Some(network_handler) = network_handler.as_ref() {
+                network_handler.get_api().client().release_unused_event(event).await?;
+                return Ok(());
+            }
+        }
+
+        Err(not_online_error(format!("releasing the daemon event {:?}", event)))
     }
 
     async fn on_app_disconnect(&self, app: AppStateShared) -> Result<(), Error> {

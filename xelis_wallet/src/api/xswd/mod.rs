@@ -2,6 +2,10 @@ mod error;
 mod types;
 mod relayer;
 
+#[cfg(test)]
+mod tests;
+
+use std::borrow::Cow;
 use anyhow::{Context as _, Error};
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -13,12 +17,16 @@ use xelis_common::{
     error::ErrorWithKind,
     api::{
         wallet::{NotifyEvent, XSWDPrefetchPermissions},
-        daemon::NotifyEvent as DaemonNotifyEvent
+        daemon::NotifyEvent as DaemonNotifyEvent,
+        SubscribeParams
     },
     async_handler,
     crypto::elgamal::PublicKey as DecompressedPublicKey,
     rpc::*,
-    tokio::sync::{Semaphore, broadcast}
+    tokio::{
+        sync::{Semaphore, broadcast},
+        task::JoinHandle
+    }
 };
 use log::{debug, info};
 
@@ -62,7 +70,16 @@ pub trait XSWDHandler {
     async fn get_public_key(&self) -> Result<&DecompressedPublicKey, ErrorWithKind>;
 
     // Call a node RPC method through the wallet current connection
+    // The subscribe / unsubscribe methods are handled by `subscribe_node_event`
     async fn call_node_with(&self, app_state: &AppStateShared, request: RpcRequest) -> Result<XSWDResponse, RpcResponseError>;
+
+    // Subscribe to a daemon event for an application through the wallet current connection
+    // The subscription is shared with the wallet and the other applications:
+    // the returned receiver is the listener of the application
+    async fn subscribe_node_event(&self, app_state: &AppStateShared, event: DaemonNotifyEvent) -> Result<broadcast::Receiver<Value>, InternalRpcError>;
+
+    // Unsubscribe from the daemon event if nobody listens to it anymore
+    async fn release_node_event(&self, event: &DaemonNotifyEvent) -> Result<(), InternalRpcError>;
 
     // When an application has disconnected
     async fn on_app_disconnect(&self, app_state: AppStateShared) -> Result<(), Error>;
@@ -202,8 +219,11 @@ where
         if request.method.starts_with("node.") {
             // Remove the 5 first chars (node.)
             request.method = request.method[5..].into();
-            let wallet = self.handler.get_data();
+            if matches!(request.method.as_str(), "subscribe" | "unsubscribe") {
+                return self.on_node_subscription(app, request).await
+            }
 
+            let wallet = self.handler.get_data();
             return wallet.call_node_with(app, request).await
         }
 
@@ -238,9 +258,66 @@ where
         }
 
         self.events.on_close(&app).await;
+        // Its listeners are stopped by the transport with `stop_node_event_listener`
+        app.node_events().lock().await.clear();
 
         self.handler.get_data()
             .on_app_disconnect(app).await
+    }
+
+    // Subscribe / unsubscribe the application to a daemon event
+    // Like the daemon, an application can't subscribe twice to the same event
+    // and can only unsubscribe from an event it subscribed to
+    async fn on_node_subscription(&self, app: &AppStateShared, mut request: RpcRequest) -> Result<XSWDResponse, RpcResponseError> {
+        let id = request.id.take();
+        let params: SubscribeParams<DaemonNotifyEvent> = serde_json::from_value(
+            request.params.take()
+                .ok_or_else(|| RpcResponseError::new(id.clone(), InternalRpcError::ExpectedParams))?
+        ).map_err(|e| RpcResponseError::new(id.clone(), InternalRpcError::InvalidJSONParams(e)))?;
+        let event = params.notify.into_owned();
+
+        let response = id.as_ref()
+            .map(|_| json!(RpcResponse::new(Cow::Borrowed(&id), Cow::Owned(json!(true)))));
+
+        // Locked for the whole operation so concurrent requests of the application
+        // can't subscribe twice to the same event
+        let mut node_events = app.node_events().lock().await;
+        if request.method == "subscribe" {
+            if node_events.contains(&event) {
+                return Err(RpcResponseError::new(id, InternalRpcError::EventAlreadySubscribed))
+            }
+
+            let receiver = self.handler.get_data()
+                .subscribe_node_event(app, event.clone()).await
+                .map_err(|e| RpcResponseError::new(id.clone(), e))?;
+
+            debug!("Application {} subscribed to daemon event {:?}", app.get_name(), event);
+            node_events.insert(event.clone());
+
+            // The transport forwards the events of this receiver to the application
+            Ok(XSWDResponse::Event(event, Some((receiver, id)), response))
+        } else {
+            if !node_events.remove(&event) {
+                return Err(RpcResponseError::new(id, InternalRpcError::EventNotSubscribed))
+            }
+
+            debug!("Application {} unsubscribed from daemon event {:?}", app.get_name(), event);
+            // The transport stops its listener with `stop_node_event_listener`
+            Ok(XSWDResponse::Event(event, None, response))
+        }
+    }
+
+    // Stop forwarding a daemon event to an application
+    // The listener task owns the receiver of the application: once it is dropped,
+    // the daemon event is unsubscribed if nobody else listens to it
+    pub async fn stop_node_event_listener(&self, event: &DaemonNotifyEvent, listener: JoinHandle<()>) {
+        listener.abort();
+        // Wait for the task to be dropped, so its receiver is released
+        let _ = listener.await;
+
+        if let Err(e) = self.handler.get_data().release_node_event(event).await {
+            debug!("Error while releasing the daemon event {:?}: {}", event, e);
+        }
     }
 
     pub async fn execute_method(&self, app: &AppStateShared, request: RpcRequest) -> Option<Value> {

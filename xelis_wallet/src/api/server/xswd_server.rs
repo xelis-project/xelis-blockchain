@@ -16,7 +16,7 @@ use actix_web::{
 };
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use serde_json::{json, Value};
 use xelis_common::{
     api::{
@@ -33,7 +33,7 @@ use xelis_common::{
     },
     tokio::{
         spawn_task,
-        sync::RwLock,
+        sync::{broadcast::error::RecvError, RwLock},
         task
     }
 };
@@ -209,31 +209,56 @@ where
             match self.xswd.on_request(self, &app, message).await? {
                 XSWDResponse::Request(v) => Ok(v),
                 XSWDResponse::Event(event, stream, response) => {
-                    let mut events = self.node_events.write().await;
-                    let apps = events.entry(event)
-                        .or_insert_with(HashMap::new);
-
                     match stream {
-                        Some((mut stream, id), ) => {
-                            if !apps.contains_key(&app) {
-                                let session = session.clone();
-                                let handle = spawn_task("xswd-event-listener", async move {
-                                    while let Ok(value) = stream.recv().await {
-                                        // we need to map the result to the requested id
-                                        let response = RpcResponse::new(Cow::Borrowed(&id), Cow::Borrowed(&value));
-                                        if let Err(e) = session.send_json(response).await {
-                                            error!("Error while sending event notification to session: {}", e);
-                                            break;
-                                        }
-                                    }
-                                });
+                        Some((mut stream, id)) => {
+                            let session = session.clone();
+                            let handle = spawn_task("xswd-event-listener", async move {
+                                loop {
+                                    let value = match stream.recv().await {
+                                        Ok(value) => value,
+                                        // The application is too slow, skip the missed events and continue
+                                        Err(RecvError::Lagged(skipped)) => {
+                                            warn!("Application lagged behind, {} events skipped", skipped);
+                                            continue;
+                                        },
+                                        Err(RecvError::Closed) => break,
+                                    };
 
-                                apps.insert(app.clone(), handle);
+                                    // we need to map the result to the requested id
+                                    let response = RpcResponse::new(Cow::Borrowed(&id), Cow::Borrowed(&value));
+                                    if let Err(e) = session.send_json(response).await {
+                                        error!("Error while sending event notification to session: {}", e);
+                                        break;
+                                    }
+                                }
+                            });
+
+                            // XSWD only returns a stream for a new subscription of the app,
+                            // a listener still registered is a stale one
+                            let previous = {
+                                let mut events = self.node_events.write().await;
+                                events.entry(event)
+                                    .or_insert_with(HashMap::new)
+                                    .insert(app.clone(), handle)
+                            };
+
+                            if let Some(previous) = previous {
+                                previous.abort();
                             }
                         },
                         None => {
-                            if let Some(handle) = apps.remove(&app) {
-                                handle.abort();
+                            let listener = {
+                                let mut events = self.node_events.write().await;
+                                let listener = events.get_mut(&event)
+                                    .and_then(|apps| apps.remove(&app));
+                                if events.get(&event).is_some_and(HashMap::is_empty) {
+                                    events.remove(&event);
+                                }
+                                listener
+                            };
+
+                            if let Some(listener) = listener {
+                                self.xswd.stop_node_event_listener(&event, listener).await;
                             }
                         },
                     };
@@ -281,6 +306,24 @@ where
         };
 
         if let Some(app) = app {
+            // Stop forwarding the daemon events to this application
+            let listeners = {
+                let mut events = self.node_events.write().await;
+                let mut listeners = Vec::new();
+                events.retain(|event, apps| {
+                    if let Some(listener) = apps.remove(&app) {
+                        listeners.push((event.clone(), listener));
+                    }
+
+                    !apps.is_empty()
+                });
+                listeners
+            };
+
+            for (event, listener) in listeners {
+                self.xswd.stop_node_event_listener(&event, listener).await;
+            }
+
             self.xswd.on_close(app).await?;
         }
 
