@@ -14,7 +14,6 @@ pub use websocket::{
     WebSocketJsonRPCClient,
     EventReceiver,
     NoEvent,
-    InternalMessage,
     BatchRequest,
     BatchResponse
 };

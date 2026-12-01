@@ -1,420 +1,879 @@
+// The connection task
+//
+// It owns the WebSocket connection, the pending requests and the events subscriptions.
+// The client only sends it commands through a channel and awaits their replies,
+// so every state change happens here, one at a time, without any lock.
+
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     fmt::Debug,
     hash::Hash,
+    mem::take,
     sync::{atomic::Ordering, Arc},
     time::Duration
 };
-use anyhow::{Context, Error};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{pin_mut, stream::{SplitSink, SplitStream}, SinkExt, StreamExt};
 use serde::Serialize;
-use serde_json::Value;
-use tokio_tungstenite_wasm::{
-    WebSocketStream,
-    connect,
-    Message
-};
-use log::{debug, error, info, trace, warn};
+use serde_json::{json, Value};
+use tokio_tungstenite_wasm::{connect, Message, WebSocketStream};
+use log::{debug, info, trace, warn};
 use crate::{
-    rpc::client::{JsonRPCError, JsonRPCResponse, JsonRPCResult},
+    api::SubscribeParams,
+    rpc::{
+        client::{JSON_RPC_VERSION, JsonRPCError, JsonRPCResponse, JsonRPCResult},
+        InternalRpcError
+    },
+    time::Instant,
     tokio::{
-        sync::{broadcast, oneshot, Mutex, mpsc, OwnedSemaphorePermit},
-        time::sleep,
-        spawn_task,
-        select
+        select,
+        sync::{broadcast, mpsc, oneshot},
+        time::sleep
     }
 };
 use super::{
-    events::{is_event_response, EventDispatch},
-    utils::with_timeout,
-    InternalMessage,
-    WebSocketJsonRPCClientImpl
+    utils::{is_event_response, offline_error, server_error, with_timeout},
+    Shared,
+    DEFAULT_AUTO_RECONNECT
 };
 
-// Permits of the connection semaphore
-// A connection transition acquires all of them to be exclusive
-pub(super) const CONNECTION_PERMITS: u32 = 1 << 16;
+// Maximum interval between two checks of the requests deadlines
+const MAX_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+// Minimum interval between two checks of the requests deadlines
+const MIN_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 
-impl<E: Serialize + Hash + Eq + Send + Sync + Clone + Debug + 'static> WebSocketJsonRPCClientImpl<E> {
-    // Notify a channel if we lose/gain the connection
-    async fn notify_connection_channel(&self, mutex: &Mutex<Option<broadcast::Sender<()>>>) {
-        let mut channel = mutex.lock().await;
-        if let Some(sender) = channel.as_ref() {
-            // Nobody listen anymore, close the channel
-            if sender.receiver_count() == 0 {
-                *channel = None;
-            } else {
-                // Notify receivers
-                if let Err(e) = sender.send(()) {
-                    error!("Error sending event to the request: {:?}", e);
-                }
-            }
+pub(super) type Reply<T> = oneshot::Sender<JsonRPCResult<T>>;
+
+type WebSocketWriter = SplitSink<WebSocketStream, Message>;
+type WebSocketReader = SplitStream<WebSocketStream>;
+
+// Commands sent by the client to the connection task
+pub(super) enum Command<E> {
+    // Send a request and reply with its response
+    Request {
+        method: String,
+        params: Value,
+        reply: Reply<JsonRPCResponse>,
+    },
+    // Send the requests in one batch, each one replied with its response
+    Batch {
+        requests: Vec<(String, Value, Reply<JsonRPCResponse>)>,
+    },
+    // Send a request without waiting for its response
+    Notify {
+        method: String,
+        params: Value,
+        reply: Reply<()>,
+    },
+    // Subscribe to an event and reply with a new receiver
+    Subscribe {
+        event: E,
+        capacity: usize,
+        reply: Reply<broadcast::Receiver<Value>>,
+    },
+    // Unsubscribe from the event if it has no receiver anymore
+    Release {
+        event: E,
+        reply: Reply<()>,
+    },
+    // Is the event subscribed
+    HasEvent {
+        event: E,
+        reply: oneshot::Sender<bool>,
+    },
+    // Close the connection and forget all the subscriptions
+    Disconnect {
+        reply: oneshot::Sender<()>,
+    },
+    // Connect again if we are not connected
+    // Replies true once connected, false if we were already connected
+    Reconnect {
+        reply: Reply<bool>,
+    },
+}
+
+// A subscribe waiting for the server
+struct SubscribeRequest {
+    capacity: usize,
+    reply: Reply<broadcast::Receiver<Value>>,
+}
+
+struct Subscription {
+    // ID of the subscribe request, the server notifies the event using it
+    id: usize,
+    // Channel to propagate the event to its listeners, each one holds a receiver
+    sender: broadcast::Sender<Value>,
+    // Is the subscribe request waiting for its response
+    subscribing: bool,
+    // Receivers to give once subscribed
+    waiters: Vec<(broadcast::Receiver<Value>, Reply<broadcast::Receiver<Value>>)>,
+    // The subscribe failed while it had listeners: subscribe again at this time
+    retry_at: Option<Instant>,
+}
+
+// A request waiting for its response
+enum Pending<E> {
+    // Request of a caller
+    Call {
+        method: String,
+        deadline: Instant,
+        reply: Reply<JsonRPCResponse>,
+    },
+    // Subscribe request of an event
+    // Replaced once the previous subscription of the server is removed
+    Subscribe {
+        event: E,
+        deadline: Instant,
+        replaced: bool,
+    },
+    // Unsubscribe request of an event
+    // When replacing, the event is subscribed again once done
+    Unsubscribe {
+        event: E,
+        deadline: Instant,
+        replace: bool,
+        reply: Option<Reply<()>>,
+    },
+}
+
+impl<E> Pending<E> {
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Call { deadline, .. }
+            | Self::Subscribe { deadline, .. }
+            | Self::Unsubscribe { deadline, .. } => *deadline,
         }
     }
 
-    // Register to a channel
-    async fn register_to_connection_channel(&self, mutex: &Mutex<Option<broadcast::Sender<()>>>) -> broadcast::Receiver<()> {
-        let mut channel = mutex.lock().await;
-        match channel.as_ref() {
-            Some(sender) => sender.subscribe(),
-            None => {
-                let (sender, receiver) = broadcast::channel(1);
-                *channel = Some(sender);
-                receiver
-            }
+    // The caller of the request is gone
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Call { reply, .. } if reply.is_closed())
+    }
+}
+
+// What to do after handling a command
+enum Control {
+    Continue,
+    Disconnect(oneshot::Sender<()>),
+    Reconnect(Reply<bool>),
+}
+
+// Why the connection was closed
+enum Exit {
+    // The connection was lost
+    Lost,
+    // Disconnect requested
+    Disconnect(oneshot::Sender<()>),
+    // The client was dropped
+    Dropped,
+}
+
+pub(super) struct Connection<E> {
+    target: String,
+    timeout_after: Duration,
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedReceiver<Command<E>>,
+    // Writer of the current connection, none when offline
+    writer: Option<WebSocketWriter>,
+    // ID for the next request
+    next_id: usize,
+    // Requests waiting for their response
+    pending: HashMap<usize, Pending<E>>,
+    // Events subscribed, also kept while offline to be subscribed again once connected
+    subscriptions: HashMap<E, Subscription>,
+    // Event of each subscription id
+    by_id: HashMap<usize, E>,
+    // Events being unsubscribed, with the subscribes received meanwhile
+    // They are only sent once the unsubscribe is done, so the server can't process them in the wrong order
+    unsubscribing: HashMap<E, Vec<SubscribeRequest>>,
+    // Disconnected, or connection lost without auto reconnect:
+    // nothing is subscribed until connected again
+    stopped: bool,
+    // Next check of the requests deadlines
+    next_sweep: Instant,
+}
+
+impl<E: Serialize + Hash + Eq + Send + Sync + Clone + Debug + 'static> Connection<E> {
+    pub(super) fn new(target: String, timeout_after: Duration, shared: Arc<Shared>, commands: mpsc::UnboundedReceiver<Command<E>>) -> Self {
+        Self {
+            target,
+            timeout_after,
+            shared,
+            commands,
+            writer: None,
+            next_id: 0,
+            pending: HashMap::new(),
+            subscriptions: HashMap::new(),
+            by_id: HashMap::new(),
+            unsubscribing: HashMap::new(),
+            stopped: false,
+            next_sweep: Instant::now(),
         }
     }
 
-    // Call this function to be notified by a channel when we lose the connection
-    pub async fn on_connection_lost(&self) -> broadcast::Receiver<()> {
-        self.register_to_connection_channel(&self.offline_channel).await
-    }
-
-    // Call this function to be notified by a channel when we are connected to the server
-    pub async fn on_connection(&self) -> broadcast::Receiver<()> {
-        self.register_to_connection_channel(&self.online_channel).await
-    }
-
-    // Call this function to be notified by a channel when we are trying to reconnect to the server
-    pub async fn on_reconnect(&self) -> broadcast::Receiver<()> {
-        self.register_to_connection_channel(&self.reconnect_channel).await
-    }
-
-    // Should the client try to reconnect to the server if the connection is lost
-    pub async fn should_auto_reconnect(&self) -> bool {
-        self.delay_auto_reconnect.lock().await.is_some()
-    }
-
-    // Set if the client should try to reconnect to the server if the connection is lost
-    pub async fn set_auto_reconnect_delay(&self, duration: Option<Duration>) {
-        debug!("Setting auto reconnect delay to {:?}", duration);
-        let mut reconnect = self.delay_auto_reconnect.lock().await;
-        *reconnect = duration;
-    }
-
-    // Acquire the connection semaphore exclusively
-    // Used for every connection transition (reconnect, resubscribe, clearing)
-    pub(super) async fn acquire_connection_exclusive(&self) -> JsonRPCResult<OwnedSemaphorePermit> {
-        let permit = Arc::clone(&self.connection)
-            .acquire_many_owned(CONNECTION_PERMITS).await
-            .context("acquiring connection semaphore exclusively")?;
-        Ok(permit)
-    }
-
-    // Acquire a shared permit of the connection semaphore
-    // Used by subscribe / unsubscribe so they never overlap a connection transition
-    pub(super) async fn acquire_connection_shared(&self) -> JsonRPCResult<OwnedSemaphorePermit> {
-        let permit = Arc::clone(&self.connection)
-            .acquire_owned().await
-            .context("acquiring connection semaphore")?;
-        Ok(permit)
-    }
-
-    // Is the background task still alive
-    // If true and we are offline, the subscriptions will be restored once reconnected
-    pub(super) async fn has_background_task(&self) -> bool {
-        self.background_task.lock().await.is_some()
-    }
-
-    // This will stop the task keeping the connection with the node
-    pub async fn disconnect(&self) -> Result<(), Error> {
-        trace!("disconnect");
-        debug!("Disconnecting from the server '{}'", self.target);
-        self.set_online(false).await;
-        if let Ok(sender) = self.sender.try_lock() {
-            let _ = sender.send(InternalMessage::Close);
-        }
-        let task = self.background_task.lock().await.take();
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
-
-        // Clear all data
-        // Requests must be cleared first so the pending subscribe / resubscribe
-        // fail and release the connection semaphore
-        // The queue was dropped with the background task
-        self.clear_requests(None).await;
-        self.clear_events().await;
-
-        Ok(())
-    }
-
-    // Set the online status
-    async fn set_online(&self, online: bool) {
-        debug!("Setting online status to {}", online);
-        let old = self.online.swap(online, Ordering::Relaxed);
-        if old != online {
-            if online {
-                self.notify_connection_channel(&self.online_channel).await;
-            } else {
-                self.notify_connection_channel(&self.offline_channel).await;
-            }
-        }
-    }
-
-    // Reconnect by starting again the background task
-    pub async fn reconnect(self: &Arc<Self>) -> Result<bool, Error> {
-        trace!("Reconnect requested: server '{}'", self.target);
-        if self.is_online() {
-            warn!("Already connected to the server");
-            return Ok(false)
-        }
-
-        trace!("Reconnecting to the server '{}'", self.target);
-        // Hold the connection exclusively until all events are resubscribed
-        let permit = self.acquire_connection_exclusive().await?;
-
-        // The auto reconnect may have succeeded while we were waiting
-        if self.is_online() {
-            debug!("Reconnected by the background task in the meantime");
-            return Ok(false)
-        }
-
-        {
-            let mut lock = self.background_task.lock().await;
-            if let Some(handle) = lock.take() {
-                trace!("Task was still set while reconnecting, aborting it...");
-                handle.abort();
-            }
-        }
-        {
-            let (sender, receiver) = mpsc::unbounded_channel();
-            let mut lock = self.sender.lock().await;
-            *lock = sender;
-            drop(lock);
-
-            let zelf = Arc::clone(&self);
-            trace!("Starting background task after reconnecting");
-            zelf.start_background_task(receiver).await?;
-        }
-
-        Arc::clone(&self).spawn_resubscribe_events(permit);
-
-        info!("Reconnected to the server '{}' successfully", self.target);
-
-        Ok(true)
-    }
-
-    pub(super) async fn start_background_task(self: Arc<Self>, mut receiver: mpsc::UnboundedReceiver<InternalMessage>) -> Result<(), JsonRPCError> {
-        debug!("Starting background task");
-
-        let zelf = Arc::clone(&self);
-        let (start_sender, start_receiver) = oneshot::channel();
-        let handle = spawn_task("ws-background-task", async move {
-            debug!("Starting WS background task");
-
-            let (mut ws, msg) = match with_timeout(zelf.timeout_after, connect(&zelf.target), "connecting WebSocket").await.and_then(|result| result.map_err(JsonRPCError::from)) {
-                Ok(ws) => {
-                    // Only once connected, so a failed attempt never reports the client online
-                    zelf.set_online(true).await;
-                    (Some(ws), None)
-                },
-                Err(e) => {
-                    error!("Error while connecting to the server '{}': {:?}", zelf.target, e);
-                    (None, Some(e))
-                }
-            };
-
-            if let Err(e) = start_sender.send(msg) {
-                error!("Error while sending the result of the connection attempt to the background task starter: {:?}", e);
-                return;
-            }
-
-            while let Some(websocket) = ws.take() {
-                debug!("Connected to the server '{}'", zelf.target);
-
-                match zelf.background_task(&mut receiver, websocket).await {
-                    Ok(()) => {
-                        // If we don't have the auto reconnect enabled, we stop here
-                        if zelf.delay_auto_reconnect.lock().await.is_none() {
-                            debug!("Closing background task because no auto reconnect ");
-                            zelf.set_online(false).await;
-
-                            {
-                                let mut lock = zelf.background_task.lock().await;
-                                *lock = None;
-                            }
-
-                            // Do a clean up
-                            zelf.clear_requests(Some(&mut receiver)).await;
-                            zelf.clear_events().await;
-
-                            return;
+    // Run the connection until the client is dropped
+    pub(super) async fn run(mut self, stream: WebSocketStream) {
+        let mut connected = Some((stream, Vec::new()));
+        loop {
+            if let Some((stream, replies)) = connected.take() {
+                match self.run_online(stream, replies).await {
+                    Exit::Dropped => return,
+                    Exit::Disconnect(reply) => {
+                        debug!("Disconnected from the server '{}'", self.target);
+                        self.stop();
+                        reply.send(()).ok();
+                    },
+                    Exit::Lost => {
+                        debug!("Connection lost to the server '{}'", self.target);
+                        if self.shared.auto_reconnect_delay().is_none() {
+                            self.stop();
                         }
                     },
-                    Err(e) => {
-                        error!("Error in the WebSocket client background task: {:?}", e);
-                    }
-                }
-
-                debug!("Connection lost to the server '{}'", zelf.target);
-                zelf.set_online(false).await;
-                debug!("Connection status set to offline");
-
-                // Clear all pending requests
-                zelf.clear_requests(Some(&mut receiver)).await;
-                debug!("Requests cleared");
-
-                // retry to connect until we are online or that it got disabled
-                loop {
-                    let delay = { *zelf.delay_auto_reconnect.lock().await };
-                    let Some(auto_reconnect) = delay else {
-                        break;
-                    };
-                    debug!("Reconnecting to the server in {} seconds...", auto_reconnect.as_secs());
-                    sleep(auto_reconnect).await;
-
-                    // Notify that we are trying to reconnect
-                    zelf.notify_connection_channel(&zelf.reconnect_channel).await;
-
-                    match with_timeout(zelf.timeout_after, connect(&zelf.target), "connecting WebSocket").await.and_then(|result| result.map_err(JsonRPCError::from)) {
-                        Ok(websocket) => {
-                            // Hold the connection exclusively before going online
-                            // so no subscribe can race with the resubscribe below
-                            let permit = match zelf.acquire_connection_exclusive().await {
-                                Ok(permit) => permit,
-                                Err(e) => {
-                                    error!("Error while acquiring the connection semaphore: {:?}", e);
-                                    break;
-                                }
-                            };
-
-                            zelf.set_online(true).await;
-                            info!("Reconnected to the server '{}'", zelf.target);
-                            ws = Some(websocket);
-
-                            // Register all events again
-                            Arc::clone(&zelf).spawn_resubscribe_events(permit);
-
-                            break;
-                        }
-                        Err(e) => {
-                            debug!("Error while reconnecting to the server: {:?}", e);
-                        }
-                    }
                 }
             }
 
-            zelf.set_online(false).await;
-            {
-                let mut lock = zelf.background_task.lock().await;
-                *lock = None;
+            match self.run_offline().await {
+                Some(next) => connected = Some(next),
+                None => return,
             }
-            zelf.clear_requests(Some(&mut receiver)).await;
-            zelf.clear_events().await;
-            debug!("Events cleared, exiting background task");
-        });
-
-        if let Some(e) = start_receiver.await
-            .context("waiting on background task to start")? {
-                return Err(e.into());
         }
-
-        {
-            let mut lock = self.background_task.lock().await;
-            if let Some(handle) = lock.take() {
-                warn!("Task was still set while starting a new one, aborting it...");
-                handle.abort();
-            }
-
-            *lock = Some(handle);
-        }
-
-        Ok(())
     }
 
-    // Background task that keep alive WS connection
-    async fn background_task(self: &Arc<Self>, receiver: &mut mpsc::UnboundedReceiver<InternalMessage>, ws: WebSocketStream) -> Result<(), JsonRPCError> {
-        let (mut write, mut read) = ws.split();
+    fn next_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.timeout_after
+    }
+
+    fn set_online(&self, online: bool) {
+        if self.shared.online.swap(online, Ordering::SeqCst) != online {
+            let channel = if online { &self.shared.on_connection } else { &self.shared.on_connection_lost };
+            // No receiver is not an error
+            channel.send(()).ok();
+        }
+    }
+
+    // Forget all the subscriptions, nothing is subscribed until connected again
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.subscriptions.clear();
+        self.by_id.clear();
+        for (_, requests) in self.unsubscribing.drain() {
+            for request in requests {
+                request.reply.send(Err(offline_error())).ok();
+            }
+        }
+    }
+
+    // Connected: handle the commands and the messages of the server until the connection is closed
+    async fn run_online(&mut self, stream: WebSocketStream, replies: Vec<Reply<bool>>) -> Exit {
+        let (writer, mut reader) = stream.split();
+        self.writer = Some(writer);
+        self.stopped = false;
+        self.set_online(true);
+        for reply in replies {
+            reply.send(Ok(true)).ok();
+        }
+
+        let exit = match self.resubscribe().await {
+            Ok(()) => self.online_loop(&mut reader).await,
+            Err(e) => {
+                debug!("Error while subscribing again to the events: {:?}", e);
+                Exit::Lost
+            }
+        };
+
+        if let Some(mut writer) = self.writer.take() {
+            if !matches!(exit, Exit::Lost) {
+                if let Err(e) = with_timeout(self.timeout_after, writer.close(), "closing WebSocket").await {
+                    debug!("Error while closing the connection: {:?}", e);
+                }
+            }
+        }
+
+        self.set_online(false);
+        self.on_connection_closed().await;
+
+        exit
+    }
+
+    async fn online_loop(&mut self, reader: &mut WebSocketReader) -> Exit {
         loop {
+            let sweep_in = self.next_sweep.saturating_duration_since(Instant::now());
             select! {
-                Some(msg) = receiver.recv() => {
-                    match msg {
-                        InternalMessage::Send(text) => {
-                            with_timeout(self.timeout_after, write.send(Message::Text(text.into())), "writing WebSocket request").await??;
+                command = self.commands.recv() => {
+                    let Some(command) = command else {
+                        return Exit::Dropped;
+                    };
+
+                    match self.handle_command(command).await {
+                        Ok(Control::Continue) => {},
+                        Ok(Control::Disconnect(reply)) => return Exit::Disconnect(reply),
+                        Ok(Control::Reconnect(reply)) => {
+                            reply.send(Ok(false)).ok();
                         },
-                        InternalMessage::Close => {
-                            debug!("Closing the connection");
-                            with_timeout(self.timeout_after, write.close(), "closing WebSocket").await??;
-                            break;
+                        Err(e) => {
+                            debug!("Error while sending to the server: {:?}", e);
+                            return Exit::Lost;
                         }
                     }
                 },
-                res = read.next() => {
-                    let Some(res) = res else {
-                        debug!("WebSocket receive stream ended");
-                        break;
-                    };
-                    let msg = res?;
-                    match msg {
-                        Message::Text(text) => {
-                            let parsed: Value = serde_json::from_str(&text)?;
-
-                            match parsed {
-                                Value::Array(responses) => {
-                                    for response in responses {
-                                        if let Err(e) = self.process_response_value(response).await {
-                                            if matches!(e, JsonRPCError::TimedOut(_) | JsonRPCError::SocketError(_)) {
-                                                return Err(e)
-                                            }
-                                            debug!("Error while processing batch response: {:?}", e);
-                                        }
-                                    }
-                                }
-                                value => {
-                                    if let Err(e) = self.process_response_value(value).await {
-                                        if matches!(e, JsonRPCError::TimedOut(_) | JsonRPCError::SocketError(_)) {
-                                            return Err(e)
-                                        }
-                                        debug!("Error while processing response: {:?}", e);
-                                    }
-                                }
-                            }
-                        },
-                        Message::Close(_) => {
-                            debug!("Received close message from the server");
-                            break;
-                        },
-                        m => {
-                            debug!("Received unhandled message: {:?}", m);
+                message = reader.next() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Err(e) = self.handle_text(&text).await {
+                            debug!("Error while sending to the server: {:?}", e);
+                            return Exit::Lost;
                         }
+                    },
+                    Some(Ok(Message::Close(_))) | None => return Exit::Lost,
+                    Some(Err(e)) => {
+                        debug!("Error while reading from the server: {:?}", e);
+                        return Exit::Lost;
+                    },
+                    Some(Ok(message)) => trace!("Received unhandled message: {:?}", message),
+                },
+                _ = sleep(sweep_in) => {
+                    if let Err(e) = self.sweep().await {
+                        debug!("Error while sending to the server: {:?}", e);
+                        return Exit::Lost;
                     }
+                },
+            }
+        }
+    }
+
+    // Offline: wait for the next connection attempt while handling the commands
+    // Returns the new connection, or none if the client was dropped
+    async fn run_offline(&mut self) -> Option<(WebSocketStream, Vec<Reply<bool>>)> {
+        let mut replies = Vec::new();
+        loop {
+            // Wait for the auto reconnect delay or a reconnect request
+            let attempt_at = match self.shared.auto_reconnect_delay() {
+                Some(delay) if !self.stopped => Some(Instant::now() + delay),
+                _ => None,
+            };
+
+            while replies.is_empty() {
+                let wait = attempt_at.map(|at| at.saturating_duration_since(Instant::now()));
+                select! {
+                    command = self.commands.recv() => {
+                        match self.handle_command(command?).await {
+                            Ok(Control::Reconnect(reply)) => replies.push(reply),
+                            Ok(Control::Disconnect(reply)) => {
+                                self.stop();
+                                reply.send(()).ok();
+                            },
+                            // Nothing is sent while offline
+                            Ok(Control::Continue) | Err(_) => {},
+                        }
+                    },
+                    _ = sleep(wait.unwrap_or_default()), if wait.is_some() => break,
                 }
             }
+
+            // The auto reconnect may have been disabled meanwhile
+            if replies.is_empty() && self.shared.auto_reconnect_delay().is_none() {
+                self.stop();
+                continue;
+            }
+
+            self.shared.on_reconnect.send(()).ok();
+            match self.connect(&mut replies).await? {
+                Some(Ok(stream)) => {
+                    info!("Connected to the server '{}'", self.target);
+                    return Some((stream, replies));
+                },
+                Some(Err(e)) => {
+                    debug!("Error while connecting to the server '{}': {:?}", self.target, e);
+                    for reply in replies.drain(..) {
+                        reply.send(Err(JsonRPCError::ConnectionError(e.to_string()))).ok();
+                    }
+                },
+                // Disconnect requested during the attempt
+                None => {},
+            }
+        }
+    }
+
+    // Try to connect while handling the commands
+    // Returns none if the client was dropped, or Some(None) if a disconnect cancelled the attempt
+    async fn connect(&mut self, replies: &mut Vec<Reply<bool>>) -> Option<Option<JsonRPCResult<WebSocketStream>>> {
+        let target = self.target.clone();
+        let timeout_after = self.timeout_after;
+        let attempt = async move {
+            with_timeout(timeout_after, connect(&target), "connecting WebSocket").await
+                .and_then(|res| res.map_err(JsonRPCError::from))
+        };
+        pin_mut!(attempt);
+
+        loop {
+            select! {
+                res = &mut attempt => return Some(Some(res)),
+                command = self.commands.recv() => {
+                    match self.handle_command(command?).await {
+                        Ok(Control::Reconnect(reply)) => replies.push(reply),
+                        Ok(Control::Disconnect(reply)) => {
+                            self.stop();
+                            reply.send(()).ok();
+                            for reply in replies.drain(..) {
+                                reply.send(Err(JsonRPCError::ConnectionError("disconnect requested".into()))).ok();
+                            }
+                            return Some(None);
+                        },
+                        Ok(Control::Continue) | Err(_) => {},
+                    }
+                },
+            }
+        }
+    }
+
+    // Handle a command of the client
+    // An error means the connection is lost
+    async fn handle_command(&mut self, command: Command<E>) -> JsonRPCResult<Control> {
+        match command {
+            Command::Request { method, params, reply } => {
+                if self.writer.is_none() {
+                    reply.send(Err(offline_error())).ok();
+                    return Ok(Control::Continue);
+                }
+
+                let id = self.next_id();
+                let deadline = self.deadline();
+                let message = request_message(Some(id), &method, &params);
+                self.pending.insert(id, Pending::Call { method, deadline, reply });
+                self.write(message).await?;
+            },
+            Command::Batch { requests } => {
+                if self.writer.is_none() {
+                    for (_, _, reply) in requests {
+                        reply.send(Err(offline_error())).ok();
+                    }
+                    return Ok(Control::Continue);
+                }
+
+                let mut messages = Vec::with_capacity(requests.len());
+                for (method, params, reply) in requests {
+                    let id = self.next_id();
+                    let deadline = self.deadline();
+                    messages.push(request_message(Some(id), &method, &params));
+                    self.pending.insert(id, Pending::Call { method, deadline, reply });
+                }
+                self.write(Value::Array(messages)).await?;
+            },
+            Command::Notify { method, params, reply } => {
+                if self.writer.is_none() {
+                    reply.send(Err(offline_error())).ok();
+                    return Ok(Control::Continue);
+                }
+
+                if let Err(e) = self.write(request_message(None, &method, &params)).await {
+                    reply.send(Err(JsonRPCError::ConnectionError(e.to_string()))).ok();
+                    return Err(e);
+                }
+                reply.send(Ok(())).ok();
+            },
+            Command::Subscribe { event, capacity, reply } => {
+                self.subscribe(event, SubscribeRequest { capacity, reply }).await?;
+            },
+            Command::Release { event, reply } => {
+                self.release(event, Some(reply)).await?;
+            },
+            Command::HasEvent { event, reply } => {
+                reply.send(self.subscriptions.contains_key(&event)).ok();
+            },
+            Command::Disconnect { reply } => return Ok(Control::Disconnect(reply)),
+            Command::Reconnect { reply } => return Ok(Control::Reconnect(reply)),
+        }
+
+        Ok(Control::Continue)
+    }
+
+    // Handle a text message of the server
+    async fn handle_text(&mut self, text: &str) -> JsonRPCResult<()> {
+        let value: Value = match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(e) => {
+                debug!("Invalid JSON received from the server: {:?}", e);
+                return Ok(());
+            }
+        };
+
+        match value {
+            Value::Array(responses) => {
+                for response in responses {
+                    self.handle_response(response).await?;
+                }
+            },
+            response => self.handle_response(response).await?,
         }
 
         Ok(())
     }
 
-    // Route a message received from the server to the event listeners or to the pending request
-    async fn process_response_value(self: &Arc<Self>, value: Value) -> JsonRPCResult<()> {
-        let mut response: JsonRPCResponse = serde_json::from_value(value)?;
+    // Route a message of the server to the event listeners or to its pending request
+    async fn handle_response(&mut self, value: Value) -> JsonRPCResult<()> {
+        let mut response: JsonRPCResponse = match serde_json::from_value(value) {
+            Ok(response) => response,
+            Err(e) => {
+                debug!("Invalid response received from the server: {:?}", e);
+                return Ok(());
+            }
+        };
+
         let Some(id) = response.id else {
             debug!("Received a response without id: {:?}", response);
             return Ok(());
         };
 
-        // Events are notified by the server using the id of the subscribe request.
-        // Because the server may notify an event before the subscribe response is received,
-        // (or during a resubscribe), we must not consume it as the subscribe response.
+        // Events are notified using the id of the subscribe request, even before its response:
+        // an event result is always an object containing the event name
         if is_event_response(&response) {
-            match self.dispatch_event(id, &mut response).await {
-                EventDispatch::Delivered => return Ok(()),
-                EventDispatch::NoListeners(event) => {
-                    // Nobody is listening anymore, unsubscribe from it
-                    debug!("No listener for event {:?} with id {}", event, id);
-                    Arc::clone(self).spawn_release_unused_event(event);
-                    return Ok(());
-                },
-                EventDispatch::Unknown => {}
+            if let Some(event) = self.by_id.get(&id).cloned() {
+                let value = response.result.take().unwrap_or_default();
+                return self.dispatch(event, value).await;
             }
         }
 
-        // send the response to the requester if it matches the ID
-        if !self.resolve_request(id, response).await {
-            debug!("Received a response with unknown id {}", id);
+        match self.pending.remove(&id) {
+            Some(Pending::Call { reply, .. }) => {
+                reply.send(Ok(response)).ok();
+            },
+            Some(Pending::Subscribe { event, replaced, .. }) => self.on_subscribe_response(event, id, replaced, response).await?,
+            Some(Pending::Unsubscribe { event, replace, reply, .. }) => self.on_unsubscribe_response(event, replace, reply, response).await?,
+            None => debug!("Received a response with unknown id {}", id),
         }
 
         Ok(())
+    }
+
+    // Propagate the event to its listeners
+    async fn dispatch(&mut self, event: E, value: Value) -> JsonRPCResult<()> {
+        let Some(subscription) = self.subscriptions.get(&event) else {
+            return Ok(());
+        };
+
+        if subscription.sender.send(value).is_err() {
+            debug!("No listener for event {:?}", event);
+            self.release(event, None).await?;
+        }
+
+        Ok(())
+    }
+
+    // Subscribe a listener to the event
+    async fn subscribe(&mut self, event: E, request: SubscribeRequest) -> JsonRPCResult<()> {
+        if self.stopped {
+            request.reply.send(Err(offline_error())).ok();
+            return Ok(());
+        }
+
+        // Already subscribed or being subscribed: share its channel
+        if let Some(subscription) = self.subscriptions.get_mut(&event) {
+            let receiver = subscription.sender.subscribe();
+            if subscription.subscribing {
+                subscription.waiters.push((receiver, request.reply));
+            } else {
+                request.reply.send(Ok(receiver)).ok();
+            }
+            return Ok(());
+        }
+
+        // Being unsubscribed: subscribe again once done
+        if let Some(requests) = self.unsubscribing.get_mut(&event) {
+            requests.push(request);
+            return Ok(());
+        }
+
+        self.new_subscription(event, vec![request]).await
+    }
+
+    // Create the subscription of the event for these requests
+    // Offline, it is registered and subscribed once connected
+    async fn new_subscription(&mut self, event: E, requests: Vec<SubscribeRequest>) -> JsonRPCResult<()> {
+        let capacity = requests.iter().map(|request| request.capacity).max().unwrap_or(1).max(1);
+        let (sender, _) = broadcast::channel(capacity);
+        let id = self.next_id();
+        let waiters = requests.into_iter()
+            .map(|request| (sender.subscribe(), request.reply))
+            .collect();
+
+        self.by_id.insert(id, event.clone());
+        self.subscriptions.insert(event.clone(), Subscription { id, sender, subscribing: false, waiters, retry_at: None });
+
+        if self.writer.is_some() {
+            self.send_subscribe(event, false).await
+        } else {
+            debug!("Offline, event {:?} will be subscribed once connected", event);
+            self.subscribed(&event);
+            Ok(())
+        }
+    }
+
+    // Send the subscribe request of the event
+    async fn send_subscribe(&mut self, event: E, replaced: bool) -> JsonRPCResult<()> {
+        let Some(subscription) = self.subscriptions.get_mut(&event) else {
+            return Ok(());
+        };
+
+        subscription.subscribing = true;
+        subscription.retry_at = None;
+        let id = subscription.id;
+        let message = request_message(Some(id), "subscribe", &json!(SubscribeParams { notify: Cow::Borrowed(&event) }));
+        let deadline = self.deadline();
+        self.pending.insert(id, Pending::Subscribe { event, deadline, replaced });
+        self.write(message).await
+    }
+
+    // The event is subscribed: give their receivers to the waiting listeners
+    fn subscribed(&mut self, event: &E) {
+        if let Some(subscription) = self.subscriptions.get_mut(event) {
+            subscription.subscribing = false;
+            for (receiver, reply) in take(&mut subscription.waiters) {
+                reply.send(Ok(receiver)).ok();
+            }
+        }
+    }
+
+    // The subscribe failed
+    // With listeners already holding a receiver, the channel stays open and it is subscribed
+    // again later, until the client is stopped or nobody listens to it anymore
+    // Otherwise, the subscription is removed and its waiting listeners get the error
+    fn subscription_failed(&mut self, event: &E, error: impl Fn() -> JsonRPCError) {
+        let Some(subscription) = self.subscriptions.get_mut(event) else {
+            return;
+        };
+
+        if subscription.sender.receiver_count() > subscription.waiters.len() {
+            let delay = self.shared.auto_reconnect_delay().unwrap_or(DEFAULT_AUTO_RECONNECT);
+            debug!("Event {:?} will be subscribed again in {:?}", event, delay);
+            subscription.retry_at = Some(Instant::now() + delay);
+            self.subscribed(event);
+            return;
+        }
+
+        if let Some(subscription) = self.subscriptions.remove(event) {
+            self.by_id.remove(&subscription.id);
+            for (_, reply) in subscription.waiters {
+                reply.send(Err(error())).ok();
+            }
+        }
+    }
+
+    async fn on_subscribe_response(&mut self, event: E, id: usize, replaced: bool, response: JsonRPCResponse) -> JsonRPCResult<()> {
+        // A response of a previous subscription
+        if !self.subscriptions.get(&event).is_some_and(|subscription| subscription.id == id) {
+            return Ok(());
+        }
+
+        match response.error {
+            None => self.subscribed(&event),
+            // The server still has a previous subscription of this event: replace it, only once
+            Some(error) if !replaced && error.code == InternalRpcError::EventAlreadySubscribed.get_code() => {
+                debug!("Event {:?} already subscribed on the server, replacing it", event);
+                self.send_unsubscribe(event, true, None).await?;
+            },
+            Some(error) => {
+                warn!("Error while subscribing to event {:?}: {}", event, error.message);
+                self.subscription_failed(&event, || server_error(&error));
+            },
+        }
+
+        Ok(())
+    }
+
+    // Unsubscribe from the event if it has no receiver anymore
+    // A listener of another caller keeps it subscribed
+    async fn release(&mut self, event: E, reply: Option<Reply<()>>) -> JsonRPCResult<()> {
+        // A subscription waiting for its response is released once subscribed
+        let unused = self.subscriptions.get(&event)
+            .is_some_and(|subscription| !subscription.subscribing && subscription.sender.receiver_count() == 0);
+
+        if !unused {
+            if let Some(reply) = reply {
+                reply.send(Ok(())).ok();
+            }
+            return Ok(());
+        }
+
+        if let Some(subscription) = self.subscriptions.remove(&event) {
+            self.by_id.remove(&subscription.id);
+        }
+
+        debug!("Event {:?} has no listener anymore, unsubscribing", event);
+        if self.writer.is_some() {
+            self.unsubscribing.insert(event.clone(), Vec::new());
+            self.send_unsubscribe(event, false, reply).await
+        } else {
+            // Offline: the server session is already gone
+            if let Some(reply) = reply {
+                reply.send(Ok(())).ok();
+            }
+            Ok(())
+        }
+    }
+
+    async fn send_unsubscribe(&mut self, event: E, replace: bool, reply: Option<Reply<()>>) -> JsonRPCResult<()> {
+        let id = self.next_id();
+        let message = request_message(Some(id), "unsubscribe", &json!(SubscribeParams { notify: Cow::Borrowed(&event) }));
+        let deadline = self.deadline();
+        self.pending.insert(id, Pending::Unsubscribe { event, deadline, replace, reply });
+        self.write(message).await
+    }
+
+    async fn on_unsubscribe_response(&mut self, event: E, replace: bool, reply: Option<Reply<()>>, response: JsonRPCResponse) -> JsonRPCResult<()> {
+        if replace {
+            // The previous subscription is removed, subscribe again
+            if self.subscriptions.get(&event).is_some_and(|subscription| subscription.subscribing) {
+                self.send_subscribe(event, true).await?;
+            }
+            return Ok(());
+        }
+
+        if let Some(reply) = reply {
+            let res = match response.error {
+                // Not subscribed on the server is fine too
+                Some(error) if error.code != InternalRpcError::EventNotSubscribed.get_code() => Err(server_error(&error)),
+                _ => Ok(()),
+            };
+            reply.send(res).ok();
+        }
+
+        self.unsubscribed(event).await
+    }
+
+    // The event is unsubscribed: subscribe the listeners received meanwhile
+    async fn unsubscribed(&mut self, event: E) -> JsonRPCResult<()> {
+        match self.unsubscribing.remove(&event) {
+            Some(requests) if !requests.is_empty() => self.new_subscription(event, requests).await,
+            _ => Ok(()),
+        }
+    }
+
+    // Connected again: subscribe to all the events kept
+    async fn resubscribe(&mut self) -> JsonRPCResult<()> {
+        let events: Vec<E> = self.subscriptions.keys().cloned().collect();
+        for event in events {
+            debug!("Subscribing again to event {:?}", event);
+            self.send_subscribe(event, false).await?;
+        }
+
+        Ok(())
+    }
+
+    // Periodic check of the requests deadlines and of the subscriptions to retry
+    async fn sweep(&mut self) -> JsonRPCResult<()> {
+        let now = Instant::now();
+        self.next_sweep = now + self.timeout_after.clamp(MIN_SWEEP_INTERVAL, MAX_SWEEP_INTERVAL);
+
+        self.expire_requests(now).await?;
+        self.retry_subscriptions(now).await
+    }
+
+    // Subscribe again to the events whose subscribe failed
+    // An event nobody listens to anymore is released instead
+    async fn retry_subscriptions(&mut self, now: Instant) -> JsonRPCResult<()> {
+        let events: Vec<(E, bool)> = self.subscriptions.iter()
+            .filter(|(_, subscription)| subscription.retry_at.is_some_and(|at| at <= now))
+            .map(|(event, subscription)| (event.clone(), subscription.sender.receiver_count() > 0))
+            .collect();
+
+        for (event, listened) in events {
+            if listened {
+                debug!("Retrying to subscribe to event {:?}", event);
+                self.send_subscribe(event, false).await?;
+            } else {
+                self.release(event, None).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    // Fail the requests that reached their deadline and forget the ones whose caller is gone
+    async fn expire_requests(&mut self, now: Instant) -> JsonRPCResult<()> {
+        let expired: Vec<usize> = self.pending.iter()
+            .filter(|(_, pending)| pending.deadline() <= now || pending.is_cancelled())
+            .map(|(id, _)| *id)
+            .collect();
+
+        for id in expired {
+            match self.pending.remove(&id) {
+                Some(Pending::Call { method, deadline, reply }) => {
+                    if deadline <= now {
+                        reply.send(Err(JsonRPCError::TimedOut(method))).ok();
+                    }
+                },
+                Some(Pending::Subscribe { event, .. }) => {
+                    warn!("Subscribe to event {:?} timed out", event);
+                    self.subscription_failed(&event, || JsonRPCError::TimedOut(format!("subscribe {:?}", event)));
+                },
+                Some(Pending::Unsubscribe { event, replace, reply, .. }) => {
+                    if replace {
+                        self.subscription_failed(&event, || JsonRPCError::TimedOut(format!("unsubscribe {:?}", event)));
+                    } else {
+                        if let Some(reply) = reply {
+                            reply.send(Err(JsonRPCError::TimedOut(format!("unsubscribe {:?}", event)))).ok();
+                        }
+                        self.unsubscribed(event).await?;
+                    }
+                },
+                None => {},
+            }
+        }
+
+        Ok(())
+    }
+
+    // The connection is closed: fail the pending requests and keep the subscriptions for the next one
+    async fn on_connection_closed(&mut self) {
+        for (_, pending) in self.pending.drain() {
+            match pending {
+                Pending::Call { reply, .. } => {
+                    reply.send(Err(JsonRPCError::ConnectionError("connection lost".into()))).ok();
+                },
+                // The server session is gone with its subscriptions
+                Pending::Unsubscribe { reply: Some(reply), .. } => {
+                    reply.send(Ok(())).ok();
+                },
+                Pending::Unsubscribe { reply: None, .. } | Pending::Subscribe { .. } => {},
+            }
+        }
+
+        // They are registered and will be subscribed once connected
+        let events: Vec<E> = self.subscriptions.keys().cloned().collect();
+        for event in events {
+            self.subscribed(&event);
+        }
+
+        for (event, requests) in take(&mut self.unsubscribing) {
+            if !requests.is_empty() {
+                // Offline, nothing is sent
+                if let Err(e) = self.new_subscription(event, requests).await {
+                    debug!("Error while registering a subscription: {:?}", e);
+                }
+            }
+        }
+    }
+
+    // Send a message to the server
+    async fn write(&mut self, message: Value) -> JsonRPCResult<()> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(offline_error());
+        };
+
+        with_timeout(self.timeout_after, writer.send(Message::Text(message.to_string().into())), "writing WebSocket message").await??;
+        Ok(())
+    }
+}
+
+// Build a JSON-RPC request, without id for a notification
+fn request_message(id: Option<usize>, method: &str, params: &Value) -> Value {
+    match id {
+        Some(id) => json!({ "jsonrpc": JSON_RPC_VERSION, "id": id, "method": method, "params": params }),
+        None => json!({ "jsonrpc": JSON_RPC_VERSION, "method": method, "params": params }),
     }
 }

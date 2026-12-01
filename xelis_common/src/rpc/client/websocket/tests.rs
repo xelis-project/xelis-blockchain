@@ -9,8 +9,8 @@
 // - any other method returns a "method not found" error
 //
 // It can also be scripted to kill the connections, refuse new ones,
-// notify an event before the subscribe response, or start each session
-// with a stale subscription.
+// notify an event before the subscribe response, start each session
+// with a stale subscription, or fail the next subscribes / unsubscribes.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -101,6 +101,10 @@ struct ServerState {
     subscribe_delay_ms: AtomicU64,
     // Delay in milliseconds before processing an unsubscribe request (0 = none)
     unsubscribe_delay_ms: AtomicU64,
+    // Number of the next subscribe requests to fail with an internal error
+    failing_subscribes: AtomicUsize,
+    // Number of the next unsubscribe requests to fail with an internal error
+    failing_unsubscribes: AtomicUsize,
     // Event already subscribed (with an unknown id) when a session starts
     stale_subscription: Mutex<Option<Value>>,
     // Kill all the live sessions without a close frame
@@ -143,6 +147,8 @@ impl ServerState {
         let result: Result<Value, (i64, &str)> = match method.as_str() {
             "echo" => Ok(params),
             "silent" => return (Vec::new(), None),
+            "subscribe" if take_failure(&self.failing_subscribes) => Err((-32603, "Internal error")),
+            "unsubscribe" if take_failure(&self.failing_unsubscribes) => Err((-32603, "Internal error")),
             "subscribe" => {
                 let delay = self.subscribe_delay_ms.load(Ordering::SeqCst);
                 if delay == 0 {
@@ -228,6 +234,11 @@ impl ServerState {
     }
 }
 
+// Consume one of the failures to script, returns false if there is none left
+fn take_failure(failures: &AtomicUsize) -> bool {
+    failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| count.checked_sub(1)).is_ok()
+}
+
 // Build the JSON-RPC response of a request, if it has an id
 fn rpc_response(id: Option<Value>, result: Result<Value, (i64, &str)>) -> Option<Value> {
     id.map(|id| match result {
@@ -270,6 +281,8 @@ impl MockServer {
             event_before_ack: AtomicBool::new(false),
             subscribe_delay_ms: AtomicU64::new(0),
             unsubscribe_delay_ms: AtomicU64::new(0),
+            failing_subscribes: AtomicUsize::new(0),
+            failing_unsubscribes: AtomicUsize::new(0),
             reading: AtomicBool::new(true),
             stale_subscription: Mutex::new(stale.map(|event| json!(event))),
             kill,
@@ -331,6 +344,16 @@ impl MockServer {
 
     fn set_unsubscribe_delay(&self, delay: Duration) {
         self.state.unsubscribe_delay_ms.store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    // Fail the next subscribe requests
+    fn fail_subscribes(&self, count: usize) {
+        self.state.failing_subscribes.store(count, Ordering::SeqCst);
+    }
+
+    // Fail the next unsubscribe requests
+    fn fail_unsubscribes(&self, count: usize) {
+        self.state.failing_unsubscribes.store(count, Ordering::SeqCst);
     }
 
     fn set_event_before_ack(&self, enabled: bool) {
@@ -459,14 +482,6 @@ async fn recv_raw(receiver: &mut broadcast::Receiver<Value>) -> Value {
         .expect("event channel closed")
 }
 
-async fn receiver_count(client: &WebSocketJsonRPCClient<TestEvent>, event: &TestEvent) -> usize {
-    client.events.lock().await.receiver_count(event)
-}
-
-async fn pending_requests(client: &WebSocketJsonRPCClient<TestEvent>) -> usize {
-    client.requests.lock().await.pending_count()
-}
-
 // Requests
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -484,7 +499,6 @@ async fn call_returns_result_and_server_errors() {
     let err = client.call::<Value>("unknown_method").await.unwrap_err();
     assert!(matches!(err, JsonRPCError::ServerError { code: -32601, .. }), "unexpected error: {:?}", err);
 
-    assert_eq!(pending_requests(&client).await, 0);
 }
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -504,7 +518,6 @@ async fn concurrent_calls_get_their_own_response() {
         assert_eq!(result, json!({ "i": i }));
     }
 
-    assert_eq!(pending_requests(&client).await, 0);
 }
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -524,7 +537,6 @@ async fn batch_maps_each_response_to_its_request() {
     assert!(matches!(second.into_result::<Value>(), Err(JsonRPCError::ServerError { code: -32601, .. })));
     assert_eq!(third.into_result::<Vec<u64>>().unwrap(), vec![1, 2, 3]);
 
-    assert_eq!(pending_requests(&client).await, 0);
 }
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -537,24 +549,10 @@ async fn request_without_response_times_out_and_is_removed() {
     assert!(matches!(err, JsonRPCError::TimedOut(_)), "unexpected error: {:?}", err);
     assert!(start.elapsed() < Duration::from_secs(2), "timed out too late: {:?}", start.elapsed());
 
-    assert_eq!(pending_requests(&client).await, 0);
 
     // The client is still usable
     let result: Value = client.call_with("echo", &json!(1)).await.unwrap();
     assert_eq!(result, json!(1));
-}
-
-#[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropped_caller_is_removed_before_its_deadline() {
-    let server = MockServer::start().await;
-    // Long timeout so the entry can only be removed because its caller is gone
-    let client = server.client_with_timeout(Duration::from_secs(30)).await;
-
-    let res = timeout(Duration::from_millis(100), client.call::<Value>("silent")).await;
-    assert!(res.is_err(), "the silent call should not complete");
-    assert_eq!(server.count_requests("silent").await, 1);
-
-    wait_until!("the cancelled request to be removed", pending_requests(&client).await == 0);
 }
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -574,7 +572,6 @@ async fn pending_requests_fail_when_connection_is_lost() {
         .expect("the request should fail quickly")
         .expect("task");
     assert!(matches!(res, Err(JsonRPCError::ConnectionError(_))), "unexpected result: {:?}", res);
-    assert_eq!(pending_requests(&client).await, 0);
 }
 
 // Connection
@@ -653,7 +650,7 @@ async fn without_auto_reconnect_the_client_stops() {
 
     server.kill_connections();
 
-    wait_until!("the client to stop", !client.is_online() && !client.has_background_task().await);
+    wait_until!("the client to stop", !client.is_online());
     assert!(timeout(WAIT_TIMEOUT, receiver.next()).await.expect("receiver should be closed").is_err());
     assert!(client.subscribe_event_raw(TestEvent::NewBlock, 16).await.is_err());
 
@@ -716,7 +713,6 @@ async fn concurrent_subscriptions_to_the_same_event_are_shared() {
         .unwrap();
 
     assert_eq!(server.count_requests("subscribe").await, 1, "only one subscription on the server");
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 10);
 
     assert_eq!(server.emit(&TestEvent::NewBlock, json!({ "height": 7 })).await, 1);
     for receiver in receivers.iter_mut() {
@@ -824,6 +820,119 @@ async fn stale_server_subscription_is_replaced() {
     assert_eq!(recv_event(&mut receiver).await["height"], 9);
 }
 
+#[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_server_subscription_is_replaced_only_once() {
+    let server = MockServer::start_with_stale_subscription(Some(TestEvent::NewBlock)).await;
+    // The stale subscription can't be removed
+    server.fail_unsubscribes(usize::MAX);
+    let client = server.client().await;
+
+    let res = timeout(WAIT_TIMEOUT, client.subscribe_event::<Value>(TestEvent::NewBlock, 16)).await
+        .expect("the subscribe should fail instead of replacing forever");
+    assert!(matches!(res, Err(JsonRPCError::ServerError { code: -2, .. })), "unexpected result: {:?}", res.err());
+    assert!(!client.has_event(&TestEvent::NewBlock).await);
+
+    assert_eq!(server.count_requests("subscribe").await, 2);
+    assert_eq!(server.count_requests("unsubscribe").await, 1);
+}
+
+#[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_first_subscribe_returns_the_error() {
+    let server = MockServer::start().await;
+    let client = server.client().await;
+
+    server.fail_subscribes(1);
+    let res = client.subscribe_event::<Value>(TestEvent::NewBlock, 16).await;
+    assert!(matches!(res, Err(JsonRPCError::ServerError { code: -32603, .. })), "unexpected result: {:?}", res.err());
+    assert!(!client.has_event(&TestEvent::NewBlock).await);
+
+    // Nothing is retried for it
+    sleep(RECONNECT_DELAY * 4 + Duration::from_secs(1)).await;
+    assert_eq!(server.count_requests("subscribe").await, 1);
+}
+
+#[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_resubscribe_keeps_the_receivers_and_retries() {
+    let server = MockServer::start().await;
+    let client = server.client().await;
+
+    let mut receiver = client.subscribe_event::<Value>(TestEvent::NewBlock, 16).await.unwrap();
+
+    // Subscribing again fails twice after the reconnection
+    server.fail_subscribes(2);
+    server.kill_connections();
+    wait_until!("the client to reconnect", server.connections() == 2 && client.is_online());
+
+    wait_until!("the event to be subscribed again", server.is_subscribed(&TestEvent::NewBlock).await);
+    assert_eq!(server.count_requests("subscribe").await, 4, "initial subscribe, two failures, then success");
+    assert!(client.has_event(&TestEvent::NewBlock).await);
+
+    // The receiver was kept open the whole time
+    assert_eq!(server.emit(&TestEvent::NewBlock, json!({ "height": 3 })).await, 1);
+    assert_eq!(recv_event(&mut receiver).await["height"], 3);
+}
+
+#[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribe_while_retrying_shares_the_subscription() {
+    let server = MockServer::start().await;
+    let client = server.client().await;
+
+    let mut first = client.subscribe_event::<Value>(TestEvent::NewBlock, 16).await.unwrap();
+
+    server.fail_subscribes(1);
+    server.kill_connections();
+    wait_until!("the resubscribe to fail", server.connections() == 2 && server.count_requests("subscribe").await == 2);
+
+    // A new listener gets the same channel right away
+    let mut second = client.subscribe_event::<Value>(TestEvent::NewBlock, 16).await.unwrap();
+
+    wait_until!("the event to be subscribed again", server.is_subscribed(&TestEvent::NewBlock).await);
+    assert_eq!(server.count_requests("subscribe").await, 3);
+
+    assert_eq!(server.emit(&TestEvent::NewBlock, json!({ "height": 4 })).await, 1);
+    assert_eq!(recv_event(&mut first).await["height"], 4);
+    assert_eq!(recv_event(&mut second).await["height"], 4);
+}
+
+#[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_stops_once_nobody_listens() {
+    let server = MockServer::start().await;
+    let client = server.client().await;
+
+    let receiver = client.subscribe_event::<Value>(TestEvent::NewBlock, 16).await.unwrap();
+
+    server.fail_subscribes(usize::MAX);
+    server.kill_connections();
+    wait_until!("the resubscribe to fail", server.connections() == 2 && server.count_requests("subscribe").await >= 2);
+
+    // The last listener leaves without releasing the event, and the server would now accept it
+    drop(receiver);
+    server.fail_subscribes(0);
+    wait_until!("the event to be forgotten", !client.has_event(&TestEvent::NewBlock).await);
+
+    // No more retry, and nothing subscribed for nobody
+    let subscribes = server.count_requests("subscribe").await;
+    sleep(RECONNECT_DELAY * 4 + Duration::from_secs(1)).await;
+    assert_eq!(server.count_requests("subscribe").await, subscribes);
+    assert!(!server.is_subscribed(&TestEvent::NewBlock).await);
+}
+
+#[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receivers_are_closed_once_the_client_is_stopped() {
+    let server = MockServer::start().await;
+    let client = server.client().await;
+
+    let mut receiver = client.subscribe_event::<Value>(TestEvent::NewBlock, 16).await.unwrap();
+
+    // Retrying in the background
+    server.fail_subscribes(usize::MAX);
+    server.kill_connections();
+    wait_until!("the resubscribe to fail", server.connections() == 2 && server.count_requests("subscribe").await >= 2);
+
+    client.disconnect().await.unwrap();
+    assert!(timeout(WAIT_TIMEOUT, receiver.next()).await.expect("receiver should be closed").is_err());
+}
+
 // Requests are bound to their connection
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -845,7 +954,6 @@ async fn requests_fail_immediately_while_offline() {
     let res = client.batch::<1, _>([BatchRequest::without_params("offline_call")]).await;
     assert!(matches!(res, Err(JsonRPCError::ConnectionError(_))), "unexpected result: {:?}", res.map(|_| ()));
     assert!(start.elapsed() < Duration::from_millis(500), "should fail without waiting: {:?}", start.elapsed());
-    assert_eq!(pending_requests(&client).await, 0);
 
     server.set_accepting(true);
     wait_until!("the client to reconnect", client.is_online());
@@ -894,7 +1002,6 @@ async fn messages_queued_for_a_lost_connection_are_dropped() {
     let result: Value = client.call_with("echo", &json!("after reconnect")).await.unwrap();
     assert_eq!(result, json!("after reconnect"));
     assert_eq!(server.count_requests("queued_request").await, 0, "queued requests must not be sent on the new connection");
-    assert_eq!(pending_requests(&client).await, 0);
 }
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -938,7 +1045,6 @@ async fn failed_requests_are_never_sent_on_the_new_connection() {
     }
 
     assert!(failed > 0, "some requests should have been made while the connection was lost");
-    assert_eq!(pending_requests(&client).await, 0);
 }
 
 // Failed connection
@@ -1039,14 +1145,10 @@ async fn subscribe_waiting_for_a_pending_subscribe_shares_it() {
         .unwrap();
 
     assert_eq!(server.count_requests("subscribe").await, 1, "only one subscription on the server");
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 5);
     assert_eq!(server.emit(&TestEvent::NewBlock, json!({ "height": 2 })).await, 1);
     for receiver in receivers.iter_mut() {
         assert_eq!(recv_raw(receiver).await["height"], 2);
     }
-
-    // The per-event lock is forgotten once unused
-    assert_eq!(client.events.lock().await.operations_count(), 0);
 }
 
 #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1104,13 +1206,11 @@ async fn unsubscribe_only_releases_its_receiver() {
     let mut first = client.subscribe_event_raw(TestEvent::NewBlock, 16).await.unwrap();
     let mut second = client.subscribe_event_raw(TestEvent::NewBlock, 16).await.unwrap();
     let third = client.subscribe_event_raw(TestEvent::NewBlock, 16).await.unwrap();
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 3);
     assert_eq!(server.count_requests("subscribe").await, 1);
 
     // The third listener leaves
     drop(third);
     client.release_unused_event(&TestEvent::NewBlock).await.unwrap();
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 2);
     assert_eq!(server.count_requests("unsubscribe").await, 0, "still used by other listeners");
 
     assert_eq!(server.emit(&TestEvent::NewBlock, json!({ "height": 1 })).await, 1);
@@ -1120,7 +1220,6 @@ async fn unsubscribe_only_releases_its_receiver() {
     // The second one leaves, the first one still receives the events
     drop(second);
     client.release_unused_event(&TestEvent::NewBlock).await.unwrap();
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 1);
     assert!(server.is_subscribed(&TestEvent::NewBlock).await);
     assert_eq!(server.emit(&TestEvent::NewBlock, json!({ "height": 2 })).await, 1);
     assert_eq!(recv_raw(&mut first).await["height"], 2);
@@ -1128,7 +1227,6 @@ async fn unsubscribe_only_releases_its_receiver() {
     // The last one leaves: the event is unsubscribed from the server
     drop(first);
     client.release_unused_event(&TestEvent::NewBlock).await.unwrap();
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 0);
     assert!(!client.has_event(&TestEvent::NewBlock).await);
     assert!(!server.is_subscribed(&TestEvent::NewBlock).await);
     assert_eq!(server.count_requests("unsubscribe").await, 1);
@@ -1146,7 +1244,6 @@ async fn wallet_subscription_survives_an_app_leaving() {
     let app_a = client.subscribe_event_raw(TestEvent::NewBlock, 16).await.unwrap();
     let app_b = client.subscribe_event_raw(TestEvent::NewBlock, 16).await.unwrap();
     let app_a_tx = client.subscribe_event_raw(TestEvent::NewTransaction, 16).await.unwrap();
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 3);
 
     // The apps leave and give back their receivers
     drop(app_a);
@@ -1161,7 +1258,6 @@ async fn wallet_subscription_survives_an_app_leaving() {
     // Only the event used by nobody anymore is unsubscribed
     assert!(!server.is_subscribed(&TestEvent::NewTransaction).await);
     assert!(server.is_subscribed(&TestEvent::NewBlock).await);
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 1);
 
     assert_eq!(server.emit(&TestEvent::NewBlock, json!({ "height": 8 })).await, 1);
     assert_eq!(recv_event(&mut wallet).await["height"], 8);
@@ -1181,7 +1277,6 @@ async fn receivers_are_kept_across_reconnection() {
         server.connections() == 2 && client.is_online() && server.is_subscribed(&TestEvent::NewBlock).await
     );
 
-    assert_eq!(receiver_count(&client, &TestEvent::NewBlock).await, 2);
     assert_eq!(server.count_requests("subscribe").await, 2, "subscribed once per connection");
 
     drop(second);

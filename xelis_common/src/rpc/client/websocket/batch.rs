@@ -1,8 +1,15 @@
 use std::{borrow::Cow, fmt::Debug, hash::Hash};
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::{json, Value};
-use crate::rpc::client::{JSON_RPC_VERSION, JsonRPCError, JsonRPCErrorResponse, JsonRPCResult};
-use super::WebSocketJsonRPCClientImpl;
+use serde_json::Value;
+use crate::{
+    rpc::client::{JsonRPCError, JsonRPCErrorResponse, JsonRPCResult},
+    tokio::sync::oneshot
+};
+use super::{
+    connection::Command,
+    utils::{server_error, wait_reply},
+    WebSocketJsonRPCClientImpl
+};
 
 #[derive(Debug, Clone)]
 pub struct BatchRequest<'a> {
@@ -44,13 +51,7 @@ impl BatchResponse {
 
     pub fn into_result<T: DeserializeOwned>(self) -> JsonRPCResult<T> {
         if let Some(error) = self.error {
-            return Err(JsonRPCError::ServerError {
-                code: error.code,
-                message: error.message,
-                data: error
-                    .data
-                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
-            });
+            return Err(server_error(&error));
         }
 
         let result = self.result.unwrap_or(Value::Null);
@@ -64,31 +65,26 @@ impl<E: Serialize + Hash + Eq + Send + Sync + Clone + Debug + 'static> WebSocket
     where
         I: IntoIterator<Item = BatchRequest<'a>>,
     {
-        let requests: Vec<(usize, BatchRequest<'a>)> = requests.into_iter()
-            .map(|request| (self.next_id(), request))
+        let mut receivers = Vec::new();
+        let requests = requests.into_iter()
+            .map(|request| {
+                let (reply, receiver) = oneshot::channel();
+                receivers.push(receiver);
+                (request.method.into_owned(), request.params, reply)
+            })
             .collect();
 
-        let ids: Vec<(usize, &str)> = requests.iter()
-            .map(|(id, request)| (*id, request.method.as_ref()))
-            .collect();
+        self.send_command(Command::Batch { requests })?;
 
-        let payload = requests.iter()
-            .map(|(id, request)| json!({
-                "jsonrpc": JSON_RPC_VERSION,
-                "method": request.method,
-                "id": id,
-                "params": request.params
-            }))
-            .collect();
-
-        let receivers = self.queue_requests(&ids, &Value::Array(payload)).await?;
-
-        // Each request is expired by the client on its own deadline,
-        // so we can wait for them one after the other
+        // Each request is expired on its own deadline, so we can wait for them one after the other
         let mut results = Vec::with_capacity(receivers.len());
-        for ((id, _), receiver) in ids.into_iter().zip(receivers) {
-            let response = Self::wait_response(receiver, id).await?;
-            results.push(BatchResponse { id, result: response.result, error: response.error });
+        for receiver in receivers {
+            let response = wait_reply(receiver).await?;
+            results.push(BatchResponse {
+                id: response.id.unwrap_or_default(),
+                result: response.result,
+                error: response.error
+            });
         }
 
         results.try_into().map_err(|_| JsonRPCError::InvalidBatch)
