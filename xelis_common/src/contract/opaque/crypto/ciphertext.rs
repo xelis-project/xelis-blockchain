@@ -295,7 +295,7 @@ mod tests {
     };
 
     use crate::contract::{EQ_32_BYTES_GAS, HASH_32_BYTES_GAS, POINT_COMPRESSION_GAS_COST};
-    use xelis_vm::{GasMapKey, OpaqueValue, OwnedValue};
+    use xelis_vm::{OpaqueValue, OwnedValue};
 
     use super::*;
 

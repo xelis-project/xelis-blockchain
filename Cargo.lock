@@ -3597,7 +3597,7 @@ dependencies = [
 [[package]]
 name = "silex-assembler"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "log",
  "silex-bytecode",
@@ -3608,7 +3608,7 @@ dependencies = [
 [[package]]
 name = "silex-ast"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "indexmap",
  "silex-types",
@@ -3617,9 +3617,10 @@ dependencies = [
 [[package]]
 name = "silex-builder"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "hex",
+ "indexmap",
  "log",
  "matriochka",
  "paste",
@@ -3632,7 +3633,7 @@ dependencies = [
 [[package]]
 name = "silex-bytecode"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "hex",
  "indexmap",
@@ -3645,7 +3646,7 @@ dependencies = [
 [[package]]
 name = "silex-compiler"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "log",
  "silex-ast",
@@ -3658,7 +3659,7 @@ dependencies = [
 [[package]]
 name = "silex-environment"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "better_any",
  "futures",
@@ -3673,7 +3674,7 @@ dependencies = [
 [[package]]
 name = "silex-lexer"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "log",
  "silex-ast",
@@ -3684,7 +3685,7 @@ dependencies = [
 [[package]]
 name = "silex-parser"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "indexmap",
  "log",
@@ -3700,7 +3701,7 @@ dependencies = [
 [[package]]
 name = "silex-types"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "hashbrown 0.17.1",
  "hex",
@@ -3719,7 +3720,7 @@ dependencies = [
 [[package]]
 name = "silex-types-macros"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -4961,7 +4962,7 @@ dependencies = [
 [[package]]
 name = "xelis-vm"
 version = "0.1.0"
-source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#83dce1272034c7051929c3c5f98b9133fe2f65db"
+source = "git+https://github.com/xelis-project/xelis-vm?branch=dev#b88b8bc447ef036de014bf46758fe5235f488e4a"
 dependencies = [
  "futures",
  "indexmap",
