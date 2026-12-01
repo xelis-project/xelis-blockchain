@@ -16,12 +16,11 @@ use actix_web::{
 };
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
 use serde_json::{json, Value};
 use xelis_common::{
     api::{
         EventResult,
-        daemon::NotifyEvent as DaemonNotifyEvent,
         wallet::NotifyEvent
     },
     rpc::{
@@ -33,8 +32,7 @@ use xelis_common::{
     },
     tokio::{
         spawn_task,
-        sync::{broadcast::error::RecvError, RwLock},
-        task
+        sync::RwLock
     }
 };
 
@@ -47,7 +45,7 @@ use crate::{
         XSWDProvider,
         XSWDHandler,
         XSWD,
-        XSWDResponse,
+        XSWDSink,
     },
     config::XSWD_BIND_ADDRESS
 };
@@ -106,7 +104,6 @@ where
 {
     // All applications connected to the wallet
     applications: RwLock<HashMap<WebSocketSessionShared<Self>, AppStateShared>>,
-    node_events: RwLock<HashMap<DaemonNotifyEvent, HashMap<AppStateShared, task::JoinHandle<()>>>>,
     xswd: XSWD<W>,
 }
 
@@ -120,7 +117,6 @@ where
         Self {
             applications: RwLock::new(HashMap::new()),
             xswd: XSWD::new(handler),
-            node_events: RwLock::new(HashMap::new()),
         }
     }
 
@@ -206,66 +202,7 @@ where
         // Application is already registered, verify permission and call the method
         if let Some(app) = app_state {
             debug!("Application {} is already registered, handling request...", app.get_name());
-            match self.xswd.on_request(self, &app, message).await? {
-                XSWDResponse::Request(v) => Ok(v),
-                XSWDResponse::Event(event, stream, response) => {
-                    match stream {
-                        Some((mut stream, id)) => {
-                            let session = session.clone();
-                            let handle = spawn_task("xswd-event-listener", async move {
-                                loop {
-                                    let value = match stream.recv().await {
-                                        Ok(value) => value,
-                                        // The application is too slow, skip the missed events and continue
-                                        Err(RecvError::Lagged(skipped)) => {
-                                            warn!("Application lagged behind, {} events skipped", skipped);
-                                            continue;
-                                        },
-                                        Err(RecvError::Closed) => break,
-                                    };
-
-                                    // we need to map the result to the requested id
-                                    let response = RpcResponse::new(Cow::Borrowed(&id), Cow::Borrowed(&value));
-                                    if let Err(e) = session.send_json(response).await {
-                                        error!("Error while sending event notification to session: {}", e);
-                                        break;
-                                    }
-                                }
-                            });
-
-                            // XSWD only returns a stream for a new subscription of the app,
-                            // a listener still registered is a stale one
-                            let previous = {
-                                let mut events = self.node_events.write().await;
-                                events.entry(event)
-                                    .or_insert_with(HashMap::new)
-                                    .insert(app.clone(), handle)
-                            };
-
-                            if let Some(previous) = previous {
-                                previous.abort();
-                            }
-                        },
-                        None => {
-                            let listener = {
-                                let mut events = self.node_events.write().await;
-                                let listener = events.get_mut(&event)
-                                    .and_then(|apps| apps.remove(&app));
-                                if events.get(&event).is_some_and(HashMap::is_empty) {
-                                    events.remove(&event);
-                                }
-                                listener
-                            };
-
-                            if let Some(listener) = listener {
-                                self.xswd.stop_node_event_listener(&event, listener).await;
-                            }
-                        },
-                    };
-
-                    Ok(response)
-                }
-            }
+            self.xswd.on_request(self, &app, message, session).await
         } else {
             debug!("Application is not registered, registering it...");
             let app_data: ApplicationData = serde_json::from_slice(&message)
@@ -295,6 +232,18 @@ where
 }
 
 #[async_trait]
+impl<W> XSWDSink for WebSocketSessionShared<XSWDWebSocketHandler<W>>
+where
+    W: ShareableTid<'static> + XSWDHandler
+{
+    async fn send(&self, message: Value) {
+        if let Err(e) = self.send_json(message).await {
+            debug!("Error while sending a daemon event to the application: {}", e);
+        }
+    }
+}
+
+#[async_trait]
 impl<W> WebSocketHandler for XSWDWebSocketHandler<W>
 where
     W: ShareableTid<'static> + XSWDHandler
@@ -306,24 +255,6 @@ where
         };
 
         if let Some(app) = app {
-            // Stop forwarding the daemon events to this application
-            let listeners = {
-                let mut events = self.node_events.write().await;
-                let mut listeners = Vec::new();
-                events.retain(|event, apps| {
-                    if let Some(listener) = apps.remove(&app) {
-                        listeners.push((event.clone(), listener));
-                    }
-
-                    !apps.is_empty()
-                });
-                listeners
-            };
-
-            for (event, listener) in listeners {
-                self.xswd.stop_node_event_listener(&event, listener).await;
-            }
-
             self.xswd.on_close(app).await?;
         }
 

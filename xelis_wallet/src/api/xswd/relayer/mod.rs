@@ -7,23 +7,16 @@ use async_trait::async_trait;
 use futures::{stream, StreamExt};
 use log::{debug, error};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use xelis_common::{
-    api::{
-        daemon::NotifyEvent as DaemonNotifyEvent,
-        wallet::NotifyEvent,
-        EventResult
-    },
+    api::{wallet::NotifyEvent, EventResult},
     rpc::{
         RPCHandler,
         RpcResponse,
         RpcResponseError,
         ShareableTid,
     },
-    tokio::{
-        sync::RwLock,
-        task::JoinHandle
-    }
+    tokio::sync::RwLock
 };
 
 use crate::api::ApplicationDataRelayer;
@@ -33,8 +26,7 @@ use super::{
     AppStateShared,
     XSWDHandler,
     XSWDProvider,
-    XSWD,
-    XSWDResponse
+    XSWD
 };
 
 use client::*;
@@ -140,14 +132,8 @@ where
     }
 
     #[inline(always)]
-    pub async fn on_message(&self, state: &AppStateShared, message: &[u8]) -> Result<XSWDResponse, RpcResponseError> {
-        self.xswd.on_request(self, state, message).await
-    }
-
-    // Stop forwarding a daemon event to an application
-    #[inline(always)]
-    pub async fn stop_node_event_listener(&self, event: &DaemonNotifyEvent, listener: JoinHandle<()>) {
-        self.xswd.stop_node_event_listener(event, listener).await
+    pub async fn on_message(&self, state: &AppStateShared, message: &[u8], client: &Client) -> Result<Option<Value>, RpcResponseError> {
+        self.xswd.on_request(self, state, message, client).await
     }
 
     pub async fn on_close(&self, state: AppStateShared) {

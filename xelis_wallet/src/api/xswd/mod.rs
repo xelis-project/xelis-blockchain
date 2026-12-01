@@ -5,7 +5,7 @@ mod relayer;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, mem::take};
 use anyhow::{Context as _, Error};
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -21,14 +21,14 @@ use xelis_common::{
         SubscribeParams
     },
     async_handler,
-    crypto::elgamal::PublicKey as DecompressedPublicKey,
     rpc::*,
     tokio::{
-        sync::{Semaphore, broadcast},
-        task::JoinHandle
+        sync::{Semaphore, broadcast::{self, error::RecvError}},
+        task::JoinHandle,
+        spawn_task
     }
 };
-use log::{debug, info};
+use log::{debug, info, warn};
 
 pub use error::XSWDError;
 pub use types::*;
@@ -53,9 +53,11 @@ where
     semaphore: Semaphore
 }
 
-pub enum XSWDResponse {
-    Request(Option<Value>),
-    Event(DaemonNotifyEvent, Option<(broadcast::Receiver<Value>, Option<Id>)>, Option<Value>)
+// Connection of an application, used to send it the daemon events it subscribed to
+// Once the application is closed, its forwarding stops
+#[async_trait]
+pub trait XSWDSink: Clone + Send + Sync + 'static {
+    async fn send(&self, message: Value);
 }
 
 #[async_trait]
@@ -66,12 +68,9 @@ pub trait XSWDHandler {
     // Handler function to cancel the request permission from app (app has disconnected)
     async fn cancel_request_permission(&self, app_state: &AppStateShared) -> Result<(), ErrorWithKind>;
 
-    // Public key to use to verify the signature
-    async fn get_public_key(&self) -> Result<&DecompressedPublicKey, ErrorWithKind>;
-
     // Call a node RPC method through the wallet current connection
     // The subscribe / unsubscribe methods are handled by `subscribe_node_event`
-    async fn call_node_with(&self, app_state: &AppStateShared, request: RpcRequest) -> Result<XSWDResponse, RpcResponseError>;
+    async fn call_node_with(&self, app_state: &AppStateShared, request: RpcRequest) -> Result<Option<Value>, RpcResponseError>;
 
     // Subscribe to a daemon event for an application through the wallet current connection
     // The subscription is shared with the wallet and the other applications:
@@ -210,9 +209,12 @@ where
         }))
     }
 
-    pub async fn on_request<P>(&self, provider: &P, app: &AppStateShared, message: &[u8]) -> Result<XSWDResponse, RpcResponseError>
+    // Handle a request of the application
+    // The sink is used to send it the daemon events it subscribes to
+    pub async fn on_request<P, S>(&self, provider: &P, app: &AppStateShared, message: &[u8], sink: &S) -> Result<Option<Value>, RpcResponseError>
     where
-        P: XSWDProvider
+        P: XSWDProvider,
+        S: XSWDSink
     {
         let mut request = parse_request_from_bytes(message)?;
         // Redirect all node methods to the node method handler
@@ -220,7 +222,7 @@ where
             // Remove the 5 first chars (node.)
             request.method = request.method[5..].into();
             if matches!(request.method.as_str(), "subscribe" | "unsubscribe") {
-                return self.on_node_subscription(app, request).await
+                return self.on_node_subscription(app, request, sink).await
             }
 
             let wallet = self.handler.get_data();
@@ -245,7 +247,7 @@ where
             app.set_requesting(false);
         }
 
-        Ok(XSWDResponse::Request(self.execute_method(app, request).await))
+        Ok(self.execute_method(app, request).await)
     }
 
     pub async fn on_close(&self, app: AppStateShared) -> Result<(), Error> {
@@ -258,8 +260,11 @@ where
         }
 
         self.events.on_close(&app).await;
-        // Its listeners are stopped by the transport with `stop_node_event_listener`
-        app.node_events().lock().await.clear();
+
+        let node_events = take(&mut *app.node_events().lock().await);
+        for (event, listener) in node_events {
+            self.stop_node_event(&event, listener).await;
+        }
 
         self.handler.get_data()
             .on_app_disconnect(app).await
@@ -268,7 +273,7 @@ where
     // Subscribe / unsubscribe the application to a daemon event
     // Like the daemon, an application can't subscribe twice to the same event
     // and can only unsubscribe from an event it subscribed to
-    async fn on_node_subscription(&self, app: &AppStateShared, mut request: RpcRequest) -> Result<XSWDResponse, RpcResponseError> {
+    async fn on_node_subscription<S: XSWDSink>(&self, app: &AppStateShared, mut request: RpcRequest, sink: &S) -> Result<Option<Value>, RpcResponseError> {
         let id = request.id.take();
         let params: SubscribeParams<DaemonNotifyEvent> = serde_json::from_value(
             request.params.take()
@@ -283,7 +288,7 @@ where
         // can't subscribe twice to the same event
         let mut node_events = app.node_events().lock().await;
         if request.method == "subscribe" {
-            if node_events.contains(&event) {
+            if node_events.contains_key(&event) {
                 return Err(RpcResponseError::new(id, InternalRpcError::EventAlreadySubscribed))
             }
 
@@ -292,25 +297,23 @@ where
                 .map_err(|e| RpcResponseError::new(id.clone(), e))?;
 
             debug!("Application {} subscribed to daemon event {:?}", app.get_name(), event);
-            node_events.insert(event.clone());
-
-            // The transport forwards the events of this receiver to the application
-            Ok(XSWDResponse::Event(event, Some((receiver, id)), response))
+            let listener = spawn_task("xswd-node-event", forward_node_events(receiver, id, sink.clone()));
+            node_events.insert(event, listener);
         } else {
-            if !node_events.remove(&event) {
-                return Err(RpcResponseError::new(id, InternalRpcError::EventNotSubscribed))
-            }
+            let listener = node_events.remove(&event)
+                .ok_or_else(|| RpcResponseError::new(id.clone(), InternalRpcError::EventNotSubscribed))?;
 
             debug!("Application {} unsubscribed from daemon event {:?}", app.get_name(), event);
-            // The transport stops its listener with `stop_node_event_listener`
-            Ok(XSWDResponse::Event(event, None, response))
+            self.stop_node_event(&event, listener).await;
         }
+
+        Ok(response)
     }
 
     // Stop forwarding a daemon event to an application
     // The listener task owns the receiver of the application: once it is dropped,
     // the daemon event is unsubscribed if nobody else listens to it
-    pub async fn stop_node_event_listener(&self, event: &DaemonNotifyEvent, listener: JoinHandle<()>) {
+    async fn stop_node_event(&self, event: &DaemonNotifyEvent, listener: JoinHandle<()>) {
         listener.abort();
         // Wait for the task to be dropped, so its receiver is released
         let _ = listener.await;
@@ -384,6 +387,24 @@ where
                 }
             }
         }
+    }
+}
+
+// Forward the daemon events to the application until the listener is stopped
+// The results are mapped to the id of its subscribe request
+async fn forward_node_events<S: XSWDSink>(mut receiver: broadcast::Receiver<Value>, id: Option<Id>, sink: S) {
+    loop {
+        let value = match receiver.recv().await {
+            Ok(value) => value,
+            // The application is too slow, skip the missed events and continue
+            Err(RecvError::Lagged(skipped)) => {
+                warn!("Application lagged behind, {} daemon events skipped", skipped);
+                continue;
+            },
+            Err(RecvError::Closed) => break,
+        };
+
+        sink.send(json!(RpcResponse::new(Cow::Borrowed(&id), Cow::Owned(value)))).await;
     }
 }
 

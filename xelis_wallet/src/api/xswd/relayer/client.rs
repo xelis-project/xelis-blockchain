@@ -1,23 +1,23 @@
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Context;
 
+use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
-use log::{debug, error, warn};
-use serde_json::json;
+use log::{debug, error};
+use serde_json::Value;
 use tokio_tungstenite_wasm::{
     WebSocketStream,
     Message,
     connect,
 };
 use xelis_common::{
-    api::daemon::NotifyEvent,
-    rpc::{RpcResponse, ShareableTid},
+    rpc::ShareableTid,
     tokio::{
         select,
         spawn_task,
         time::sleep,
-        sync::{broadcast::error::RecvError, Mutex, mpsc},
+        sync::{Mutex, mpsc},
         task
     }
 };
@@ -29,13 +29,12 @@ use crate::api::{
     AppStateShared,
     EncryptionMode,
     XSWDHandler,
-    XSWDResponse,
+    XSWDSink,
 };
 
 pub struct ClientImpl {
     target: String,
     sender: Mutex<Option<mpsc::Sender<String>>>,
-    events: Mutex<HashMap<NotifyEvent, task::JoinHandle<()>>>,
     connected: AtomicBool,
     auto_reconnect: bool,
     task_handle: Mutex<Option<task::JoinHandle<()>>>
@@ -43,22 +42,14 @@ pub struct ClientImpl {
 
 pub type Client = Arc<ClientImpl>;
 
-impl ClientImpl {
-    // Stop forwarding all the daemon events to the application
-    async fn stop_event_listeners<W>(&self, relayer: &XSWDRelayerShared<W>)
-    where
-        W: ShareableTid<'static> + XSWDHandler
-    {
-        let listeners = {
-            let mut events = self.events.lock().await;
-            events.drain().collect::<Vec<_>>()
-        };
-
-        for (event, listener) in listeners {
-            relayer.stop_node_event_listener(&event, listener).await;
-        }
+#[async_trait]
+impl XSWDSink for Client {
+    async fn send(&self, message: Value) {
+        self.send_message(message).await;
     }
+}
 
+impl ClientImpl {
     pub async fn new<W>(
         target: String,
         relayer: XSWDRelayerShared<W>,
@@ -79,7 +70,6 @@ impl ClientImpl {
         let client = Arc::new(Self {
             target,
             sender: Mutex::new(Some(sender)),
-            events: Mutex::new(HashMap::new()),
             connected: AtomicBool::new(true),
             auto_reconnect,
             task_handle: Mutex::new(None),
@@ -126,7 +116,6 @@ impl ClientImpl {
                     }
                 }
 
-                client.stop_event_listeners(&relayer).await;
                 relayer.on_close(state).await;
 
                 client.task_handle.lock().await.take();
@@ -220,57 +209,9 @@ impl ClientImpl {
                     };
 
                     let output = cipher.decrypt(bytes)?;
-                    let response = match relayer.on_message(state, &output).await {
-                        Ok(response) => match response {
-                            XSWDResponse::Request(value) => match value {
-                                Some(v) => v,
-                                None => continue,
-                            },
-                            XSWDResponse::Event(event, stream, value) => {
-                                match stream {
-                                    Some((mut stream, id)) => {
-                                        // spawn a task to handle the event stream
-                                        let listener_client = client.clone();
-                                        let handle = spawn_task("xswd-relayer-event-listener", async move {
-                                            loop {
-                                                let value = match stream.recv().await {
-                                                    Ok(value) => value,
-                                                    // The application is too slow, skip the missed events and continue
-                                                    Err(RecvError::Lagged(skipped)) => {
-                                                        warn!("Application lagged behind, {} events skipped", skipped);
-                                                        continue;
-                                                    },
-                                                    Err(RecvError::Closed) => break,
-                                                };
-
-                                                let response = json!(RpcResponse::new(Cow::Borrowed(&id), Cow::Borrowed(&value)));
-                                                if !listener_client.send_message(response.to_string()).await {
-                                                    break;
-                                                }
-                                            }
-                                        });
-
-                                        // XSWD only returns a stream for a new subscription of the app,
-                                        // a listener still registered is a stale one
-                                        let previous = client.events.lock().await.insert(event, handle);
-                                        if let Some(previous) = previous {
-                                            previous.abort();
-                                        }
-                                    },
-                                    None => {
-                                        let listener = client.events.lock().await.remove(&event);
-                                        if let Some(listener) = listener {
-                                            relayer.stop_node_event_listener(&event, listener).await;
-                                        }
-                                    }
-                                }
-
-                                match value {
-                                    Some(v) => v,
-                                    None => continue,
-                                }
-                            },
-                        },
+                    let response = match relayer.on_message(state, &output, client).await {
+                        Ok(Some(response)) => response,
+                        Ok(None) => continue,
                         Err(e) => e.to_json()
                     };
 

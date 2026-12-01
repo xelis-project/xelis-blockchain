@@ -115,7 +115,6 @@ use {
         PermissionRequest,
         XSWDHandler,
         Permission,
-        XSWDResponse,
     },
     xelis_common::{
         error::ErrorWithKind,
@@ -134,8 +133,7 @@ use {
             },
             oneshot,
         },
-        api::daemon::NotifyEvent as DaemonNotifyEvent,
-        crypto::elgamal::PublicKey as DecompressedPublicKey
+        api::daemon::NotifyEvent as DaemonNotifyEvent
     }
 };
 
@@ -1676,11 +1674,7 @@ impl XSWDHandler for Arc<Wallet> {
         Err(WalletError::NoHandlerAvailable.into())
     }
 
-    async fn get_public_key(&self) -> Result<&DecompressedPublicKey, ErrorWithKind> {
-        Ok(self.get_keypair().get_public_key())
-    }
-
-    async fn call_node_with(&self, _: &AppStateShared, request: RpcRequest) -> Result<XSWDResponse, RpcResponseError> {
+    async fn call_node_with(&self, _: &AppStateShared, request: RpcRequest) -> Result<Option<Value>, RpcResponseError> {
         let id = request.id;
         #[cfg(feature = "network_handler")]
         {
@@ -1702,7 +1696,7 @@ impl XSWDHandler for Arc<Wallet> {
                         None
                     };
 
-                    return Ok(XSWDResponse::Request(response))
+                    return Ok(response)
                 }
             }
         }

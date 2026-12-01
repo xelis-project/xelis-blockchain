@@ -1,7 +1,7 @@
 use indexmap::{IndexMap, IndexSet};
 use serde::{Serialize, Deserialize};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fmt,
     hash::{Hash, Hasher},
     sync::{
@@ -13,7 +13,10 @@ use xelis_common::{
     api::daemon::NotifyEvent as DaemonNotifyEvent,
     rpc::{RpcRequest, tid},
     serializer::{Error as SerializationError, *},
-    tokio::sync::Mutex
+    tokio::{
+        sync::Mutex,
+        task::JoinHandle
+    }
 };
 
 use super::trim_wallet_prefix;
@@ -40,8 +43,8 @@ pub struct AppState {
     // Do we have a pending request?
     is_requesting: AtomicBool,
     // Daemon events subscribed by the application
-    // Its listener tasks are owned by the transport (XSWD server or relayer)
-    node_events: Mutex<HashSet<DaemonNotifyEvent>>,
+    // with the task forwarding them to the application
+    node_events: Mutex<HashMap<DaemonNotifyEvent, JoinHandle<()>>>,
 }
 
 tid!(AppState);
@@ -71,7 +74,7 @@ impl AppState {
             url: data.url,
             permissions: Mutex::new(data.permissions.into_iter().map(|k| (trim_wallet_prefix(&k).to_owned(), Permission::Ask)).collect()),
             is_requesting: AtomicBool::new(false),
-            node_events: Mutex::new(HashSet::new()),
+            node_events: Mutex::new(HashMap::new()),
         }
     }
 
@@ -83,7 +86,7 @@ impl AppState {
             url: data.url,
             permissions: Mutex::new(permissions),
             is_requesting: AtomicBool::new(false),
-            node_events: Mutex::new(HashSet::new()),
+            node_events: Mutex::new(HashMap::new()),
         }
     }
 
@@ -129,7 +132,7 @@ impl AppState {
 
     // Daemon events subscribed by the application
     #[inline(always)]
-    pub(super) fn node_events(&self) -> &Mutex<HashSet<DaemonNotifyEvent>> {
+    pub(super) fn node_events(&self) -> &Mutex<HashMap<DaemonNotifyEvent, JoinHandle<()>>> {
         &self.node_events
     }
 }

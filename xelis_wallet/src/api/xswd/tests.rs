@@ -3,8 +3,7 @@
 // A fake wallet keeps a broadcast channel per daemon event, like the daemon connection does:
 // each listener holds a receiver, and the event is unsubscribed from the daemon
 // once it has no receiver anymore.
-// The tests play the role of the transport: they run the listener tasks
-// holding the receivers and stop them with `stop_node_event_listener`.
+// A test sink records the messages sent to each application.
 
 use std::{
     collections::HashMap,
@@ -20,14 +19,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use xelis_common::{
     api::daemon::NotifyEvent as DaemonNotifyEvent,
-    crypto::elgamal::PublicKey as DecompressedPublicKey,
     error::ErrorWithKind,
     rpc::{tid, InternalRpcError, RPCHandler, RpcRequest, RpcResponseError},
     tokio::{
         self,
-        sync::broadcast,
-        task::JoinHandle,
-        time::sleep
+        sync::{broadcast, Semaphore},
+        time::{sleep, timeout}
     }
 };
 use super::{
@@ -38,14 +35,19 @@ use super::{
     PermissionResult,
     XSWDHandler,
     XSWDProvider,
-    XSWDResponse,
+    XSWDSink,
     XSWD
 };
+
+// Maximum time to wait for a message
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct FakeWallet {
     // Channel per daemon event subscribed
     channels: StdMutex<HashMap<DaemonNotifyEvent, broadcast::Sender<Value>>>,
+    // Capacity of the channels, 16 if not set
+    capacity: AtomicUsize,
     // Events unsubscribed from the daemon
     released: StdMutex<Vec<DaemonNotifyEvent>>,
     // Number of subscribe calls
@@ -67,6 +69,13 @@ impl FakeWallet {
     fn is_released(&self, event: &DaemonNotifyEvent) -> bool {
         self.released.lock().unwrap().contains(event)
     }
+
+    // Notify the event like the daemon does
+    fn emit(&self, event: &DaemonNotifyEvent, value: Value) {
+        let channels = self.channels.lock().unwrap();
+        let sender = channels.get(event).expect("event subscribed");
+        sender.send(value).expect("at least one listener");
+    }
 }
 
 #[async_trait]
@@ -79,11 +88,7 @@ impl XSWDHandler for Arc<FakeWallet> {
         Ok(())
     }
 
-    async fn get_public_key(&self) -> Result<&DecompressedPublicKey, ErrorWithKind> {
-        unimplemented!("not used by these tests")
-    }
-
-    async fn call_node_with(&self, _: &AppStateShared, _: RpcRequest) -> Result<XSWDResponse, RpcResponseError> {
+    async fn call_node_with(&self, _: &AppStateShared, _: RpcRequest) -> Result<Option<Value>, RpcResponseError> {
         unimplemented!("not used by these tests")
     }
 
@@ -97,9 +102,14 @@ impl XSWDHandler for Arc<FakeWallet> {
             return Err(InternalRpcError::InternalError("daemon unavailable".into()));
         }
 
+        let capacity = match self.capacity.load(Ordering::SeqCst) {
+            0 => 16,
+            capacity => capacity,
+        };
+
         let mut channels = self.channels.lock().unwrap();
         let sender = channels.entry(event)
-            .or_insert_with(|| broadcast::channel(16).0);
+            .or_insert_with(|| broadcast::channel(capacity).0);
 
         Ok(sender.subscribe())
     }
@@ -128,6 +138,43 @@ impl XSWDProvider for NoProvider {
     }
 }
 
+// Records the messages sent to an application
+#[derive(Clone, Default)]
+struct TestSink {
+    messages: Arc<StdMutex<Vec<Value>>>,
+    // When set, each message waits for a permit before being sent
+    gate: Option<Arc<Semaphore>>,
+}
+
+impl TestSink {
+    fn messages(&self) -> Vec<Value> {
+        self.messages.lock().unwrap().clone()
+    }
+
+    // Wait until a message satisfies the condition
+    async fn wait_for(&self, condition: impl Fn(&Value) -> bool) -> Value {
+        timeout(WAIT_TIMEOUT, async {
+            loop {
+                if let Some(message) = self.messages().into_iter().find(|message| condition(message)) {
+                    return message;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("message not received in time")
+    }
+}
+
+#[async_trait]
+impl XSWDSink for TestSink {
+    async fn send(&self, message: Value) {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.expect("gate open").forget();
+        }
+
+        self.messages.lock().unwrap().push(message);
+    }
+}
+
 fn setup() -> (XSWD<Arc<FakeWallet>>, Arc<FakeWallet>) {
     let wallet = Arc::new(FakeWallet::default());
     let xswd = XSWD::new(RPCHandler::new(Arc::clone(&wallet), None));
@@ -146,39 +193,23 @@ fn app(id: u8) -> AppStateShared {
     Arc::new(AppState::new(data))
 }
 
-fn request(method: &str, event: &DaemonNotifyEvent) -> Vec<u8> {
-    json!({
+// Send the request and returns the response, or the error code
+async fn send(xswd: &XSWD<Arc<FakeWallet>>, app: &AppStateShared, sink: &TestSink, method: &str, event: &DaemonNotifyEvent) -> Result<Value, i64> {
+    let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
         "params": { "notify": event }
-    }).to_string().into_bytes()
-}
+    });
 
-// Send the request and returns the receiver to listen (on subscribe), or the error code
-async fn send(xswd: &XSWD<Arc<FakeWallet>>, app: &AppStateShared, method: &str, event: &DaemonNotifyEvent) -> Result<Option<broadcast::Receiver<Value>>, i64> {
-    match xswd.on_request(&NoProvider, app, &request(method, event)).await {
-        Ok(XSWDResponse::Event(received, stream, response)) => {
-            assert_eq!(&received, event);
-            assert_eq!(stream.is_some(), method == "node.subscribe", "a stream is only returned on subscribe");
+    match xswd.on_request(&NoProvider, app, request.to_string().as_bytes(), sink).await {
+        Ok(response) => {
             let response = response.expect("a response for a request with an id");
             assert_eq!(response["result"], true);
-            Ok(stream.map(|(receiver, _)| receiver))
+            Ok(response)
         },
-        Ok(XSWDResponse::Request(_)) => panic!("expected an event response"),
         Err(e) => Err(e.to_json()["error"]["code"].as_i64().expect("error code")),
     }
-}
-
-// Subscribe the application and start its listener, like a transport does
-async fn subscribe(xswd: &XSWD<Arc<FakeWallet>>, app: &AppStateShared, event: &DaemonNotifyEvent) -> JoinHandle<()> {
-    let mut receiver = send(xswd, app, "node.subscribe", event).await
-        .expect("subscribe")
-        .expect("a receiver to listen");
-
-    tokio::spawn(async move {
-        while receiver.recv().await.is_ok() {}
-    })
 }
 
 async fn tracked_events(app: &AppStateShared) -> usize {
@@ -186,53 +217,91 @@ async fn tracked_events(app: &AppStateShared) -> usize {
 }
 
 #[tokio::test]
-async fn unsubscribe_then_stopping_the_listener_releases_the_event() {
+async fn subscribed_events_are_forwarded_with_the_request_id() {
     let (xswd, wallet) = setup();
     let app = app(1);
+    let sink = TestSink::default();
     let event = DaemonNotifyEvent::NewBlock;
 
-    let listener = subscribe(&xswd, &app, &event).await;
+    send(&xswd, &app, &sink, "node.subscribe", &event).await.unwrap();
     assert_eq!(wallet.listeners(&event), 1);
-    assert_eq!(tracked_events(&app).await, 1);
 
-    send(&xswd, &app, "node.unsubscribe", &event).await.unwrap();
+    wallet.emit(&event, json!({ "height": 1 }));
+    let message = sink.wait_for(|message| message["result"]["height"] == 1).await;
+    assert_eq!(message["id"], 1);
+}
+
+#[tokio::test]
+async fn unsubscribe_stops_forwarding_and_releases_the_event() {
+    let (xswd, wallet) = setup();
+    let app = app(1);
+    let sink = TestSink::default();
+    let event = DaemonNotifyEvent::NewBlock;
+
+    send(&xswd, &app, &sink, "node.subscribe", &event).await.unwrap();
+    send(&xswd, &app, &sink, "node.unsubscribe", &event).await.unwrap();
+
     assert_eq!(tracked_events(&app).await, 0);
-
-    xswd.stop_node_event_listener(&event, listener).await;
     assert_eq!(wallet.listeners(&event), 0);
     assert!(wallet.is_released(&event));
 }
 
 #[tokio::test]
-async fn stopping_a_listener_keeps_the_event_for_the_others() {
+async fn unsubscribing_keeps_the_event_for_the_others() {
     let (xswd, wallet) = setup();
     let first = app(1);
     let second = app(2);
+    let first_sink = TestSink::default();
+    let second_sink = TestSink::default();
     let event = DaemonNotifyEvent::NewBlock;
 
-    let first_listener = subscribe(&xswd, &first, &event).await;
-    let second_listener = subscribe(&xswd, &second, &event).await;
+    send(&xswd, &first, &first_sink, "node.subscribe", &event).await.unwrap();
+    send(&xswd, &second, &second_sink, "node.subscribe", &event).await.unwrap();
     assert_eq!(wallet.listeners(&event), 2);
 
-    send(&xswd, &first, "node.unsubscribe", &event).await.unwrap();
-    xswd.stop_node_event_listener(&event, first_listener).await;
+    send(&xswd, &first, &first_sink, "node.unsubscribe", &event).await.unwrap();
     assert_eq!(wallet.listeners(&event), 1);
     assert!(!wallet.is_released(&event), "still used by the second application");
 
-    // The second application disconnects
-    xswd.stop_node_event_listener(&event, second_listener).await;
-    xswd.on_close(second).await.unwrap();
-    assert!(wallet.is_released(&event));
+    wallet.emit(&event, json!({ "height": 2 }));
+    second_sink.wait_for(|message| message["result"]["height"] == 2).await;
+    assert!(first_sink.messages().is_empty());
+}
+
+#[tokio::test]
+async fn closing_an_application_only_releases_its_events() {
+    let (xswd, wallet) = setup();
+    let first = app(1);
+    let second = app(2);
+    let first_sink = TestSink::default();
+    let second_sink = TestSink::default();
+    let block = DaemonNotifyEvent::NewBlock;
+    let mempool = DaemonNotifyEvent::TransactionAddedInMempool;
+
+    send(&xswd, &first, &first_sink, "node.subscribe", &block).await.unwrap();
+    send(&xswd, &first, &first_sink, "node.subscribe", &mempool).await.unwrap();
+    send(&xswd, &second, &second_sink, "node.subscribe", &block).await.unwrap();
+
+    xswd.on_close(Arc::clone(&first)).await.unwrap();
+
+    assert_eq!(tracked_events(&first).await, 0);
+    assert!(wallet.is_released(&mempool));
+    assert!(!wallet.is_released(&block), "still used by the second application");
+    assert_eq!(wallet.listeners(&block), 1);
+
+    // The same application can subscribe again once reconnected
+    send(&xswd, &first, &first_sink, "node.subscribe", &block).await.unwrap();
 }
 
 #[tokio::test]
 async fn subscribing_twice_to_the_same_event_is_rejected() {
     let (xswd, wallet) = setup();
     let app = app(1);
+    let sink = TestSink::default();
     let event = DaemonNotifyEvent::NewBlock;
 
-    let _listener = subscribe(&xswd, &app, &event).await;
-    let code = send(&xswd, &app, "node.subscribe", &event).await.unwrap_err();
+    send(&xswd, &app, &sink, "node.subscribe", &event).await.unwrap();
+    let code = send(&xswd, &app, &sink, "node.subscribe", &event).await.unwrap_err();
     assert_eq!(code, InternalRpcError::EventAlreadySubscribed.get_code() as i64);
 
     assert_eq!(wallet.subscribe_calls.load(Ordering::SeqCst), 1);
@@ -244,29 +313,15 @@ async fn unsubscribing_an_event_not_subscribed_is_rejected() {
     let (xswd, wallet) = setup();
     let first = app(1);
     let other = app(2);
+    let sink = TestSink::default();
     let event = DaemonNotifyEvent::NewBlock;
 
     // Another application holds the event
-    let _listener = subscribe(&xswd, &first, &event).await;
+    send(&xswd, &first, &sink, "node.subscribe", &event).await.unwrap();
 
-    let code = send(&xswd, &other, "node.unsubscribe", &event).await.unwrap_err();
+    let code = send(&xswd, &other, &sink, "node.unsubscribe", &event).await.unwrap_err();
     assert_eq!(code, InternalRpcError::EventNotSubscribed.get_code() as i64);
     assert_eq!(wallet.listeners(&event), 1);
-    assert_eq!(tracked_events(&first).await, 1);
-}
-
-#[tokio::test]
-async fn closing_an_application_forgets_its_events() {
-    let (xswd, _) = setup();
-    let app = app(1);
-    let event = DaemonNotifyEvent::NewBlock;
-
-    let _listener = subscribe(&xswd, &app, &event).await;
-    xswd.on_close(Arc::clone(&app)).await.unwrap();
-    assert_eq!(tracked_events(&app).await, 0);
-
-    // The same application can subscribe again once reconnected
-    let _listener = subscribe(&xswd, &app, &event).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -274,30 +329,57 @@ async fn concurrent_subscribes_of_an_application_register_once() {
     let (xswd, wallet) = setup();
     wallet.slow.store(true, Ordering::SeqCst);
     let app = app(1);
+    let sink = TestSink::default();
     let event = DaemonNotifyEvent::NewBlock;
 
     let (first, second) = tokio::join!(
-        send(&xswd, &app, "node.subscribe", &event),
-        send(&xswd, &app, "node.subscribe", &event)
+        send(&xswd, &app, &sink, "node.subscribe", &event),
+        send(&xswd, &app, &sink, "node.subscribe", &event)
     );
 
     assert!(first.is_ok() != second.is_ok(), "exactly one subscribe must succeed");
     assert_eq!(wallet.subscribe_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(tracked_events(&app).await, 1);
+    assert_eq!(wallet.listeners(&event), 1);
 }
 
 #[tokio::test]
 async fn failed_subscribe_is_not_tracked() {
     let (xswd, wallet) = setup();
     let app = app(1);
+    let sink = TestSink::default();
     let event = DaemonNotifyEvent::NewBlock;
 
     wallet.failing.store(true, Ordering::SeqCst);
-    assert!(send(&xswd, &app, "node.subscribe", &event).await.is_err());
+    assert!(send(&xswd, &app, &sink, "node.subscribe", &event).await.is_err());
     assert_eq!(tracked_events(&app).await, 0);
 
     // It can be subscribed once the daemon is available again
     wallet.failing.store(false, Ordering::SeqCst);
-    let _listener = subscribe(&xswd, &app, &event).await;
+    send(&xswd, &app, &sink, "node.subscribe", &event).await.unwrap();
     assert_eq!(wallet.listeners(&event), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_application_keeps_receiving_after_lagging() {
+    let (xswd, wallet) = setup();
+    wallet.capacity.store(2, Ordering::SeqCst);
+    let app = app(1);
+    let gate = Arc::new(Semaphore::new(0));
+    let sink = TestSink { gate: Some(Arc::clone(&gate)), ..Default::default() };
+    let event = DaemonNotifyEvent::NewBlock;
+
+    send(&xswd, &app, &sink, "node.subscribe", &event).await.unwrap();
+
+    // The application is stuck while more events than the channel can hold are notified
+    for height in 0..10 {
+        wallet.emit(&event, json!({ "height": height }));
+    }
+
+    gate.add_permits(100);
+    sink.wait_for(|message| message["result"]["height"] == 9).await;
+    assert!(sink.messages().len() < 10, "some events must have been skipped");
+
+    // It still receives the next ones
+    wallet.emit(&event, json!({ "height": 10 }));
+    sink.wait_for(|message| message["result"]["height"] == 10).await;
 }
