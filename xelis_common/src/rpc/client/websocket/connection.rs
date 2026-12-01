@@ -211,8 +211,31 @@ impl<E: Serialize + Hash + Eq + Send + Sync + Clone + Debug + 'static> Connectio
         }
     }
 
+    // Connect, reply with the result, then run the connection until the client is dropped
+    // The WebSocket is created by this task and never leaves it: it is not thread safe in wasm
+    pub(super) async fn start(self, ready: Reply<()>) {
+        let res = with_timeout(self.timeout_after, connect(&self.target), "connecting WebSocket").await
+            .and_then(|res| res.map_err(JsonRPCError::from));
+        let stream = match res {
+            Ok(stream) => stream,
+            Err(e) => {
+                ready.send(Err(e)).ok();
+                return;
+            }
+        };
+
+        // Online before replying, so the client is never returned offline
+        self.shared.online.store(true, Ordering::SeqCst);
+        if ready.send(Ok(())).is_err() {
+            debug!("Client dropped while connecting to the server '{}'", self.target);
+            return;
+        }
+
+        self.run(stream).await
+    }
+
     // Run the connection until the client is dropped
-    pub(super) async fn run(mut self, stream: WebSocketStream) {
+    async fn run(mut self, stream: WebSocketStream) {
         let mut connected = Some((stream, Vec::new()));
         loop {
             if let Some((stream, replies)) = connected.take() {

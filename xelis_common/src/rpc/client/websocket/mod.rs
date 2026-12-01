@@ -20,7 +20,6 @@ use std::{
 };
 use anyhow::Error;
 use serde::{Deserialize, Serialize};
-use tokio_tungstenite_wasm::connect;
 use log::debug;
 use crate::{
     tokio::{
@@ -30,7 +29,7 @@ use crate::{
     utils::sanitize_ws_address
 };
 use connection::{Command, Connection};
-use utils::{closed_error, wait_reply, with_timeout};
+use utils::{closed_error, wait_reply};
 
 use super::{JsonRPCError, JsonRPCResult};
 
@@ -90,10 +89,9 @@ impl<E: Serialize + Hash + Eq + Send + Sync + Clone + Debug + 'static> WebSocket
     // Create a new WebSocketJsonRPCClient with the target address and timeout
     pub async fn with<T: AsRef<str>>(target: T, timeout_after: Duration) -> Result<WebSocketJsonRPCClient<E>, JsonRPCError> {
         let target = sanitize_ws_address(target.as_ref());
-        let stream = with_timeout(timeout_after, connect(&target), "connecting WebSocket").await??;
 
         let shared = Arc::new(Shared {
-            online: AtomicBool::new(true),
+            online: AtomicBool::new(false),
             auto_reconnect_delay: StdMutex::new(Some(DEFAULT_AUTO_RECONNECT)),
             on_connection: broadcast::channel(NOTIFICATIONS_CAPACITY).0,
             on_connection_lost: broadcast::channel(NOTIFICATIONS_CAPACITY).0,
@@ -102,7 +100,9 @@ impl<E: Serialize + Hash + Eq + Send + Sync + Clone + Debug + 'static> WebSocket
 
         let (commands, receiver) = mpsc::unbounded_channel();
         let connection = Connection::new(target.clone(), timeout_after, Arc::clone(&shared), receiver);
-        spawn_task("ws-connection", connection.run(stream));
+        let (ready, connected) = oneshot::channel();
+        spawn_task("ws-connection", connection.start(ready));
+        wait_reply(connected).await?;
 
         Ok(Arc::new(Self {
             commands,
