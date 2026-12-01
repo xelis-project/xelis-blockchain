@@ -249,7 +249,7 @@ impl NetworkHandler {
     // Process a block by checking if it contains any transaction for us
     // Or that we mined it
     // Returns assets that changed and returns the highest nonce if we send a transaction
-    async fn process_block(&self, address: &Address, block: BlockResponse, topoheight: u64, handle_contracts_outputs: bool, is_rescan: bool) -> Result<Option<(HashSet<Hash>, Option<u64>)>, Error> {
+    async fn process_block(&self, address: &Address, block: BlockResponse, topoheight: u64, handle_contracts_outputs: bool) -> Result<Option<(HashSet<Hash>, Option<u64>)>, Error> {
         let transactions = block.transactions;
         let block = block.header;
         let block_hash = block.hash.into_owned();
@@ -300,8 +300,8 @@ impl NetworkHandler {
                         }
                     };
     
-                    // Propagate the event to the wallet
-                    if broadcast && !is_rescan {
+                    // Propagate the event to the wallet if we stored it
+                    if broadcast {
                         self.wallet.propagate_event(Event::NewTransaction(entry.serializable(self.wallet.get_network().is_mainnet()))).await;
                     }
                 }
@@ -435,16 +435,14 @@ impl NetworkHandler {
                 }
 
                 // Propagate the event to the wallet
-                if !is_rescan {
-                    self.wallet.propagate_event(Event::NewTransaction(entry.serializable(self.wallet.get_network().is_mainnet()))).await;
-                }
+                self.wallet.propagate_event(Event::NewTransaction(entry.serializable(self.wallet.get_network().is_mainnet()))).await;
             }
         }
 
         if handle_contracts_outputs {
             debug!("Handling contract outputs for block {} at topoheight {}", block_hash, topoheight);
             let outputs = self.api.get_contracts_outputs(address, topoheight).await?;
-            let outputs_assets = self.handle_contracts_outputs(outputs.executions, topoheight, block.timestamp, is_rescan).await?;
+            let outputs_assets = self.handle_contracts_outputs(outputs.executions, topoheight, block.timestamp).await?;
             assets_changed.extend(outputs_assets);
         }
 
@@ -467,7 +465,7 @@ impl NetworkHandler {
         }
     }
 
-    async fn handle_contracts_outputs(&self, outputs: HashMap<ContractTransfersEntryKey<'_>, ContractTransfersEntry<'_>>, topoheight: u64, timestamp: TimestampMillis, is_rescan: bool) -> Result<HashSet<Hash>, Error> {
+    async fn handle_contracts_outputs(&self, outputs: HashMap<ContractTransfersEntryKey<'_>, ContractTransfersEntry<'_>>, topoheight: u64, timestamp: TimestampMillis) -> Result<HashSet<Hash>, Error> {
         debug!("Handling contracts outputs at topoheight {}", topoheight);
         // Aggregate all transfers per transaction caller
         let mut assets = HashSet::new();
@@ -490,7 +488,7 @@ impl NetworkHandler {
 
         for (tx_hash, transfers) in calls.into_iter() {
             debug!("Updating transaction contract transfers for tx {}", tx_hash);
-            self.create_or_update_transaction_contract(&tx_hash, topoheight, timestamp, transfers.into_iter(), is_rescan).await?;
+            self.create_or_update_transaction_contract(&tx_hash, topoheight, timestamp, transfers.into_iter()).await?;
         }
 
         Ok(assets)
@@ -546,10 +544,10 @@ impl NetworkHandler {
     async fn process_balance_update(&self, address: &Address, asset: Hash, mut balance: CiphertextCache, topoheight: u64, block_response: RPCBlockResponse<'static>, outputs: GetContractsOutputsResult<'static>, balances: bool, highest_version: bool, highest_nonce: Arc<Mutex<Option<u64>>>) -> Result<(), Error> {
         debug!("Processing topoheight {}, is highest {}, block {}", topoheight, highest_version, block_response.header.hash);
         let timestamp = block_response.timestamp;
-        let changes = self.process_block(address, block_response, topoheight, false, true).await?;
+        let changes = self.process_block(address, block_response, topoheight, false).await?;
 
         // It was requested at the same time of the block processing, so we can handle it now
-        let assets = self.handle_contracts_outputs(outputs.executions, topoheight, timestamp, true).await?;
+        let assets = self.handle_contracts_outputs(outputs.executions, topoheight, timestamp).await?;
         trace!("Contract outputs at topoheight {} affected {} assets", topoheight, assets.len());
 
         // Contract outputs can be the only change in a block. They still require
@@ -1148,7 +1146,7 @@ impl NetworkHandler {
             // We can safely handle it by hand because `locate_sync_topoheight_and_clean` secure us from being on a wrong chain
             if let Some(topoheight) = block.header.metadata.as_ref().map(|m| m.topoheight) {
                 let block_hash = block.header.hash.as_ref().clone();
-                if let Some((detected_assets, mut nonce)) = self.process_block(address, block, topoheight, true, false).await
+                if let Some((detected_assets, mut nonce)) = self.process_block(address, block, topoheight, true).await
                     .context("Failed to process block")? {
                     debug!("We must sync head state, assets: {}, nonce: {:?}", detected_assets.iter().map(|a| a.to_string()).collect::<Vec<String>>().join(", "), nonce);
                     {
@@ -1398,7 +1396,7 @@ impl NetworkHandler {
                 res = on_contract_transfers.next() => {
                     let event = res?;
                     debug!("on contract transfers event at topo {} {}", event.topoheight, event.block_hash);
-                    let assets = self.handle_contracts_outputs(event.executions, event.topoheight, event.block_timestamp, false).await?;
+                    let assets = self.handle_contracts_outputs(event.executions, event.topoheight, event.block_timestamp).await?;
 
                     // We only sync the head state if we have assets
                     // No need to sync the block because we would receive it by the on_block_ordered event
@@ -1425,7 +1423,7 @@ impl NetworkHandler {
         }
     }
 
-    async fn create_or_update_transaction_contract(&self, tx_hash: &Hash, topoheight: u64, block_timestamp: TimestampMillis, new_transfers: impl Iterator<Item = (Hash, HashMap<Hash, u64>)>, is_rescan: bool) -> Result<(), Error> {
+    async fn create_or_update_transaction_contract(&self, tx_hash: &Hash, topoheight: u64, block_timestamp: TimestampMillis, new_transfers: impl Iterator<Item = (Hash, HashMap<Hash, u64>)>) -> Result<(), Error> {
         debug!("create_or_update_transaction_contract for tx {} at topoheight {}", tx_hash, topoheight);
         let mut storage = self.wallet.get_storage().write().await;
         let (mut tx, update) = if storage.has_transaction(tx_hash)? {
@@ -1454,9 +1452,7 @@ impl NetworkHandler {
                     storage.update_transaction(&tx_hash, &tx)?;
                 } else {
                     storage.save_transaction(&tx_hash, &tx)?;
-                    if !is_rescan {
-                        self.wallet.propagate_event(Event::NewTransaction(tx.serializable(self.wallet.get_network().is_mainnet()))).await;
-                    }
+                    self.wallet.propagate_event(Event::NewTransaction(tx.serializable(self.wallet.get_network().is_mainnet()))).await;
                 }
             },
             EntryData::InvokeContract { received, .. } => {
@@ -1471,9 +1467,7 @@ impl NetworkHandler {
                     storage.update_transaction(&tx_hash, &tx)?;
                 } else {
                     storage.save_transaction(&tx_hash, &tx)?;
-                    if !is_rescan {
-                        self.wallet.propagate_event(Event::NewTransaction(tx.serializable(self.wallet.get_network().is_mainnet()))).await;
-                    }
+                    self.wallet.propagate_event(Event::NewTransaction(tx.serializable(self.wallet.get_network().is_mainnet()))).await;
                 }
             },
             _ => {
