@@ -1112,8 +1112,8 @@ pub struct GetContractScheduledExecutionsAtTopoHeightParams {
 pub struct GetContractScheduledExecutionParams<'a> {
     /// Contract hash.
     pub contract: Cow<'a, Hash>,
-    /// Topoheight at which the execution was registered.
-    pub registration_topoheight: TopoHeight,
+    /// Topoheight at which the execution is planned.
+    pub execution_topoheight: TopoHeight,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
