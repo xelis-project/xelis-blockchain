@@ -14,7 +14,7 @@ pub struct ExecutionsChanges {
     // so they are keyed by the execution hash and not by the contract
     pub at_topoheight: IndexSet<Arc<Hash>>,
     // Hashes of scheduled executions to trigger at the end of the block
-    pub block_end: Vec<Arc<Hash>>,
+    pub block_end: IndexSet<Arc<Hash>>,
 }
 
 pub struct ExecutionsManager<'a> {
@@ -63,7 +63,11 @@ impl<'a> ExecutionsManager<'a> {
                     return false
                 }
             },
-            ScheduledExecutionKind::BlockEnd => self.changes.block_end.push(execution.hash.clone()),
+            ScheduledExecutionKind::BlockEnd => {
+                if !self.changes.block_end.insert(execution.hash.clone()) {
+                    return false
+                }
+            }
         };
 
         self.changes.executions.insert(execution.hash.clone(), execution).is_none()
