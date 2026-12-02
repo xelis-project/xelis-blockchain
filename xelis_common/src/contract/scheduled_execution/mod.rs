@@ -126,13 +126,13 @@ pub struct ScheduledExecution {
 
 impl hash::Hash for ScheduledExecution {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        self.contract.hash(state);
+        self.hash.hash(state);
     }
 }
 
 impl PartialEq for ScheduledExecution {
     fn eq(&self, other: &Self) -> bool {
-        self.contract == other.contract
+        self.hash == other.hash
     }
 }
 
@@ -140,7 +140,7 @@ impl Eq for ScheduledExecution {}
 
 impl Borrow<Hash> for ScheduledExecution {
     fn borrow(&self) -> &Hash {
-        &self.contract
+        &self.hash
     }
 }
 
