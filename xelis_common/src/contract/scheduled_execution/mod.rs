@@ -311,7 +311,7 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     // leave gas reserved without any scheduled execution owning it.
     if state.executions.contains_key(&hash) {
         log!(state.log_level, "Scheduled execution for hash {} already exists", hash);
-        return Ok(SysCallResult::Return(Primitive::Boolean(false).into()));
+        return Ok(SysCallResult::Return(Primitive::Null.into()));
     }
 
     let total_cost = max_gas.checked_add(extra_cost)
@@ -360,7 +360,7 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     // check that it does not already exist
     if !state.executions.insert(execution) {
         log!(state.log_level, "Scheduled execution for hash {} already exists", hash);
-        return Ok(SysCallResult::Return(Primitive::Boolean(false).into()));
+        return Ok(SysCallResult::Return(Primitive::Null.into()));
     }
 
     state.logs.push(ContractLog::ScheduledExecution {

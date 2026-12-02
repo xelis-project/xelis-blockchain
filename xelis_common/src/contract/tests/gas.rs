@@ -1150,7 +1150,7 @@ async fn delayed_topoheight_noop_pays_fee_and_refunds_only_leftover() {
 
     let gas_fee_before = chain_state.gas_fee;
     let burned_fee_before = chain_state.burned_fee;
-    let (_, execution_hash) = chain_state.executions.at_topoheight.pop()
+    let execution_hash = chain_state.executions.at_topoheight.pop()
         .expect("delayed execution hash");
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
@@ -1215,6 +1215,8 @@ async fn contract_balance_paid_block_end_noop_pays_fee_and_refunds_only_leftover
         entry main() {{
             let execution = ScheduledExecution::new_at_block_end(callback, [], {scheduled_gas}u64, true);
             require(execution != null, "scheduled execution was not created");
+            let duplicate = ScheduledExecution::new_at_block_end(callback, [], {scheduled_gas}u64, false);
+            require(duplicate == null, "duplicate scheduled execution must return null");
             return 0
         }}
     "#);

@@ -2732,7 +2732,7 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
 
     // Check if the chunk_id is valid and callable
     if !metadata.module.is_callable_chunk(chunk_id as usize) {
-        return Ok(SysCallResult::Return(Primitive::Null.into()));
+        return Ok(SysCallResult::Return(Primitive::Boolean(false).into()));
     }
 
     let event_id = params.remove(0)
