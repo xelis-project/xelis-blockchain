@@ -30,7 +30,6 @@ use std::{
     sync::Arc
 };
 use indexmap::{IndexMap, IndexSet};
-use log::{error, warn};
 
 // Used for Tips storage
 impl Serializer for HashSet<Hash> {
@@ -49,7 +48,6 @@ impl Serializer for HashSet<Hash> {
             let total_size = bytes.len();
             let reader = &mut Reader::new(bytes.as_bytes());
             if total_size % HASH_SIZE != 0 {
-                error!("Invalid size: {}, expected a multiple of 32 for hashes", total_size);
                 return Err(SerializationError::new(DecodeError::InvalidSize).context(format!("hash set byte length {total_size} must be a multiple of {HASH_SIZE}")))
             }
 
@@ -61,7 +59,6 @@ impl Serializer for HashSet<Hash> {
             }
 
             if tips.len() != count {
-                error!("Invalid size: received {} elements while sending {}", tips.len(), count);
                 return Err(SerializationError::new(DecodeError::InvalidSize).context("duplicate hash in hash set")) 
             }
 
@@ -91,7 +88,6 @@ impl Serializer for HashSet<Cow<'_, Hash>> {
             let total_size = bytes.len();
             let reader = &mut Reader::new(bytes.as_bytes());
             if total_size % 32 != 0 {
-                error!("Invalid size: {}, expected a multiple of 32 for hashes", total_size);
                 return Err(SerializationError::new(DecodeError::InvalidSize).context(format!("borrowed hash set byte length {total_size} must be a multiple of 32")))
             }
 
@@ -103,8 +99,11 @@ impl Serializer for HashSet<Cow<'_, Hash>> {
             }
 
             if tips.len() != count {
-                error!("Invalid size: received {} elements while sending {}", tips.len(), count);
-                return Err(SerializationError::new(DecodeError::InvalidSize).context("duplicate hash in borrowed hash set")) 
+                return Err(SerializationError::new(DecodeError::InvalidSize)
+                    .context(
+                        format!("duplicate hash in borrowed hash set: {count} unique hashes found, but {tips_len} unique hashes in the set", tips_len = tips.len())
+                    )
+                )
             }
 
             Ok(tips)
@@ -123,7 +122,6 @@ impl<T: Serializer + std::hash::Hash + Ord> Serializer for BTreeSet<T> {
         reader.read_with_context(|reader| {
             let count = u16::read(reader)?;
             if count > DEFAULT_MAX_ITEMS as u16 {
-                warn!("Received {} in BTreeSet while maximum is set to {}", count, DEFAULT_MAX_ITEMS);
                 return Err(SerializationError::new(DecodeError::InvalidSize).context(format!("BTreeSet contains {count} items; maximum is {DEFAULT_MAX_ITEMS}")))
             }
 
@@ -131,7 +129,6 @@ impl<T: Serializer + std::hash::Hash + Ord> Serializer for BTreeSet<T> {
             for _ in 0..count {
                 let value = T::read(reader)?;
                 if !set.insert(value) {
-                    error!("Value is duplicated in BTreeSet");
                     return Err(SerializationError::new(DecodeError::InvalidSize).context("duplicate value in BTreeSet"))
                 }
             }
@@ -150,11 +147,9 @@ impl<T: Serializer + std::hash::Hash + Ord> Serializer for BTreeSet<T> {
     }
 
     fn size(&self) -> usize {
-        match self.first() {
-            Some(first) => 2 + self.len() * first.size(),
-            // If the set is empty, we still need to write the size (u16)
-            None => 2
-        }
+        // 2 for the size of the set (u16), then each element
+        // as they may not all have the same serialized size
+        2 + self.iter().map(|el| el.size()).sum::<usize>()
     }
 }
 
@@ -163,7 +158,6 @@ impl<T: Serializer + std::hash::Hash + Eq> Serializer for IndexSet<T> {
         reader.read_with_context(|reader| {
             let count = u16::read(reader)?;
             if count > DEFAULT_MAX_ITEMS as u16 {
-                warn!("Received {} in IndexSet while maximum is set to {}", count, DEFAULT_MAX_ITEMS);
                 return Err(SerializationError::new(DecodeError::InvalidSize).context(format!("IndexSet contains {count} items; maximum is {DEFAULT_MAX_ITEMS}")))
             }
 
@@ -171,7 +165,6 @@ impl<T: Serializer + std::hash::Hash + Eq> Serializer for IndexSet<T> {
             for _ in 0..count {
                 let value = T::read(reader)?;
                 if !set.insert(value) {
-                    error!("Value is duplicated in IndexSet");
                     return Err(SerializationError::new(DecodeError::InvalidSize).context("duplicate value in IndexSet"))
                 }
             }
@@ -190,11 +183,9 @@ impl<T: Serializer + std::hash::Hash + Eq> Serializer for IndexSet<T> {
     }
 
     fn size(&self) -> usize {
-        match self.first() {
-            Some(first) => 2 + self.len() * first.size(),
-            // If the set is empty, we still need to write the size (u16)
-            None => 2
-        }
+        // 2 for the size of the set (u16), then each element
+        // as they may not all have the same serialized size
+        2 + self.iter().map(|el| el.size()).sum::<usize>()
     }
 }
 
@@ -269,7 +260,6 @@ impl<T: Serializer> Serializer for Vec<T> {
         reader.read_with_context(|reader| {
             let count = u16::read(reader)?;
             if count > DEFAULT_MAX_ITEMS as u16 {
-                warn!("Received {} in Vec while maximum is set to {}", count, DEFAULT_MAX_ITEMS);
                 return Err(SerializationError::new(DecodeError::InvalidSize).context(format!("Vec contains {count} items; maximum is {DEFAULT_MAX_ITEMS}")))
             }
 
@@ -550,7 +540,9 @@ impl<K: Serializer + std::hash::Hash + Eq, V: Serializer> Serializer for IndexMa
             for _ in 0..size {
                 let k = K::read(reader)?;
                 let v = V::read(reader)?;
-                map.insert(k, v);
+                if map.insert(k, v).is_some() {
+                    return Err(SerializationError::new(DecodeError::InvalidSize).context("duplicate key in IndexMap"))
+                }
             }
 
             Ok(map)
