@@ -91,6 +91,13 @@ async fn test_rocksdb_contract_event_callback_versioning() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_rocksdb_event_callbacks_for_unknown_contract() -> Result<()> {
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let storage = new_rocksdb_storage(Network::Devnet, temp_dir.path().to_str().unwrap())?;
+    test_event_callbacks_for_unknown_contract(storage).await
+}
+
+#[tokio::test]
 async fn test_rocksdb_event_callback_unregister() -> Result<()> {
     let temp_dir = TempDir::with_prefix("storage_test")?;
     let storage = new_rocksdb_storage(Network::Devnet, temp_dir.path().to_str().unwrap())?;

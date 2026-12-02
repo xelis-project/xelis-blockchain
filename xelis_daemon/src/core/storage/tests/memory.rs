@@ -90,6 +90,12 @@ async fn test_memory_contract_scheduled_execution_retrieval() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_memory_event_callbacks_for_unknown_contract() -> Result<()> {
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_event_callbacks_for_unknown_contract(storage).await
+}
+
+#[tokio::test]
 async fn test_memory_contract_scheduled_execution_at_topoheight_range() -> Result<()> {
     let storage = MemoryStorage::new(Network::Devnet, 1);
     test_contract_scheduled_execution_at_topoheight_range(storage).await

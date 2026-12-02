@@ -270,7 +270,7 @@ impl<'a> FinalizedChainState<'a> {
 
         // Apply all scheduled executions at their topoheight
         debug!("applying scheduled executions at topoheights");
-        for (_, execution_hash) in self.contract_manager.executions.at_topoheight {
+        for execution_hash in self.contract_manager.executions.at_topoheight {
             let execution = self.contract_manager.executions.executions.get(&execution_hash)
                 .ok_or(BlockchainError::ScheduledExecutionNotFound)?;
 

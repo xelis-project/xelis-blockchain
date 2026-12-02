@@ -295,6 +295,23 @@ pub async fn test_contract_event_callback_retrieval<S: Storage>(mut storage: S) 
     Ok(())
 }
 
+// A contract deployed in the block being applied is not stored yet.
+// Emitting an event from it must find no listener instead of failing.
+pub async fn test_event_callbacks_for_unknown_contract<S: Storage>(storage: S) -> Result<()> {
+    let contract_hash = Hash::new([30u8; 32]);
+
+    let callbacks = storage.get_event_callbacks_available_at_maximum_topoheight(
+        &contract_hash,
+        42u64,
+        10u64,
+    ).await.context("Failed to get event callbacks of unknown contract")?;
+
+    pin_mut!(callbacks);
+    assert!(callbacks.next().await.is_none(), "Unknown contract must have no listener");
+
+    Ok(())
+}
+
 pub async fn test_contract_event_callback_versioning<S: Storage>(mut storage: S) -> Result<()> {
     let contract_hash = Hash::new([30u8; 32]);
     let listener_hash = Hash::new([31u8; 32]);

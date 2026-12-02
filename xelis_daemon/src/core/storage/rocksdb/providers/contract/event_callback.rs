@@ -126,13 +126,22 @@ impl ContractEventCallbackProvider for RocksStorage {
     ) -> Result<impl Stream<Item = Result<(Hash, EventCallbackRegistration), BlockchainError>> + Send + 'a, BlockchainError> {
         trace!("get event callbacks for contract {} event {} at maximum topoheight {}", contract, event_id, max_topoheight);
 
-        let contract_id = self.get_contract_id(contract)?;
+        // A contract deployed in the block being applied has no id yet,
+        // so it cannot have any listener stored: return an empty stream
+        let contract_id = self.get_optional_contract_id(contract)?;
         // Create prefix: contract_id + event_id
-        let prefix = Self::get_event_callback_prefix(contract_id, event_id);
+        let prefix = contract_id.map(|contract_id| Self::get_event_callback_prefix(contract_id, event_id));
+
+        let iter = match (contract_id, prefix.as_ref()) {
+            (Some(contract_id), Some(prefix)) => Some(self.iter::<(ContractId, u64, ContractId), TopoHeight>(Column::ContractEventCallbacks, IteratorMode::WithPrefix(prefix, Direction::Forward))?
+                .map(move |res| (contract_id, res))),
+            _ => None,
+        };
 
         // Iterate using the prefix to get all listeners for this event
-        self.iter::<(ContractId, u64, ContractId), TopoHeight>(Column::ContractEventCallbacks, IteratorMode::WithPrefix(&prefix, Direction::Forward))
-            .map(move |iter| iter.map(move |res| {
+        Ok(stream::iter(iter.into_iter()
+            .flatten()
+            .map(move |(contract_id, res)| {
                 let ((_, _, listener_id), last_topoheight) = res?;
 
                 let versioned_key = Self::get_versioned_event_callback_key(max_topoheight, contract_id, event_id, listener_id);
@@ -159,8 +168,7 @@ impl ContractEventCallbackProvider for RocksStorage {
                 }
 
                 Ok(None)
-            }).filter_map(Result::transpose))
-            .map(stream::iter)
+            }).filter_map(Result::transpose)))
     }
 
     async fn get_listeners_for_contract_events<'a>(
