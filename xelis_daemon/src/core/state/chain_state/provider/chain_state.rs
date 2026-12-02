@@ -85,7 +85,7 @@ pub trait ChainStateProvider: TxVerificationProvider {
         topoheight: TopoHeight,
     ) -> Result<Vec<Hash>, BlockchainError>;
 
-    /// Get a specific scheduled execution registered for the given contract and topoheight.
+    /// Get the scheduled execution of the given contract planned at the given execution topoheight.
     async fn get_contract_scheduled_execution_at_topoheight(
         &self,
         contract: &Hash,

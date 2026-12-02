@@ -10,11 +10,11 @@ pub trait ContractScheduledExecutionProvider {
     // Caller must ensures that the topoheight configured is >= current topoheight
     async fn set_contract_scheduled_execution_at_topoheight(&mut self, contract: &Hash, topoheight: TopoHeight, execution: &ScheduledExecution, execution_topoheight: TopoHeight) -> Result<(), BlockchainError>;
 
-    // Has a contract scheduled execution registered at the provided topoheight?
-    // only one scheduled execution per contract and per topoheight can exist.
+    // Has a contract scheduled execution planned at the provided execution topoheight?
+    // only one scheduled execution per contract and per execution topoheight can exist.
     async fn has_contract_scheduled_execution_at_topoheight(&self, contract: &Hash, topoheight: TopoHeight) -> Result<bool, BlockchainError>;
 
-    // Get the contract scheduled execution registered at the provided topoheight
+    // Get the contract scheduled execution planned at the provided topoheight
     async fn get_contract_scheduled_execution_at_topoheight(&self, contract: &Hash, topoheight: TopoHeight) -> Result<ScheduledExecution, BlockchainError>;
 
     // Get an iterator of planned scheduled executions at the given execution topoheight

@@ -29,8 +29,8 @@ impl ContractScheduledExecutionProvider for SledStorage {
         Ok(())
     }
 
-    // Has a contract scheduled execution registered at the provided topoheight?
-    // only one scheduled execution per contract and per topoheight can exist.
+    // Has a contract scheduled execution planned at the provided execution topoheight?
+    // only one scheduled execution per contract and per execution topoheight can exist.
     async fn has_contract_scheduled_execution_at_topoheight(&self, contract: &Hash, topoheight: TopoHeight) -> Result<bool, BlockchainError> {
         trace!("has contract {} scheduled execution at topoheight {}", contract, topoheight);
         let key = Self::get_contract_scheduled_execution_key(contract, topoheight);
