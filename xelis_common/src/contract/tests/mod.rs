@@ -5,7 +5,8 @@ use silex_builder::EnvironmentBuilder;
 use silex_compiler::Compiler;
 use silex_lexer::Lexer;
 use silex_parser::Parser;
-use xelis_vm::{PrimitiveInteger, Module, Primitive, OwnedValue};
+use xelis_vm::{Heap, PrimitiveInteger, Module, Primitive, OwnedValue};
+use super::{export_contract_parameters, export_contract_value};
 
 use crate::{
     asset::{AssetData, AssetOwner, MaxSupplyMode},
@@ -15,6 +16,7 @@ use crate::{
         ContractMetadata,
         ContractModule,
         ContractVersion,
+        ExitError,
         InterContractPermission,
         Source,
         vm::{self, ContractCaller, ContractStateError, InvokeContract}
@@ -31,6 +33,22 @@ mod btree;
 mod permission;
 mod inter_calls;
 mod asset;
+
+#[test]
+fn native_value_exports_enforce_depth_per_value() {
+    let nested = |depth| {
+        (0..depth).fold(OwnedValue::from(1u64), |value, _| OwnedValue::Object(vec![value]))
+    };
+    let mut heap = unsafe { Heap::new() };
+
+    for (depth, accepted) in [(16, true), (17, false)] {
+        let value = heap.import_owned(nested(depth));
+        assert_eq!(export_contract_value(value.into(), &mut heap).is_ok(), accepted);
+
+        let parameters = heap.import_owned(OwnedValue::Object(vec![nested(depth)]));
+        assert_eq!(export_contract_parameters(parameters.into(), &mut heap).is_ok(), accepted);
+    }
+}
 
 /// Compiles the given contract code into a Module
 #[track_caller]
@@ -363,4 +381,25 @@ async fn native_runtime_results_roundtrip() {
         panic!("expected a payload from native runtime values");
     };
     assert_eq!(value, OwnedValue::Bytes(vec![u8::MAX; 32]));
+}
+
+#[tokio::test]
+async fn entry_return_payload_enforces_depth_limit() {
+    let code = r#"
+        entry main(value: any[]) -> any[] {
+            let payload: any[] = [];
+            payload.push(value);
+            return payload
+        }
+    "#;
+    let mut state = MockChainState::new();
+    let contract = create_contract(&mut state, code, ContractVersion::V1).unwrap();
+    let nested = (0..15).fold(OwnedValue::from(1u64), |value, _| OwnedValue::Object(vec![value]));
+
+    let valid = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![nested.clone()]).await.unwrap();
+    let payload = OwnedValue::Object(vec![nested]);
+    assert!(matches!(valid.exit_value, vm::ExitValue::Payload(value) if value == payload));
+
+    let invalid = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![payload]).await.unwrap();
+    assert!(matches!(invalid.exit_value, vm::ExitValue::Error(ExitError::InvalidEntryPayloadReturn)));
 }

@@ -29,6 +29,7 @@ use crate::{
         ContractProvider,
         ModuleMetadata,
         data_size_in_bytes,
+        export_contract_value,
         from_context,
         get_cache_for_contract
     },
@@ -488,7 +489,7 @@ pub async fn btree_store_insert<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     params: FnParams<'_>,
     metadata: &ModuleMetadata<'_>,
     context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
-    let value = heap.export(params.remove(1))?;
+    let value = export_contract_value(params.remove(1), heap)?;
     ensure_value_constraints(&value)?;
 
     let key = read_seek_key_bytes(heap.export(params.remove(0))?)?;

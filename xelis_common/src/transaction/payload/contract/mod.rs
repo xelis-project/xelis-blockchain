@@ -20,7 +20,7 @@ use xelis_vm::{
     U256,
 };
 use crate::{
-    contract::ContractVersion,
+    contract::{ContractVersion, MAX_CONTRACT_VALUE_DEPTH},
     crypto::{
         elgamal::{CompressedCommitment, CompressedHandle},
         proofs::CiphertextValidityProof,
@@ -275,9 +275,6 @@ impl Serializer for OwnedValue {
     fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<OwnedValue, ReaderError> {
         reader.read_with_context(|reader| {
             // Iterative approach to prevent stack overflow attacks
-            // Maximum nesting depth allowed
-            const MAX_DEPTH: usize = 16;
-
             enum Pending {
                 Object { remaining: usize, values: Vec<OwnedValue> },
                 Map { remaining: usize, map: IndexMap<OwnedValue, OwnedValue>, pending_key: Option<OwnedValue> },
@@ -351,8 +348,8 @@ impl Serializer for OwnedValue {
                         if len == 0 {
                             result = Some(OwnedValue::Object(Vec::new()));
                         } else {
-                            if stack.len() >= MAX_DEPTH {
-                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell object nesting exceeds the maximum depth of {MAX_DEPTH}")));
+                            if stack.len() >= MAX_CONTRACT_VALUE_DEPTH {
+                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell object nesting exceeds the maximum depth of {MAX_CONTRACT_VALUE_DEPTH}")));
                             }
                             stack.push(Pending::Object { remaining: len, values: Vec::new() });
                         }
@@ -362,8 +359,8 @@ impl Serializer for OwnedValue {
                         if len == 0 {
                             result = Some(OwnedValue::Map(IndexMap::new()));
                         } else {
-                            if stack.len() >= MAX_DEPTH {
-                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell map nesting exceeds the maximum depth of {MAX_DEPTH}")));
+                            if stack.len() >= MAX_CONTRACT_VALUE_DEPTH {
+                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell map nesting exceeds the maximum depth of {MAX_CONTRACT_VALUE_DEPTH}")));
                             }
                             stack.push(Pending::Map { remaining: len, map: IndexMap::new(), pending_key: None });
                         }

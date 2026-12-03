@@ -16,6 +16,7 @@ use crate::{
     contract::{
         HASH_32_BYTES_GAS,
         EQ_32_BYTES_GAS,
+        export_contract_value,
         from_context,
         get_cache_for_contract,
         get_optional_cache_for_contract,
@@ -51,7 +52,7 @@ pub async fn read_only_storage_load<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf:
     let zelf = zelf?;
     let zelf = zelf.as_opaque_type::<OpaqueReadOnlyStorage>(heap)?.clone();
 
-    let key = heap.export(params.remove(0))?;
+    let key = export_contract_value(params.remove(0), heap)?;
 
     check_storage_key(&key)?;
 
@@ -82,7 +83,7 @@ pub async fn read_only_storage_has<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: 
     let zelf = zelf?;
     let zelf = zelf.as_opaque_type::<OpaqueReadOnlyStorage>(heap)?.clone();
 
-    let key = heap.export(params.remove(0))?;
+    let key = export_contract_value(params.remove(0), heap)?;
 
     check_storage_key(&key)?;
 

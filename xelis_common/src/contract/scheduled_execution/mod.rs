@@ -33,6 +33,7 @@ use crate::{
     },
     block::BlockVersion,
     contract::{
+        export_contract_parameters,
         from_context,
         has_enough_balance_for_contract,
         record_balance_charge,
@@ -263,8 +264,7 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
 
     let use_contract_balance = params.remove(3).as_bool(heap)?;
     let max_gas = params.remove(2).as_u64(heap)?;
-    let p = heap.export(params.remove(1))?
-        .into_vec()?;
+    let execution_params = export_contract_parameters(params.remove(1), heap)?;
 
     let chunk_id = params.remove(0).as_u16(heap)?;
     if !metadata.module.is_callable_chunk(chunk_id as usize) {
@@ -282,16 +282,12 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
         return Ok(SysCallResult::Return(Primitive::Null.into()));
     }
 
-    if p.len() > (u8::MAX - 1) as usize {
-        log!(state.log_level, "Scheduled execution parameters count {} exceeds allowed limit", p.len());
+    if execution_params.len() > (u8::MAX - 1) as usize {
+        log!(state.log_level, "Scheduled execution parameters count {} exceeds allowed limit", execution_params.len());
         return Ok(SysCallResult::Return(Primitive::Null.into()));
     }
 
-    let params: Vec<OwnedValue> = p.into_iter()
-        .map(|v| v.into())
-        .collect();
-
-    let params_size = params.size();
+    let params_size = execution_params.size();
     if params_size > MAX_VALUE_SIZE {
         log!(state.log_level, "Scheduled execution parameters size {} exceeds allowed limit", params_size);
         return Ok(SysCallResult::Return(Primitive::Null.into()));
@@ -349,7 +345,7 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
         contract: metadata.metadata.contract_executor.clone(),
         chunk_id,
         max_gas,
-        params: params.clone(),
+        params: execution_params.clone(),
         kind,
         gas_sources: [(source, max_gas)].into(),
     };
@@ -368,7 +364,7 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
         hash: hash.clone(),
         kind: match kind {
             ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight } => ScheduledExecutionKindLog::TopoHeight { execution_topoheight, registration_topoheight },
-            ScheduledExecutionKind::BlockEnd => ScheduledExecutionKindLog::BlockEnd { chunk_id, max_gas, params }
+            ScheduledExecutionKind::BlockEnd => ScheduledExecutionKindLog::BlockEnd { chunk_id, max_gas, params: execution_params }
         },
     });
 

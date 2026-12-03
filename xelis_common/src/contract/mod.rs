@@ -32,6 +32,7 @@ use xelis_vm::{
     RuntimeValue,
     RuntimeMap,
     Heap,
+    StackValue,
     PrimitiveInteger,
     VMContext,
     EnvironmentError,
@@ -89,6 +90,22 @@ pub use error::*;
 pub use event_callback::*;
 pub use version::*;
 pub use chain_state::*;
+
+pub(crate) const MAX_CONTRACT_VALUE_DEPTH: usize = 16;
+
+fn export_contract_value(value: StackValue, heap: &mut Heap) -> Result<OwnedValue, EnvironmentError> {
+    value.as_ref(heap).calculate_depth(heap, MAX_CONTRACT_VALUE_DEPTH)?;
+    Ok(heap.export(value)?)
+}
+
+fn export_contract_parameters(value: StackValue, heap: &mut Heap) -> Result<Vec<OwnedValue>, EnvironmentError> {
+    // Arguments are encoded individually, without the runtime array wrapper.
+    for parameter in value.as_ref(heap).as_vec()? {
+        parameter.as_ref(heap).calculate_depth(heap, MAX_CONTRACT_VALUE_DEPTH)?;
+    }
+
+    Ok(heap.export(value)?.into_vec()?)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferOutput {
@@ -2654,7 +2671,7 @@ fn rpc_event_fn(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'
         .context("Chain state not found")?;
     log!(state.log_level, "Contract {} registering RPC event {}", metadata.metadata.contract_executor, id);
 
-    let constant = heap.export(data)?;
+    let constant = export_contract_value(data, heap)?;
 
     let size = constant.size();
     let cost = FEE_PER_BYTE_OF_EVENT_DATA * size as u64;
@@ -2676,7 +2693,7 @@ fn rpc_event_fn(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'
 }
 
 fn emit_event_fn(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
-    let args = heap.export(params.remove(1))?.into_vec()?;
+    let args = export_contract_parameters(params.remove(1), heap)?;
 
     let id = params.remove(0)
         .as_u64(heap)?;
@@ -2939,7 +2956,7 @@ async fn transfer_internal<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<
     log!(log_level, "Contract {} transfer called (payload: {})", metadata.metadata.contract_executor, payload);
 
     let payload = if payload {
-        let payload = heap.export(params.remove(3))?;
+        let payload = export_contract_value(params.remove(3), heap)?;
 
         if !payload.is_json_serializable() || !payload.is_serializable() {
             log!(log_level, "Payload is not serializable");

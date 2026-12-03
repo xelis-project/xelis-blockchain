@@ -19,6 +19,7 @@ use crate::{
         ModuleMetadata,
         state_from_context,
         check_storage_entry_size,
+        export_contract_value,
         get_cache_for_contract,
         get_optional_cache_for_contract
     },
@@ -100,9 +101,9 @@ pub fn memory_storage_store<'ty, P: ContractProvider<'ty>>(instance: FnInstance,
     let instance = instance?;
     let storage = instance.as_opaque_type::<OpaqueMemoryStorage>(heap)?.clone();
 
-    let value = heap.export(params.remove(1))?;
+    let value = export_contract_value(params.remove(1), heap)?;
 
-    let key = heap.export(params.remove(0))?;
+    let key = export_contract_value(params.remove(0), heap)?;
 
     if !key.is_hashable() {
         return Err(EnvironmentError::Static("Key is not hashable"))

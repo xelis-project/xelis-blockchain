@@ -23,6 +23,7 @@ use crate::{
     block::{TopoHeight, BlockVersion},
     config::FEE_PER_BYTE_STORED_CONTRACT,
     contract::{
+        export_contract_value,
         from_context,
         legacy_storage::{LegacyStorage, storage_value, replace_storage_value},
         get_cache_for_contract,
@@ -122,7 +123,7 @@ pub fn storage(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut V
 }
 
 pub async fn storage_load<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
-    let key = heap.export(params.remove(0))?;
+    let key = export_contract_value(params.remove(0), heap)?;
 
     check_storage_key(&key)?;
 
@@ -157,7 +158,7 @@ pub async fn storage_load<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'
 pub async fn storage_has<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let (storage, state) = from_context::<P>(context)?;
 
-    let key = heap.export(params.remove(0))?;
+    let key = export_contract_value(params.remove(0), heap)?;
 
     check_storage_key(&key)?;
 
@@ -184,8 +185,8 @@ pub async fn storage_has<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a
 }
 
 pub async fn storage_store<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
-    let value = heap.export(params.remove(1))?;
-    let key = heap.export(params.remove(0))?;
+    let value = export_contract_value(params.remove(1), heap)?;
+    let key = export_contract_value(params.remove(0), heap)?;
     
     // Dynamic gas cost depending on the size of the key and value
     check_storage_key(&key)?;
@@ -232,7 +233,7 @@ pub async fn storage_store<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<
 pub async fn storage_delete<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let (storage, state) = from_context::<P>(context)?;
 
-    let key = heap.export(params.remove(0))?;
+    let key = export_contract_value(params.remove(0), heap)?;
 
     check_storage_key(&key)?;
 

@@ -29,6 +29,7 @@ use crate::{
         Source,
         ExitError,
         data_size_in_bytes,
+        MAX_CONTRACT_VALUE_DEPTH,
     },
     crypto::{
         Hash,
@@ -286,15 +287,15 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
 
     let exit_code = match res {
         Ok(res) => {
-            log!(log_level, "Invoke contract {} from {} result: {:#}", contract, caller.get_hash(), res);
             // If the result return 0 as exit code, it means that everything went well
             let exit_code = match res.as_u64().ok() {
                 Some(v) => ExitValue::ExitCode(v),
                 None => {
                     if contract_environment.version >= ContractVersion::V1 {
-                        // We must verify that it is serializable (json & binary)
-                        // and not too big (> MAX_ENTRY_SIZE_BYTES)
-                        if !res.is_json_serializable() || !res.is_serializable() {
+                        if res.calculate_depth(MAX_CONTRACT_VALUE_DEPTH).is_err() {
+                            log!(log_level, "Invoke contract {} returned a payload exceeding depth {}", contract, MAX_CONTRACT_VALUE_DEPTH);
+                            ExitValue::Error(ExitError::InvalidEntryPayloadReturn)
+                        } else if !res.is_json_serializable() || !res.is_serializable() {
                             log!(log_level, "Invoke contract {} returned a non serializable value: {:#}", contract, res);
                             ExitValue::Error(ExitError::InvalidEntryPayloadReturn)
                         } else {
