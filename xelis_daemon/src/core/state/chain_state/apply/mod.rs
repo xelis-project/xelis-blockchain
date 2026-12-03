@@ -690,6 +690,10 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
     async fn execute_callback_events(&mut self, caller: &Hash) -> Result<(), BlockchainError> {
         debug!("executing callback events after processing execution {}", caller);
 
+        // A listener is triggered at most once per event during a VM call
+        // (Transaction, Scheduled Execution): a new VM call can trigger it again
+        self.contract_manager.events_fired.clear();
+
         while let Some(event) = self.contract_manager.events.pop_front() {
             debug!("executing event callback {} for contract {}", event.event_id, event.contract);
 
@@ -731,6 +735,24 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
             };
 
             for (listener_contract, mut callback) in callbacks {
+                // A listener that re-registered after being executed during this VM call
+                // must wait for the next VM call: put it back so it stays registered.
+                // This also prevents a callback from re-registering and emitting
+                // the same event to loop inside the block.
+                let fired_key = (event.contract.clone(), event.event_id, listener_contract.clone());
+                if self.contract_manager.events_fired.contains(&fired_key) {
+                    debug!("event callback of {} already triggered in this VM call, keeping it for the next ones", listener_contract);
+                    self.contract_manager.events_listeners.entry(contract_key.clone())
+                        .or_insert_with(Vec::new)
+                        .push((listener_contract, callback));
+                    continue;
+                }
+
+                // The registration is consumed: the listener may register again
+                self.contract_manager.caches.entry(listener_contract.clone())
+                    .or_default()
+                    .mark_event_listener_consumed(event.contract.clone(), event.event_id);
+
                 debug!("processing event callback of {}", listener_contract);
                 if self.block_version >= BlockVersion::V7
                     && !self.collateralize_legacy_event_callback(&listener_contract, &mut callback).await?
@@ -742,6 +764,9 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
                     );
                     continue;
                 }
+
+                // Only an executed callback counts: a skipped one cannot loop
+                self.contract_manager.events_fired.insert(fired_key);
 
                 self.process_execution(
                     Cow::Owned(listener_contract.clone()),
@@ -1154,6 +1179,105 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(exit_codes, vec![Some(0)]);
+    }
+
+    #[tokio::test]
+    async fn event_listener_is_consumed_and_triggered_once_per_vm_call() {
+        let storage = MemoryStorage::new(Network::Devnet, 1);
+        let environments = HashMap::from([(
+            ContractVersion::V1,
+            Arc::new(build_environment::<MemoryStorage>(ContractVersion::V1).build()),
+        )]);
+        let block_hash = Hash::new([1u8; 32]);
+        let miner = KeyPair::new().get_public_key().compress();
+        let block_header = BlockHeader::new(
+            BlockVersion::V3,
+            0,
+            0,
+            IndexSet::new(),
+            [0u8; EXTRA_NONCE_SIZE],
+            miner,
+            IndexSet::new(),
+        );
+        let block = Block::new(block_header, Vec::new());
+
+        let mut state = ApplicableChainState::new(
+            &storage,
+            &environments,
+            0,
+            1,
+            BlockVersion::V3,
+            &block_hash,
+            &block,
+            false,
+            0,
+            0,
+            Level::Info,
+        );
+
+        let emitter = Hash::new([2u8; 32]);
+        let listener = Hash::new([3u8; 32]);
+        state.inner.contracts.insert(
+            Cow::Owned(emitter.clone()),
+            Some((VersionedState::New, Some(Cow::Owned(module_returning(1))))),
+        );
+        state.inner.contracts.insert(
+            Cow::Owned(listener.clone()),
+            Some((VersionedState::New, Some(Cow::Owned(module_returning(0))))),
+        );
+
+        let key = (emitter.clone(), 7);
+        let registration = || vec![(
+            listener.clone(),
+            EventCallbackRegistration::new(0, 1_000, Source::Contract(listener.clone())),
+        )];
+
+        state.contract_manager.events.push_back(CallbackEvent {
+            contract: emitter.clone(),
+            event_id: 7,
+            params: Vec::new(),
+        });
+        state.contract_manager.events_listeners.insert(key.clone(), registration());
+
+        let caller = Hash::new([4u8; 32]);
+        state.execute_callback_events(&caller)
+            .await
+            .expect("execute callback event");
+
+        // The registration is consumed: the listener is allowed to register again
+        let cache = state.contract_manager.caches.get(&listener)
+            .expect("listener cache");
+        assert!(cache.events_consumed.contains(&key));
+        assert!(!cache.events_listeners.contains(&key));
+
+        // New VM call in the same block: the listener registered again
+        // (twice here to simulate a registration made from its own callback)
+        // and the same event is emitted twice
+        state.contract_manager.events_listeners.insert(key.clone(), registration().into_iter().chain(registration()).collect());
+        for _ in 0..2 {
+            state.contract_manager.events.push_back(CallbackEvent {
+                contract: emitter.clone(),
+                event_id: 7,
+                params: Vec::new(),
+            });
+        }
+        state.execute_callback_events(&caller)
+            .await
+            .expect("execute callback event again");
+
+        // Triggered once per VM call
+        let executions = state.contract_manager.logs.get(&Cow::Owned(caller))
+            .expect("callback logs")
+            .iter()
+            .filter(|log| matches!(log, ContractLog::ExitCode(_)))
+            .count();
+        assert_eq!(executions, 2);
+
+        // The registration made after being triggered is kept for the next VM calls
+        let listeners = state.contract_manager.events_listeners.get(&key)
+            .expect("registration kept");
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].0, listener);
     }
 
     #[tokio::test]
