@@ -103,4 +103,62 @@ mod tests {
         assert_eq!(manager.get(hash.as_ref()).unwrap().max_gas, 20);
         assert_eq!(manager.changes.executions.get(hash.as_ref()).unwrap().max_gas, 20);
     }
+
+    fn topoheight_execution(contract: &Hash, execution_topoheight: u64) -> ScheduledExecution {
+        let kind = ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: 1 };
+        ScheduledExecution {
+            hash: Arc::new(kind.get_hash(contract)),
+            contract: contract.clone(),
+            chunk_id: 0,
+            params: Vec::new(),
+            max_gas: 10,
+            kind,
+            gas_sources: Default::default(),
+        }
+    }
+
+    #[test]
+    fn contract_can_schedule_several_topoheights() {
+        let contract = Hash::zero();
+        let global_executions = HashMap::new();
+        let mut manager = ExecutionsManager {
+            allow_executions: true,
+            global_executions: &global_executions,
+            changes: Default::default(),
+        };
+
+        assert!(manager.insert(topoheight_execution(&contract, 10)));
+        assert!(manager.insert(topoheight_execution(&contract, 20)));
+        // Same execution topoheight is still rejected
+        assert!(!manager.insert(topoheight_execution(&contract, 10)));
+
+        assert_eq!(manager.changes.at_topoheight.len(), 2);
+        assert_eq!(manager.changes.executions.len(), 2);
+    }
+
+    #[test]
+    fn merged_topoheight_executions_are_not_overwritten() {
+        let contract = Hash::zero();
+        let mut block_changes = ExecutionsChanges::default();
+
+        // Two separate invocations in the same block, same contract
+        for execution_topoheight in [10, 20] {
+            let global_executions = block_changes.executions.clone();
+            let mut manager = ExecutionsManager {
+                allow_executions: true,
+                global_executions: &global_executions,
+                changes: Default::default(),
+            };
+            assert!(manager.insert(topoheight_execution(&contract, execution_topoheight)));
+
+            let mut changes = manager.changes;
+            block_changes.executions.extend(changes.executions);
+            block_changes.at_topoheight.append(&mut changes.at_topoheight);
+        }
+
+        assert_eq!(block_changes.at_topoheight.len(), 2);
+        for hash in block_changes.at_topoheight.iter() {
+            assert!(block_changes.executions.contains_key(hash));
+        }
+    }
 }

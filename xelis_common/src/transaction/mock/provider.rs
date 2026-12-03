@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use matriochka::Error;
@@ -19,6 +19,8 @@ use crate::{
 #[derive(Debug, Default, Clone)]
 pub struct MockStorageProvider {
     pub contracts: HashMap<Hash, HashMap<OwnedValue, (TopoHeight, Option<OwnedValue>)>>,
+    // Stored event callbacks registrations: (contract, event id, listener)
+    pub event_callbacks: HashSet<(Hash, u64, Hash)>,
 }
 
 tid!(MockStorageProvider);
@@ -118,11 +120,11 @@ impl<'ty> ContractProvider<'ty> for MockStorageProvider {
 
     async fn has_contract_callback_for_event(
         &self,
-        _: &Hash,
-        _: u64,
-        _: &Hash,
+        contract: &Hash,
+        event_id: u64,
+        listener: &Hash,
         _: TopoHeight,
     ) -> Result<bool, Error> {
-        Ok(false)
+        Ok(self.event_callbacks.contains(&(contract.clone(), event_id, listener.clone())))
     }
 }

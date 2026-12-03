@@ -1,4 +1,5 @@
 use crate::{
+    block::BlockVersion,
     contract::ContractLog,
     crypto::{KeyPair, PublicKey},
     transaction::mock::MockAccount,
@@ -94,6 +95,215 @@ async fn contract_event_flow() {
     // - call_event execution
     // - on_contract_event execution
     assert_eq!(executions, 3);
+}
+
+// A listener can register again from its own callback, but it is triggered
+// at most once per event during a VM call: the new registration is kept
+// for the next VM calls, which can trigger it again in the same block
+#[tokio::test]
+async fn listener_re_registers_in_callback_and_fires_once_per_vm_call() {
+    let code = r#"
+        entry call_event() {
+            emit_event(42, ["first"]);
+            emit_event(42, ["second"]);
+            return 0
+        }
+    "#;
+
+    // From V7, a registration made by a callback is paid by the listener contract balance
+    let mut chain_state = MockChainState::with(BlockVersion::V7);
+    let emitter_hash = create_contract(&mut chain_state, code, ContractVersion::V1).expect("create emit event contract");
+
+    let code = r#"
+        fn on_contract_event(a: string) -> u64 {
+            let contract = Contract::new(Hash::from_hex("CONTRACT_HASH")).expect("load contract");
+            let registered = contract.listen_event(42, on_contract_event, 50000);
+            require(registered, "listener must be able to register again once triggered");
+            return 0
+        }
+
+        entry register() -> u64 {
+            let contract = Contract::new(Hash::from_hex("CONTRACT_HASH")).expect("load contract");
+            let registered = contract.listen_event(42, on_contract_event, 100000);
+            require(registered, "first registration failed");
+            return 0
+        }
+    "#.replace("CONTRACT_HASH", &emitter_hash.to_string());
+
+    let listener_hash = create_contract(&mut chain_state, &code, ContractVersion::V1)
+        .expect("create listener contract");
+    chain_state.set_contract_balance(&listener_hash, &XELIS_ASSET, 1_000_000);
+    let source = add_zero_xelis_account(&mut chain_state);
+    let execution = vm::invoke_contract(
+        ContractCaller::Impersonate(Cow::Owned(source)),
+        &mut chain_state,
+        Cow::Owned(listener_hash.clone()),
+        None,
+        std::iter::empty(),
+        IndexMap::new(),
+        200000,
+        InvokeContract::Entry(1),
+        Cow::Owned(Default::default()),
+        true,
+    ).await.expect("register listener contract");
+
+    assert!(execution.is_success(), "listener registration failed {:?}", execution);
+
+    // Emit the same event twice in the same VM call
+    let execution = invoke_contract(
+        &mut chain_state,
+        &emitter_hash,
+        InvokeContract::Entry(0),
+        vec![],
+    ).await.expect("invoke emitter contract");
+
+    assert!(execution.is_success(), "emitter contract execution failed {:?}", execution);
+
+    let mut successes = 0;
+    let mut failures = 0;
+    for (_, logs) in chain_state.contract_logs.iter() {
+        for log in logs.iter() {
+            match log {
+                ContractLog::ExitCode(Some(0)) => successes += 1,
+                ContractLog::ExitCode(None) => failures += 1,
+                _ => {},
+            }
+        }
+    }
+
+    // - listener registration
+    // - call_event
+    // - a single on_contract_event, which registered again successfully
+    assert_eq!(failures, 0, "callback must be able to register again");
+    assert_eq!(successes, 3, "listener must be triggered only once in the VM call");
+
+    // The new registration is pending for the next VM calls
+    let listeners = chain_state.events_listeners.get(&(emitter_hash.clone(), 42))
+        .expect("new registration must be kept");
+    assert_eq!(listeners.len(), 1);
+    assert_eq!(listeners[0].0, listener_hash);
+
+    // Another VM call in the same block triggers the listener again
+    chain_state.contract_logs.clear();
+    let execution = invoke_contract(
+        &mut chain_state,
+        &emitter_hash,
+        InvokeContract::Entry(0),
+        vec![],
+    ).await.expect("invoke emitter contract again");
+
+    assert!(execution.is_success(), "emitter contract execution failed {:?}", execution);
+
+    let mut successes = 0;
+    let mut failures = 0;
+    for (_, logs) in chain_state.contract_logs.iter() {
+        for log in logs.iter() {
+            match log {
+                ContractLog::ExitCode(Some(0)) => successes += 1,
+                ContractLog::ExitCode(None) => failures += 1,
+                _ => {},
+            }
+        }
+    }
+
+    // - call_event
+    // - a single on_contract_event, which registered again successfully
+    assert_eq!(failures, 0, "callback must be able to register again");
+    assert_eq!(successes, 2, "listener must be triggered again by a new VM call");
+
+    let listeners = chain_state.events_listeners.get(&(emitter_hash, 42))
+        .expect("new registration must be kept");
+    assert_eq!(listeners.len(), 1);
+    assert_eq!(listeners[0].0, listener_hash);
+}
+
+// A listener registered in a previous block (so in storage) can register again
+// from its callback: the storage still reports the consumed registration
+// until the block is finalized and must not be relied on
+#[tokio::test]
+async fn listener_from_storage_re_registers_in_callback() {
+    let code = r#"
+        entry call_event() {
+            emit_event(42, ["first"]);
+            return 0
+        }
+    "#;
+
+    let mut chain_state = MockChainState::new();
+    let emitter_hash = create_contract(&mut chain_state, code, ContractVersion::V1).expect("create emit event contract");
+
+    let code = r#"
+        fn on_contract_event(a: string) -> u64 {
+            let contract = Contract::new(Hash::from_hex("CONTRACT_HASH")).expect("load contract");
+            let registered = contract.listen_event(42, on_contract_event, 5000);
+            require(registered, "listener must be able to register again once triggered");
+            return 0
+        }
+
+        entry register() -> u64 {
+            let contract = Contract::new(Hash::from_hex("CONTRACT_HASH")).expect("load contract");
+            let registered = contract.listen_event(42, on_contract_event, 100000);
+            require(registered, "first registration failed");
+            return 0
+        }
+    "#.replace("CONTRACT_HASH", &emitter_hash.to_string());
+
+    let listener_hash = create_contract(&mut chain_state, &code, ContractVersion::V1)
+        .expect("create listener contract");
+    let source = add_zero_xelis_account(&mut chain_state);
+    let execution = vm::invoke_contract(
+        ContractCaller::Impersonate(Cow::Owned(source)),
+        &mut chain_state,
+        Cow::Owned(listener_hash.clone()),
+        None,
+        std::iter::empty(),
+        IndexMap::new(),
+        200000,
+        InvokeContract::Entry(1),
+        Cow::Owned(Default::default()),
+        true,
+    ).await.expect("register listener contract");
+
+    assert!(execution.is_success(), "listener registration failed {:?}", execution);
+
+    // Simulate a new block: the registration is now stored and no longer in the block cache
+    chain_state.provider.event_callbacks.insert((emitter_hash.clone(), 42, listener_hash.clone()));
+    chain_state.contract_caches.get_mut(&listener_hash)
+        .expect("listener cache")
+        .events_listeners
+        .clear();
+    chain_state.contract_logs.clear();
+
+    let execution = invoke_contract(
+        &mut chain_state,
+        &emitter_hash,
+        InvokeContract::Entry(0),
+        vec![],
+    ).await.expect("invoke emitter contract");
+
+    assert!(execution.is_success(), "emitter contract execution failed {:?}", execution);
+
+    let mut successes = 0;
+    let mut failures = 0;
+    for (_, logs) in chain_state.contract_logs.iter() {
+        for log in logs.iter() {
+            match log {
+                ContractLog::ExitCode(Some(0)) => successes += 1,
+                ContractLog::ExitCode(None) => failures += 1,
+                _ => {},
+            }
+        }
+    }
+
+    // - call_event
+    // - on_contract_event, which registered again successfully
+    assert_eq!(failures, 0, "callback must be able to register again");
+    assert_eq!(successes, 2);
+
+    let listeners = chain_state.events_listeners.get(&(emitter_hash, 42))
+        .expect("new registration must be kept");
+    assert_eq!(listeners.len(), 1);
+    assert_eq!(listeners[0].0, listener_hash);
 }
 
 // get_contract_caller() must return null when the contract is invoked directly

@@ -2744,20 +2744,25 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
     let account_source = state.caller.get_source().cloned();
     let block_version = state.block_version;
 
+    let cache = get_cache_for_contract(&mut state.changes.caches, state.global_caches, metadata.metadata.contract_executor.clone(), state.block_version < BlockVersion::V6);
+
+    let key = (contract.clone(), event_id);
+    // Event is already registered in our cache
+    if cache.events_listeners.contains(&key) {
+        return Ok(Primitive::Boolean(false).into());
+    }
+
+    // If our previous registration was consumed in this block, the storage
+    // still reports it until the block is finalized: don't rely on it
+    let consumed = cache.events_consumed.contains(&key);
+
     // check from storage that we're not already registered
-    if provider.has_contract_callback_for_event(
+    if !consumed && provider.has_contract_callback_for_event(
         &contract,
         event_id,
         &metadata.metadata.contract_executor,
         state.topoheight,
     ).await? {
-        return Ok(Primitive::Boolean(false).into());
-    }
-
-    let cache = get_cache_for_contract(&mut state.changes.caches, state.global_caches, metadata.metadata.contract_executor.clone(), state.block_version < BlockVersion::V6);
-
-    // Event is already registered in our cache
-    if cache.events_listeners.contains(&(contract.clone(), event_id)) {
         return Ok(Primitive::Boolean(false).into());
     }
 

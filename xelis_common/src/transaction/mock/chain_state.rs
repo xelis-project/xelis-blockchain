@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     marker::PhantomData,
     sync::Arc
 };
@@ -86,6 +86,8 @@ pub struct MockChainState {
     pub block: Block,
     pub contract_caches: HashMap<Hash, ContractCache>,
     pub executions: ExecutionsChanges,
+    // (contract, event id, listener) already triggered, at most once per VM call
+    pub events_fired: HashSet<(Hash, u64, Hash)>,
 }
 
 impl MockChainState {
@@ -133,6 +135,7 @@ impl MockChainState {
             block: Block::new(header, Vec::new()),
             contract_caches: HashMap::new(),
             executions: ExecutionsChanges::default(),
+            events_fired: HashSet::new(),
         }
     }
 
@@ -141,10 +144,25 @@ impl MockChainState {
     }
 
     pub async fn on_post_execution(&mut self, caller: &Hash) -> Result<(), anyhow::Error> {
+        self.events_fired.clear();
+
         while let Some(event) = self.events.pop_front() {
             let contract_key = (event.contract.clone(), event.event_id);
             if let Some(listeners) = self.events_listeners.remove(&contract_key) {
                 for (contract, callback) in listeners {
+                    // Same rules as the daemon: triggered at most once per VM call,
+                    // a later registration is kept for the next VM calls
+                    if !self.events_fired.insert((event.contract.clone(), event.event_id, contract.clone())) {
+                        self.events_listeners.entry(contract_key.clone())
+                            .or_insert_with(Vec::new)
+                            .push((contract, callback));
+                        continue;
+                    }
+
+                    self.contract_caches.entry(contract.clone())
+                        .or_default()
+                        .mark_event_listener_consumed(event.contract.clone(), event.event_id);
+
                     if !self.load_contract_module(Cow::Owned(contract.clone())).await? {
                         return Err(anyhow::anyhow!(
                             "contract module {} not found for event callback",
