@@ -236,7 +236,7 @@ impl ServerState {
 
 // Consume one of the failures to script, returns false if there is none left
 fn take_failure(failures: &AtomicUsize) -> bool {
-    failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| count.checked_sub(1)).is_ok()
+    failures.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| count.checked_sub(1)).is_ok()
 }
 
 // Build the JSON-RPC response of a request, if it has an id
