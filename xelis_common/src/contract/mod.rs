@@ -61,6 +61,7 @@ use crate::{
         FEE_PER_READ_CONTRACT,
         FEE_PER_STORE_CONTRACT,
         MAX_GAS_USAGE_PER_TX,
+        MAX_VALUE_DEPTH,
         XELIS_ASSET,
         CONTRACT_MAX_PAYLOAD_SIZE,
         CONTRACT_PAYLOAD_FEE_PER_BYTE,
@@ -94,17 +95,15 @@ pub use event_callback::*;
 pub use version::*;
 pub use chain_state::*;
 
-pub(crate) const MAX_CONTRACT_VALUE_DEPTH: usize = 16;
-
 fn export_contract_value(value: StackValue, heap: &mut Heap) -> Result<OwnedValue, EnvironmentError> {
-    value.as_ref(heap).calculate_depth(heap, MAX_CONTRACT_VALUE_DEPTH)?;
+    value.as_ref(heap).calculate_depth(heap, MAX_VALUE_DEPTH)?;
     Ok(heap.export(value)?)
 }
 
 fn export_contract_parameters(value: StackValue, heap: &mut Heap) -> Result<Vec<OwnedValue>, EnvironmentError> {
     // Arguments are encoded individually, without the runtime array wrapper.
     for parameter in value.as_ref(heap).as_vec()? {
-        parameter.as_ref(heap).calculate_depth(heap, MAX_CONTRACT_VALUE_DEPTH)?;
+        parameter.as_ref(heap).calculate_depth(heap, MAX_VALUE_DEPTH)?;
     }
 
     Ok(heap.export(value)?.into_vec()?)

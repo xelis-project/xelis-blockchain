@@ -15,7 +15,7 @@ use xelis_vm::{ModuleMetadata, Reference, VM, VMError, OwnedValue, EnvironmentEr
 
 use crate::{
     block::BlockVersion,
-    config::{TX_GAS_BURN_PERCENT, XELIS_ASSET, CONTRACT_MAX_PAYLOAD_SIZE, CONTRACT_PAYLOAD_FEE_PER_BYTE},
+    config::{TX_GAS_BURN_PERCENT, XELIS_ASSET, CONTRACT_MAX_PAYLOAD_SIZE, CONTRACT_PAYLOAD_FEE_PER_BYTE, MAX_VALUE_DEPTH},
     contract::{
         ChainState,
         legacy_storage::LegacyStorage,
@@ -29,7 +29,6 @@ use crate::{
         Source,
         ExitError,
         data_size_in_bytes,
-        MAX_CONTRACT_VALUE_DEPTH,
     },
     crypto::{
         Hash,
@@ -292,8 +291,8 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
                 Some(v) => ExitValue::ExitCode(v),
                 None => {
                     if contract_environment.version >= ContractVersion::V1 {
-                        if res.calculate_depth(MAX_CONTRACT_VALUE_DEPTH).is_err() {
-                            log!(log_level, "Invoke contract {} returned a payload exceeding depth {}", contract, MAX_CONTRACT_VALUE_DEPTH);
+                        if res.calculate_depth(MAX_VALUE_DEPTH).is_err() {
+                            log!(log_level, "Invoke contract {} returned a payload exceeding depth {}", contract, MAX_VALUE_DEPTH);
                             ExitValue::Error(ExitError::InvalidEntryPayloadReturn)
                         } else if !res.is_json_serializable() || !res.is_serializable() {
                             log!(log_level, "Invoke contract {} returned a non serializable value: {:#}", contract, res);

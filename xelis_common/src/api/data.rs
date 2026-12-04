@@ -4,6 +4,7 @@ use serde::{Serialize, Deserialize};
 use thiserror::Error;
 
 use crate::{
+    config::MAX_VALUE_DEPTH,
     crypto::Hash,
     serializer::{
         DecodeError,
@@ -202,33 +203,69 @@ impl DataElement {
 } 
 
 impl Serializer for DataElement {
-    // Don't do any pre-allocation because of infinite depth
-    // Otherwise an attacker could generate big depth with high size until max limit
-    // which can create OOM on low devices
     fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
         reader.read_with_context(|reader| {
-            Ok(match u8::read(reader)? {
-                0 => Self::Value(DataValue::read(reader)?),
-                1 => {
-                    let size = u8::read(reader)?;
-                    let mut values = Vec::new();
-                    for _ in 0..size {
-                        values.push(DataElement::read(reader)?)
-                    }
-                    Self::Array(values)
-                },
-                2 => {
-                    let size = u8::read(reader)?;
-                    let mut fields = IndexMap::new();
-                    for _ in 0..size {
-                        let key = DataValue::read(reader)?;
-                        let value = DataElement::read(reader)?;
-                        fields.insert(key, value);
-                    }
-                    Self::Fields(fields)
-                },
-                tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown data element tag {tag}")))
-            })
+            enum Pending {
+                Array { remaining: u8, values: Vec<DataElement> },
+                Fields { remaining: u8, fields: IndexMap<DataValue, DataElement>, key: DataValue },
+            }
+
+            let mut stack = Vec::new();
+
+            'read: loop {
+                let mut value = match u8::read(reader)? {
+                    0 => Self::Value(DataValue::read(reader)?),
+                    tag @ (1 | 2) => {
+                        let remaining = u8::read(reader)?;
+                        if remaining == 0 {
+                            if tag == 1 {
+                                Self::Array(Vec::new())
+                            } else {
+                                Self::Fields(IndexMap::new())
+                            }
+                        } else {
+                            if stack.len() >= MAX_VALUE_DEPTH {
+                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("data element nesting exceeds the maximum depth of {MAX_VALUE_DEPTH}")));
+                            }
+
+                            let pending = if tag == 1 {
+                                Pending::Array { remaining, values: Vec::new() }
+                            } else {
+                                let key = DataValue::read(reader)?;
+                                Pending::Fields { remaining, fields: IndexMap::new(), key }
+                            };
+                            stack.push(pending);
+                            continue;
+                        }
+                    },
+                    tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown data element tag {tag}")))
+                };
+
+                // Attach the decoded value and propagate each completed container to its parent.
+                while let Some(pending) = stack.pop() {
+                    value = match pending {
+                        Pending::Array { remaining, mut values } => {
+                            values.push(value);
+                            if remaining > 1 {
+                                stack.push(Pending::Array { remaining: remaining - 1, values });
+                                continue 'read;
+                            }
+                            Self::Array(values)
+                        },
+                        Pending::Fields { remaining, mut fields, key } => {
+                            fields.insert(key, value);
+                            if remaining > 1 {
+                                let key = DataValue::read(reader)?;
+                                stack.push(Pending::Fields { remaining: remaining - 1, fields, key });
+                                continue 'read;
+                            }
+                            Self::Fields(fields)
+                        }
+                    };
+                }
+
+                return Ok(value);
+            }
         })
     }
 
@@ -705,6 +742,26 @@ mod tests {
         let bytes = element.to_bytes().unwrap();
         let element2 = DataElement::from_bytes(&bytes).unwrap();
         assert_eq!(element, element2);
+    }
+
+    #[test]
+    fn test_binary_nesting_depth() {
+        let mut element = DataElement::Array(Vec::new());
+        for depth in 0..MAX_VALUE_DEPTH {
+            element = if depth % 2 == 0 {
+                DataElement::Array(vec![element])
+            } else {
+                DataElement::Fields(IndexMap::from([(DataValue::Bool(true), element)]))
+            };
+        }
+
+        let bytes = element.to_bytes().unwrap();
+        assert_eq!(DataElement::from_bytes(&bytes).unwrap(), element);
+
+        let array = DataElement::Array(vec![element.clone()]);
+        let map = DataElement::Fields(IndexMap::from([(DataValue::Bool(true), element)]));
+        assert!(DataElement::from_bytes(&array.to_bytes().unwrap()).is_err());
+        assert!(DataElement::from_bytes(&map.to_bytes().unwrap()).is_err());
     }
 
     #[test]

@@ -20,7 +20,8 @@ use xelis_vm::{
     U256,
 };
 use crate::{
-    contract::{ContractVersion, MAX_CONTRACT_VALUE_DEPTH},
+    config::MAX_VALUE_DEPTH,
+    contract::ContractVersion,
     crypto::{
         elgamal::{CompressedCommitment, CompressedHandle},
         proofs::CiphertextValidityProof,
@@ -348,8 +349,8 @@ impl Serializer for OwnedValue {
                         if len == 0 {
                             result = Some(OwnedValue::Object(Vec::new()));
                         } else {
-                            if stack.len() >= MAX_CONTRACT_VALUE_DEPTH {
-                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell object nesting exceeds the maximum depth of {MAX_CONTRACT_VALUE_DEPTH}")));
+                            if stack.len() >= MAX_VALUE_DEPTH {
+                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell object nesting exceeds the maximum depth of {MAX_VALUE_DEPTH}")));
                             }
                             stack.push(Pending::Object { remaining: len, values: Vec::new() });
                         }
@@ -359,8 +360,8 @@ impl Serializer for OwnedValue {
                         if len == 0 {
                             result = Some(OwnedValue::Map(IndexMap::new()));
                         } else {
-                            if stack.len() >= MAX_CONTRACT_VALUE_DEPTH {
-                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell map nesting exceeds the maximum depth of {MAX_CONTRACT_VALUE_DEPTH}")));
+                            if stack.len() >= MAX_VALUE_DEPTH {
+                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("value cell map nesting exceeds the maximum depth of {MAX_VALUE_DEPTH}")));
                             }
                             stack.push(Pending::Map { remaining: len, map: IndexMap::new(), pending_key: None });
                         }
