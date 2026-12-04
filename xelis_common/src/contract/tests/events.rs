@@ -1,7 +1,9 @@
 use crate::{
     block::BlockVersion,
-    contract::ContractLog,
+    config::{COST_PER_EVENT_LISTENER, EVENT_LISTENER_MIN_GAS, FEE_PER_BYTE_STORED_CONTRACT},
+    contract::{ContractLog, EventCallbackRegistration, Source},
     crypto::{KeyPair, PublicKey},
+    serializer::Serializer,
     transaction::mock::MockAccount,
 };
 
@@ -141,7 +143,7 @@ async fn listener_re_registers_in_callback_and_fires_once_per_vm_call() {
         None,
         std::iter::empty(),
         IndexMap::new(),
-        200000,
+        500000,
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -329,7 +331,16 @@ async fn get_contract_caller_is_null_for_direct_invocation() {
 }
 
 #[tokio::test]
-async fn listen_event_rejects_zero_max_gas() {
+async fn listen_event_rejects_max_gas_below_minimum() {
+    // Before V7, only zero is rejected
+    listen_event_rejects_max_gas(BlockVersion::V3, 0).await;
+
+    for max_gas in [0, EVENT_LISTENER_MIN_GAS - 1] {
+        listen_event_rejects_max_gas(BlockVersion::V7, max_gas).await;
+    }
+}
+
+async fn listen_event_rejects_max_gas(version: BlockVersion, max_gas: u64) {
     let emitter_code = r#"
         entry emit() -> u64 {
             emit_event(7, []);
@@ -337,7 +348,7 @@ async fn listen_event_rejects_zero_max_gas() {
         }
     "#;
 
-    let mut chain_state = MockChainState::new();
+    let mut chain_state = MockChainState::with(version);
     let emitter = create_contract(&mut chain_state, emitter_code, ContractVersion::V1)
         .expect("create emitter");
 
@@ -349,10 +360,11 @@ async fn listen_event_rejects_zero_max_gas() {
         entry register() -> u64 {
             let emitter: Hash = Hash::from_hex("EMITTER_HASH");
             let contract = Contract::new(emitter).expect("load emitter");
-            contract.listen_event(7, on_event, 0u64);
+            contract.listen_event(7, on_event, MAX_GAS);
             return 0
         }
-    "#.replace("EMITTER_HASH", &emitter.to_string());
+    "#.replace("EMITTER_HASH", &emitter.to_string())
+        .replace("MAX_GAS", &max_gas.to_string());
 
     let listener = create_contract(&mut chain_state, &listener_code, ContractVersion::V1)
         .expect("create listener");
@@ -369,12 +381,111 @@ async fn listen_event_rejects_zero_max_gas() {
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
-    ).await.expect("register zero gas listener");
-    assert!(!result.is_success(), "zero-gas listener registration must fail: {:?}", result);
+    ).await.expect("register low gas listener");
+    assert!(!result.is_success(), "listener registration with {} gas must fail: {:?}", max_gas, result);
     assert!(
         chain_state.events_listeners.is_empty(),
-        "zero-gas listener registration must not be committed"
+        "listener registration with {} gas must not be committed", max_gas
     );
+}
+
+// A registration made by a callback is paid by the listener contract balance:
+// its reserved gas and the registration cost, so the callback doesn't need
+// to reserve gas for it
+#[tokio::test]
+async fn listener_registration_cost_is_paid_by_contract_balance_in_callback() {
+    let code = r#"
+        entry call_event() {
+            emit_event(42, []);
+            return 0
+        }
+    "#;
+
+    let mut chain_state = MockChainState::with(BlockVersion::V7);
+    let emitter_hash = create_contract(&mut chain_state, code, ContractVersion::V1).expect("create emit event contract");
+
+    let code = r#"
+        fn on_contract_event() -> u64 {
+            let contract = Contract::new(Hash::from_hex("CONTRACT_HASH")).expect("load contract");
+            let registered = contract.listen_event(42, on_contract_event, 1000);
+            require(registered, "listener must be able to register again");
+            return 0
+        }
+
+        entry register() -> u64 {
+            let contract = Contract::new(Hash::from_hex("CONTRACT_HASH")).expect("load contract");
+            let registered = contract.listen_event(42, on_contract_event, 20000);
+            require(registered, "first registration failed");
+            return 0
+        }
+    "#.replace("CONTRACT_HASH", &emitter_hash.to_string());
+
+    let listener_hash = create_contract(&mut chain_state, &code, ContractVersion::V1)
+        .expect("create listener contract");
+    let initial_balance = 1_000_000;
+    chain_state.set_contract_balance(&listener_hash, &XELIS_ASSET, initial_balance);
+    let source = add_zero_xelis_account(&mut chain_state);
+
+    // Not enough gas to pay the registration from a transaction
+    let execution = vm::invoke_contract(
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
+        &mut chain_state,
+        Cow::Owned(listener_hash.clone()),
+        None,
+        std::iter::empty(),
+        IndexMap::new(),
+        COST_PER_EVENT_LISTENER,
+        InvokeContract::Entry(1),
+        Cow::Owned(Default::default()),
+        true,
+    ).await.expect("register listener contract without enough gas");
+    assert!(!execution.is_success(), "registration must pay its cost: {:?}", execution);
+    assert!(chain_state.events_listeners.is_empty());
+
+    let execution = vm::invoke_contract(
+        ContractCaller::Impersonate(Cow::Owned(source)),
+        &mut chain_state,
+        Cow::Owned(listener_hash.clone()),
+        None,
+        std::iter::empty(),
+        IndexMap::new(),
+        200000,
+        InvokeContract::Entry(1),
+        Cow::Owned(Default::default()),
+        true,
+    ).await.expect("register listener contract");
+    assert!(execution.is_success(), "listener registration failed {:?}", execution);
+    // Paid by the transaction, not by the contract
+    assert_eq!(chain_state.get_contract_balance(&listener_hash, &XELIS_ASSET), initial_balance);
+
+    chain_state.contract_logs.clear();
+    let execution = invoke_contract(
+        &mut chain_state,
+        &emitter_hash,
+        InvokeContract::Entry(0),
+        vec![],
+    ).await.expect("invoke emitter contract");
+    assert!(execution.is_success(), "emitter contract execution failed {:?}", execution);
+
+    let failures = chain_state.contract_logs.values()
+        .flat_map(|logs| logs.iter())
+        .filter(|log| matches!(log, ContractLog::ExitCode(None)))
+        .count();
+    assert_eq!(failures, 0, "callback must be able to register again");
+
+    let registration = EventCallbackRegistration::new(0, 1000, Source::ContractBalance(listener_hash.clone()));
+    let stored_size = emitter_hash.size() + 42u64.size() + listener_hash.size() + registration.size();
+    let registration_cost = COST_PER_EVENT_LISTENER + stored_size as u64 * FEE_PER_BYTE_STORED_CONTRACT;
+    assert_eq!(
+        chain_state.get_contract_balance(&listener_hash, &XELIS_ASSET),
+        initial_balance - 1000 - registration_cost,
+        "listener contract must pay the reserved gas and the registration"
+    );
+
+    let burned = chain_state.contract_logs.values()
+        .flat_map(|logs| logs.iter())
+        .any(|log| matches!(log, ContractLog::Burn { contract, .. } if *contract == listener_hash));
+    assert!(burned, "part of the registration cost must be burned");
 }
 
 // get_contract_caller() must return the emitting contract's hash when called

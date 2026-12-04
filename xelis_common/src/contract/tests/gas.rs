@@ -6,7 +6,9 @@ use indexmap::IndexMap;
 use crate::{
     block::BlockVersion,
     config::{
+        COST_PER_EVENT_LISTENER,
         COST_PER_SCHEDULED_EXECUTION_AT_BLOCK_END,
+        FEE_PER_BYTE_STORED_CONTRACT,
         MAX_GAS_USAGE_PER_TX,
         TX_GAS_BURN_PERCENT,
         XELIS_ASSET
@@ -16,6 +18,7 @@ use crate::{
         ContractLog,
         ContractLogs,
         ContractVersion,
+        EventCallbackRegistration,
         InterContractPermission,
         Source,
         vm::{self, ContractCaller, ContractError, ContractStateError, InvokeContract, refund_gas_sources},
@@ -26,6 +29,7 @@ use crate::{
         KeyPair,
         proofs::G
     },
+    serializer::Serializer,
     transaction::{
         Reference,
         ContractDeposit,
@@ -2144,7 +2148,8 @@ async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
     let listener = create_contract(&mut chain_state, &listener_code, ContractVersion::V1)
         .expect("create listener");
     let source = KeyPair::new().get_public_key().compress();
-    let max_gas = 100000u64;
+    // Room for the reserved callback gas and the registration cost
+    let max_gas = 200000u64;
 
     let result = vm::invoke_contract(
         ContractCaller::Impersonate(Cow::Owned(source.clone())),
@@ -2176,8 +2181,8 @@ async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
     let synthetic_caller = Hash::zero();
     let refund = refund_gas_amount(&chain_state, &synthetic_caller);
     assert!(
-        refund <= max_gas - 50000,
-        "outer refund must not include gas reserved for the future event callback"
+        refund <= max_gas - 50000 - COST_PER_EVENT_LISTENER,
+        "outer refund must not include gas reserved for the future event callback nor its registration cost"
     );
 }
 
@@ -2306,7 +2311,33 @@ async fn scheduled_callback_event_listener_funding_changes() {
         "an unfunded callback registration must not be committed"
     );
 
+    // The contract balance pays the reserved gas and the registration cost
+    let registration = EventCallbackRegistration::new(0, callback_gas, Source::ContractBalance(listener.clone()));
+    let stored_size = emitter.size() + 7u64.size() + listener.size() + registration.size();
+    let registration_cost = COST_PER_EVENT_LISTENER + stored_size as u64 * FEE_PER_BYTE_STORED_CONTRACT;
+
+    // Enough for the reserved gas only
     chain_state.set_contract_balance(&listener, &XELIS_ASSET, callback_gas);
+    let without_registration_cost = vm::invoke_contract(
+        ContractCaller::Scheduled(Cow::Owned(Hash::zero()), Cow::Owned(listener.clone())),
+        &mut chain_state,
+        Cow::Owned(listener.clone()),
+        None,
+        std::iter::empty(),
+        [(Source::AccountBalance(source.clone()), 100000)].into(),
+        100000,
+        InvokeContract::Chunk(1, false),
+        Cow::Owned(Default::default()),
+        true,
+    ).await
+        .expect("invoke callback without registration cost");
+    assert!(without_registration_cost.is_success(), "callback should handle an unfunded registration: {:?}", without_registration_cost);
+    assert!(
+        chain_state.events_listeners.is_empty(),
+        "a callback registration without its cost must not be committed"
+    );
+
+    chain_state.set_contract_balance(&listener, &XELIS_ASSET, callback_gas + registration_cost);
     let with_balance = vm::invoke_contract(
         ContractCaller::Scheduled(Cow::Owned(Hash::zero()), Cow::Owned(listener.clone())),
         &mut chain_state,
@@ -2335,7 +2366,7 @@ async fn scheduled_callback_event_listener_funding_changes() {
     assert_eq!(
         chain_state.get_contract_balance(&listener, &XELIS_ASSET),
         0,
-        "non-transaction listener registration must reserve gas from the contract balance"
+        "non-transaction listener registration must reserve gas and pay its cost from the contract balance"
     );
 }
 

@@ -94,7 +94,7 @@ mod gas_sources_serde {
     }
 }
 
-fn calculate_burned_extra_cost(extra_cost: u64) -> Result<u64, EnvironmentError> {
+pub(crate) fn calculate_burned_extra_cost(extra_cost: u64) -> Result<u64, EnvironmentError> {
     Ok(extra_cost.checked_mul(TX_GAS_BURN_PERCENT)
         .ok_or(EnvironmentError::GasOverflow)? / 100)
 }

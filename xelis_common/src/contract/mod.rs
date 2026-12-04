@@ -53,8 +53,11 @@ use crate::{
     config::{
         COST_PER_ASSET,
         COST_PER_SCHEDULED_EXECUTION,
+        COST_PER_EVENT_LISTENER,
+        EVENT_LISTENER_MIN_GAS,
         FEE_PER_ACCOUNT_CREATION,
         FEE_PER_BYTE_OF_EVENT_DATA,
+        FEE_PER_BYTE_STORED_CONTRACT,
         FEE_PER_READ_CONTRACT,
         FEE_PER_STORE_CONTRACT,
         MAX_GAS_USAGE_PER_TX,
@@ -2699,11 +2702,16 @@ fn emit_event_fn(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<
         .as_u64(heap)?;
 
     let state = state_from_context(context)?;
-
     if state.block_version >= BlockVersion::V7 {
+        // Parameters are kept in memory until the end of the VM call
+        // and are given to every listener of this event
         let args_size = args.iter()
             .map(|arg| arg.size())
             .sum::<usize>();
+        if args_size > MAX_VALUE_SIZE {
+            return Err(EnvironmentError::Static("event parameters size exceeds allowed limit"))
+        }
+
         context.increase_gas_usage(FEE_PER_BYTE_OF_EVENT_DATA * args_size as u64)?;
     }
 
@@ -2736,8 +2744,16 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
     let max_gas = params.remove(2)
         .as_u64(heap)?;
 
-    if max_gas == 0 {
-        return Err(EnvironmentError::Static("max_gas must be greater than zero"))
+    // From V7, a registration has a minimum gas and a cost
+    let charge_registration = state_from_context(context)?.block_version >= BlockVersion::V7;
+    let min_gas = if charge_registration {
+        EVENT_LISTENER_MIN_GAS
+    } else {
+        1
+    };
+
+    if max_gas < min_gas {
+        return Err(EnvironmentError::Static("max_gas is below minimum allowed"))
     }
 
     if max_gas > MAX_GAS_USAGE_PER_TX {
@@ -2783,10 +2799,30 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
         return Ok(Primitive::Boolean(false).into());
     }
 
+    // The registration is stored until the event is emitted:
+    // pay its storage (emitter, event id, listener and registration)
+    // and the VM call it will trigger.
+    // Every source variant has the same serialized size, so the cost
+    // is known before choosing which one pays
+    let extra_cost = if charge_registration {
+        let stored_size = contract.size()
+            + event_id.size()
+            + metadata.metadata.contract_executor.size()
+            + EventCallbackRegistration::new(chunk_id, max_gas, Source::Contract(metadata.metadata.contract_executor.clone())).size();
+
+        (stored_size as u64).checked_mul(FEE_PER_BYTE_STORED_CONTRACT)
+            .and_then(|cost| cost.checked_add(COST_PER_EVENT_LISTENER))
+            .ok_or(EnvironmentError::GasOverflow)?
+    } else {
+        0
+    };
+
     let source = match account_source {
         Some(source) => {
-            // Transaction calls reserve the callback gas from the transaction gas pool.
+            // Transaction calls reserve the callback gas from the transaction gas pool
+            // and pay the registration as gas
             record_gas_allowance(context, max_gas)?;
+            context.increase_gas_usage(extra_cost)?;
             if block_version >= BlockVersion::V7 {
                 Source::AccountBalance(source)
             } else {
@@ -2801,24 +2837,35 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
                 // Scheduled executions and event callbacks have their own prepaid gas
                 // sources. Do not reallocate that gas and refund it at the same time:
                 // callbacks registered from those contexts are funded by the listener
-                // contract balance instead.
+                // contract balance instead, registration included, so a callback can
+                // re-register itself without having to reserve gas for it.
+                let total_cost = max_gas.checked_add(extra_cost)
+                    .ok_or(EnvironmentError::GasOverflow)?;
+
                 let (provider, state) = from_context::<P>(context)?;
                 if !has_enough_balance_for_contract(
                     provider,
                     state,
                     metadata.metadata.contract_executor.clone(),
                     XELIS_ASSET,
-                    max_gas,
+                    total_cost,
                 ).await? {
                     return Ok(Primitive::Boolean(false).into());
                 }
+
+                // Split the registration cost like any gas fee
+                let burned_part = calculate_burned_extra_cost(extra_cost)?;
+                record_burned_asset(provider, state, metadata.metadata.contract_executor.clone(), XELIS_ASSET, burned_part).await?;
+
+                state.changes.extra_gas_fee = (extra_cost - burned_part).checked_add(state.changes.extra_gas_fee)
+                    .ok_or(EnvironmentError::GasOverflow)?;
 
                 record_balance_charge(
                     provider,
                     state,
                     metadata.metadata.contract_executor.clone(),
                     XELIS_ASSET,
-                    max_gas,
+                    total_cost,
                 ).await?;
 
                 Source::ContractBalance(metadata.metadata.contract_executor.clone())

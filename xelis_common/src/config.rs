@@ -55,6 +55,18 @@ pub const COST_PER_SCHEDULED_EXECUTION_AT_BLOCK_END: u64 = 5_000;
 // This is set to 0.00000250
 pub const SCHEDULED_EXECUTION_MIN_GAS: u64 = 250;
 
+// Cost in XEL to register an event listener
+// A listener is stored on chain until the event is emitted
+// and then triggers a new VM call, like a scheduled execution
+// at a specific topoheight
+// It is paid as gas by the registering call
+// This is set to 0.0005
+pub const COST_PER_EVENT_LISTENER: u64 = 50_000;
+
+// Minimum gas to allocate to an event listener callback
+// This is set to 0.00000250
+pub const EVENT_LISTENER_MIN_GAS: u64 = SCHEDULED_EXECUTION_MIN_GAS;
+
 // 30% of the transaction fee is burned
 // This is to reduce the supply over time
 // and also to prevent spamming the network with low fee transactions
