@@ -43,6 +43,7 @@ use xelis_common::{
 };
 use crate::{
     api::AppStateShared,
+    config::SIGNATURE_DOMAIN,
     error::WalletError,
     storage::{Balance, TransactionFilterOptions},
     transaction_builder::TransactionBuilderState,
@@ -739,7 +740,10 @@ async fn set_offline_mode(context: &Context<'_, '_>) -> Result<bool, InternalRpc
 // Sign any data converted in bytes format
 async fn sign_data(context: &Context<'_, '_>, params: DataElement) -> Result<Signature, InternalRpcError> {
     let wallet = wallet_from_context(context)?;
-    let signature = wallet.sign_data(&params.to_bytes()?);
+
+    let mut message = SIGNATURE_DOMAIN.to_vec();
+    message.extend_from_slice(&params.to_bytes()?);
+    let signature = wallet.sign_data(&message);
     Ok(signature)
 }
 
@@ -749,7 +753,9 @@ async fn verify_signed_data(_: &Context<'_, '_>, params: VerifySignedDataParams)
     let key = key.decompress()
         .context("Error decompressing public key")?;
 
-    let is_valid = params.signature.verify(&params.data.to_bytes()?, &key);
+    let mut message = SIGNATURE_DOMAIN.to_vec();
+    message.extend_from_slice(&params.data.to_bytes()?);
+    let is_valid = params.signature.verify(&message, &key);
 
     Ok(is_valid)
 }

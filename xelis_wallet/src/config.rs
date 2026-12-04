@@ -27,6 +27,7 @@ pub const XSWD_BIND_ADDRESS: &str = "127.0.0.1:44325";
 pub const PASSWORD_HASH_SIZE: usize = 32;
 pub const SALT_SIZE: usize = 32;
 pub const KEY_SIZE: usize = 32;
+pub const SIGNATURE_DOMAIN: &[u8] = b"XELIS_WALLET_SIGNATURE_DOMAIN";
 
 // Default daemon address when none is provided.
 pub const DEFAULT_DAEMON_ADDRESS: &str = "http://127.0.0.1:8080";
