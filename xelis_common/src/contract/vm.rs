@@ -15,7 +15,7 @@ use xelis_vm::{ModuleMetadata, Reference, VM, VMError, OwnedValue, EnvironmentEr
 
 use crate::{
     block::BlockVersion,
-    config::{TX_GAS_BURN_PERCENT, XELIS_ASSET, CONTRACT_MAX_PAYLOAD_SIZE, CONTRACT_PAYLOAD_FEE_PER_BYTE, MAX_VALUE_DEPTH},
+    config::{TX_GAS_BURN_PERCENT, XELIS_ASSET, CONTRACT_MAX_PAYLOAD_SIZE, CONTRACT_PAYLOAD_FEE_PER_BYTE, MAX_GAS_USAGE_PER_TX, MAX_VALUE_DEPTH},
     contract::{
         ChainState,
         legacy_storage::LegacyStorage,
@@ -579,6 +579,7 @@ fn validate_delayed_gas_sources(
     match caller {
         ContractCaller::Scheduled(_, scheduled_contract) => {
             if scheduled_contract.as_ref() != contract
+                || max_gas > MAX_GAS_USAGE_PER_TX
                 || gas_sources.is_empty()
                 || sum_gas_sources(gas_sources)? != max_gas
                 || gas_sources.iter().any(|(source, gas)| {

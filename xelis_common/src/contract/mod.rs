@@ -103,7 +103,11 @@ fn export_contract_value(value: StackValue, heap: &mut Heap) -> Result<OwnedValu
 fn export_contract_parameters(value: StackValue, heap: &mut Heap) -> Result<Vec<OwnedValue>, EnvironmentError> {
     // Arguments are encoded individually, without the runtime array wrapper.
     for parameter in value.as_ref(heap).as_vec()? {
-        parameter.as_ref(heap).calculate_depth(heap, MAX_VALUE_DEPTH)?;
+        let tmp = parameter.as_ref(heap);
+        tmp.calculate_depth(heap, MAX_VALUE_DEPTH)?;
+        if !tmp.is_serializable(heap) || !tmp.is_json_serializable(heap) {
+            return Err(EnvironmentError::InvalidCallbackParameters);
+        }
     }
 
     Ok(heap.export(value)?.into_vec()?)

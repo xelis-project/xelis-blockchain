@@ -239,7 +239,9 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     _: FnInstance<'a>,
     params: FnParams<'_>,
     metadata: &ModuleMetadata<'_>,
-    context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    context: &mut VMContext<'ty, 'r>,
+    heap: &mut Heap,
+) -> FnReturnType<ContractMetadata> {
     let (provider, state) = from_context::<P>(context)?;
 
     match kind {
