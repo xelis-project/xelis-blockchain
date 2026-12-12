@@ -261,13 +261,13 @@ const HARD_FORKS: [HardFork; 8] = [
         // Expected date: around 26/07/2026
         height: 6909122,
         version: BlockVersion::V7,
-        changelog: "Emergency hard fork",
+        changelog: "Smart Contracts improvements",
         version_requirement: Some(">=1.24.0")
     }
 ];
 
 // Testnet / Stagenet / Devnet hard forks
-const OTHERS_NETWORK_HARD_FORKS: [HardFork; 7] = [
+const OTHERS_NETWORK_HARD_FORKS: [HardFork; 8] = [
     HardFork {
         height: 0,
         version: BlockVersion::V0,
@@ -309,6 +309,12 @@ const OTHERS_NETWORK_HARD_FORKS: [HardFork; 7] = [
         version: BlockVersion::V6,
         changelog: "BlockDAG improvements",
         version_requirement: Some(">=1.22.0")
+    },
+    HardFork {
+        height: 35,
+        version: BlockVersion::V7,
+        changelog: "Smart Contracts improvements",
+        version_requirement: Some(">=1.24.0")
     }
 ];
 
