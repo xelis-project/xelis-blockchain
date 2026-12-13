@@ -2,22 +2,10 @@ use crate::{
     block::BlockVersion,
     config::{COST_PER_EVENT_LISTENER, EVENT_LISTENER_MIN_GAS, FEE_PER_BYTE_STORED_CONTRACT},
     contract::{ContractLog, EventCallbackRegistration, Source},
-    crypto::{KeyPair, PublicKey},
     serializer::Serializer,
-    transaction::mock::MockAccount,
 };
 
 use super::*;
-
-fn add_zero_xelis_account(chain_state: &mut MockChainState) -> PublicKey {
-    let keypair = KeyPair::new();
-    let source = keypair.get_public_key().compress();
-    chain_state.accounts.insert(source.clone(), MockAccount {
-        balances: [(XELIS_ASSET, keypair.get_public_key().encrypt(0u64))].into_iter().collect(),
-        nonce: 0,
-    });
-    source
-}
 
 #[tokio::test]
 async fn contract_event_flow() {
@@ -57,13 +45,12 @@ async fn contract_event_flow() {
         .expect("create listener contract");
     let source = add_zero_xelis_account(&mut chain_state);
     let execution = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(listener_hash),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100000,
+        [(Source::AccountBalance(source.clone()), 100000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -137,13 +124,12 @@ async fn listener_re_registers_in_callback_and_fires_once_per_vm_call() {
     chain_state.set_contract_balance(&listener_hash, &XELIS_ASSET, 1_000_000);
     let source = add_zero_xelis_account(&mut chain_state);
     let execution = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(listener_hash.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        500000,
+        [(Source::AccountBalance(source.clone()), 500000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -254,13 +240,12 @@ async fn listener_from_storage_re_registers_in_callback() {
         .expect("create listener contract");
     let source = add_zero_xelis_account(&mut chain_state);
     let execution = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(listener_hash.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        200000,
+        [(Source::AccountBalance(source.clone()), 200000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -371,13 +356,12 @@ async fn listen_event_rejects_max_gas(version: BlockVersion, max_gas: u64) {
     let source = add_zero_xelis_account(&mut chain_state);
 
     let result = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(listener),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100000,
+        [(Source::AccountBalance(source.clone()), 100000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -433,8 +417,7 @@ async fn listener_registration_cost_is_paid_by_contract_balance_in_callback() {
         Cow::Owned(listener_hash.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        COST_PER_EVENT_LISTENER,
+        [(Source::AccountBalance(source.clone()), COST_PER_EVENT_LISTENER)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -443,13 +426,12 @@ async fn listener_registration_cost_is_paid_by_contract_balance_in_callback() {
     assert!(chain_state.events_listeners.is_empty());
 
     let execution = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(listener_hash.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        200000,
+        [(Source::AccountBalance(source.clone()), 200000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -525,13 +507,12 @@ async fn get_contract_caller_returns_emitter_in_event_callback() {
         .expect("create listener");
     let source = add_zero_xelis_account(&mut chain_state);
     let register = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(listener),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100000,
+        [(Source::AccountBalance(source.clone()), 100000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,

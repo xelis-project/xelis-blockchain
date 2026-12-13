@@ -62,8 +62,6 @@ pub enum ContractCaller<'a> {
     Scheduled(Cow<'a, Hash>, Cow<'a, Hash>),
     // actual caller that initiated these events, contract from which the event is
     EventCallback(Cow<'a, Hash>, Cow<'a, Hash>),
-    // Invoked by the system (no specific caller)
-    System,
     // Used for testing purposes, to impersonate a contract or an account without having a real transaction or scheduled execution behind it
     Impersonate(Cow<'a, CompressedPublicKey>),
 }
@@ -75,7 +73,7 @@ impl<'a> ContractCaller<'a> {
             Self::Transaction(hash, _) => Cow::Borrowed(hash),
             Self::Scheduled(hash, _) => hash.clone(),
             Self::EventCallback(hash, _) => hash.clone(),
-            Self::System | Self::Impersonate(_)  => Cow::Owned(Hash::zero()),
+            Self::Impersonate(_)  => Cow::Owned(Hash::zero()),
         }
     }
 
@@ -352,7 +350,6 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
     deposits: Option<(&'a IndexMap<Hash, ContractDeposit>, &HashMap<&Hash, DecompressedDepositCt>)>,
     parameters: impl DoubleEndedIterator<Item = OwnedValue> + ExactSizeIterator,
     gas_sources: IndexMap<Source, u64>,
-    max_gas: u64,
     invoke: InvokeContract,
     permission: Cow<'a, InterContractPermission>,
     post_execution: bool,
@@ -363,8 +360,17 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         .map_err(ContractStateError::State)?;
     let block_version = chain_state.block_version;
 
+    let max_gas = sum_gas_sources(&gas_sources)?;
+    if max_gas > MAX_GAS_USAGE_PER_TX {
+        return Err(ContractError::GasOverflow.into());
+    }
+
+    if gas_sources.is_empty() {
+        return Err(ContractError::InvalidGasSources.into());
+    }
+
     if block_version >= BlockVersion::V7 {
-        validate_delayed_gas_sources(&caller, contract.as_ref(), &gas_sources, max_gas)?;
+        validate_gas_sources(&caller, contract.as_ref(), &gas_sources)?;
     }
 
     // Total used gas by the VM
@@ -419,15 +425,6 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         debug!("real used gas after allowance: {}", used_gas);
     }
 
-    // The remaining gas is refunded to the sender
-    // if used gas is above tx max gas, we don't
-    // refund any gas to user
-    let mut refund_gas = if refund_gas_usage > max_gas {
-        0
-    } else {
-        max_gas - refund_gas_usage
-    };
-
     // In case of success, used_gas <= vm_max_gas
     if is_success {
         let mut changes = chain_state.changes;
@@ -456,11 +453,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
             .map_err(ContractStateError::State)?;
 
         if !gas_sources.is_empty() {
-            // Refund the whole extra gas injections
-            refund_gas_sources(state, gas_sources, used_gas, max_gas).await?;
-
-            debug!("After refunding gas sources, used gas: {}, refund gas: {}, set refund to 0", used_gas, refund_gas);
-            refund_gas = 0;
+            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs).await?;
         }
 
         // Post contract execution hook
@@ -479,10 +472,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         }
 
         if !gas_sources.is_empty() {
-            refund_gas_sources(state, gas_sources, used_gas, max_gas).await?;
-
-            debug!("After refunding gas sources, used gas: {}, refund gas: {}, set refund to 0", used_gas, refund_gas);
-            refund_gas = 0;
+            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs).await?;
         }
 
         // But, if we got any gas injection, fully consume it despite the error returned
@@ -496,7 +486,6 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
 
             // We consume only what was used above the original max gas
             charge_gas_injections(state, gas_injections, extra_used_gas, &mut logs).await?;
-            refund_gas = 0;
         }
 
         // decompressed deposits may be empty because we only have plaintext deposits
@@ -520,12 +509,9 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
     state.set_modules_cache(modules).await
         .map_err(ContractStateError::State)?;
 
-    let (burned_gas, fee_gas) = handle_gas(&caller, state, used_gas, refund_gas).await?;
-    debug!("used gas: {}, refund gas: {}, burned gas: {}, gas fee: {}", used_gas, refund_gas, burned_gas, fee_gas);
-
-    if refund_gas > 0 {
-        logs.push(ContractLog::RefundGas { amount: refund_gas });
-    }
+    // The source map already settled the unused gas.
+    let (burned_gas, fee_gas) = handle_gas(&caller, state, used_gas, 0).await?;
+    debug!("used gas: {}, burned gas: {}, gas fee: {}", used_gas, burned_gas, fee_gas);
 
     // Push the exit value to the outputs
     match exit_value.clone() {
@@ -570,18 +556,14 @@ fn sum_gas_sources(gas_sources: &IndexMap<Source, u64>) -> Result<u64, ContractE
         .ok_or(ContractError::GasOverflow)
 }
 
-fn validate_delayed_gas_sources(
+fn validate_gas_sources(
     caller: &ContractCaller<'_>,
     contract: &Hash,
     gas_sources: &IndexMap<Source, u64>,
-    max_gas: u64,
 ) -> Result<(), ContractError> {
     match caller {
         ContractCaller::Scheduled(_, scheduled_contract) => {
             if scheduled_contract.as_ref() != contract
-                || max_gas > MAX_GAS_USAGE_PER_TX
-                || gas_sources.is_empty()
-                || sum_gas_sources(gas_sources)? != max_gas
                 || gas_sources.iter().any(|(source, gas)| {
                     *gas == 0 || match source {
                         Source::Contract(source_contract) => source_contract != contract,
@@ -595,7 +577,6 @@ fn validate_delayed_gas_sources(
         },
         ContractCaller::EventCallback(_, _) => {
             if gas_sources.len() != 1
-                || sum_gas_sources(gas_sources)? != max_gas
                 || gas_sources.iter().any(|(source, gas)| {
                     *gas == 0 || match source {
                         Source::ContractBalance(source_contract) => source_contract != contract,
@@ -607,11 +588,23 @@ fn validate_delayed_gas_sources(
                 return Err(ContractError::InvalidGasSources);
             }
         },
-        ContractCaller::Transaction(_, _)
-        | ContractCaller::System
-        | ContractCaller::Impersonate(_) => {
-            if !gas_sources.is_empty() {
+        ContractCaller::Transaction(_, _) => {
+            if gas_sources.len() != 1 {
                 return Err(ContractError::InvalidGasSources);
+            }
+        },
+        ContractCaller::Impersonate(key) => {
+            if gas_sources.len() != 1 {
+                return Err(ContractError::InvalidGasSources);
+            }
+
+            let Some((source, _)) = gas_sources.first() else {
+                return Err(ContractError::InvalidGasSources);
+            };
+
+            match source {
+                Source::AccountBalance(account) | Source::Account(account) if account == key.as_ref() => {},
+                _ => return Err(ContractError::InvalidGasSources),
             }
         }
     }
@@ -626,6 +619,7 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
     gas_sources: IndexMap<Source, u64>,
     used_gas: u64,
     tx_max_gas: u64,
+    logs: &mut Vec<ContractLog>,
 ) -> Result<(), ContractStateError<E>> {
     let total_sources = sum_gas_sources(&gas_sources)?;
     if total_sources != tx_max_gas {
@@ -662,6 +656,7 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
     // remaining capacity so the total refund is exact and no source is overpaid.
     let mut remaining_refund = target_refund.checked_sub(total_refunded)
         .ok_or(ContractError::GasOverflow)?;
+
     for (_, refund_amount, gas) in refunds.iter_mut() {
         if remaining_refund == 0 {
             break;
@@ -674,6 +669,7 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
         remaining_refund -= extra;
     }
 
+    // Validate all recipients before issuing refunds or logging a partial payout.
     for (source, refund_amount, _) in refunds.iter() {
         if *refund_amount == 0 {
             continue;
@@ -694,14 +690,15 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
         }
     }
 
+    // Refund the gas to the sources
     for (source, refund_amount, _) in refunds.into_iter() {
         if refund_amount == 0 {
             continue;
         }
 
-        match source {
+        match &source {
             Source::Contract(contract) | Source::ContractBalance(contract) => {
-                let (versioned_state, balance) = state.get_contract_balance_for_gas(&contract).await
+                let (versioned_state, balance) = state.get_contract_balance_for_gas(contract).await
                     .map_err(ContractStateError::State)?;
 
                 versioned_state.mark_updated();
@@ -709,15 +706,18 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
                 *balance = balance.checked_add(refund_amount)
                     .ok_or(ContractError::BalanceOverflow)?;
                 debug!("Refund {} XEL to contract {} for gas fee", refund_amount, contract);
+
             },
             Source::Account(account) | Source::AccountBalance(account) => {
                 debug!("Refund {} XEL to account {} for gas fee", refund_amount, account.as_address(state.is_mainnet()));
-                let balance = state.get_receiver_balance(Cow::Owned(account), Cow::Owned(XELIS_ASSET)).await
+                let balance = state.get_receiver_balance(Cow::Owned(account.clone()), Cow::Owned(XELIS_ASSET)).await
                     .map_err(ContractStateError::State)?;
 
                 *balance += refund_amount;
             }
         }
+
+        logs.push(ContractLog::RefundGas { amount: refund_amount, source });
     }
 
     Ok(())

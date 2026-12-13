@@ -27,6 +27,7 @@ use crate::{
         Hash,
         Hashable,
         KeyPair,
+        elgamal::Ciphertext,
         proofs::G
     },
     serializer::Serializer,
@@ -51,7 +52,7 @@ use crate::{
     versioned::VersionedState
 };
 
-use super::create_contract;
+use super::{add_zero_xelis_account, create_contract};
 
 fn refund_gas_amount(state: &MockChainState, caller: &Hash) -> u64 {
     state.contract_logs
@@ -59,7 +60,7 @@ fn refund_gas_amount(state: &MockChainState, caller: &Hash) -> u64 {
         .into_iter()
         .flat_map(|logs| logs.iter())
         .filter_map(|log| match log {
-            ContractLog::RefundGas { amount } => Some(*amount),
+            ContractLog::RefundGas { amount, .. } => Some(*amount),
             _ => None
         })
         .sum()
@@ -87,6 +88,7 @@ fn assert_account_gas_conservation(
     source: &crate::crypto::elgamal::CompressedPublicKey,
     reserved_gas: u64,
     used_gas: u64,
+    balance_before: &Ciphertext,
     gas_fee_before: u64,
     burned_fee_before: u64,
 ) {
@@ -109,7 +111,7 @@ fn assert_account_gas_conservation(
 
     let balance = &state.accounts.get(source).unwrap().balances[&XELIS_ASSET];
     assert_eq!(
-        keypair.decrypt_to_point(balance),
+        keypair.decrypt_to_point(balance) - keypair.decrypt_to_point(balance_before),
         Scalar::from(refunded_gas) * (*G),
         "payer must receive only unused reserved gas"
     );
@@ -130,6 +132,7 @@ fn assert_gas_injection_log(log: &ContractLog, expected_contract: &Hash, expecte
     }
 }
 
+#[track_caller]
 fn assert_invalid_gas_sources(result: Result<vm::ExecutionResult, ContractStateError<anyhow::Error>>) {
     assert!(matches!(
         result,
@@ -163,7 +166,6 @@ async fn vm_rejects_untrusted_or_wrong_domain_gas_sources_before_execution() {
         None,
         std::iter::empty(),
         [(Source::ContractBalance(contract.clone()), 100)].into(),
-        100,
         InvokeContract::Chunk(0, false),
         Cow::Owned(Default::default()),
         true,
@@ -177,7 +179,6 @@ async fn vm_rejects_untrusted_or_wrong_domain_gas_sources_before_execution() {
         None,
         std::iter::empty(),
         [(Source::Account(account.clone()), 100)].into(),
-        100,
         InvokeContract::Chunk(0, false),
         Cow::Owned(Default::default()),
         true,
@@ -191,26 +192,37 @@ async fn vm_rejects_untrusted_or_wrong_domain_gas_sources_before_execution() {
         None,
         std::iter::empty(),
         [(Source::Contract(contract.clone()), 100)].into(),
-        100,
         InvokeContract::Chunk(0, false),
         Cow::Owned(Default::default()),
         false,
     ).await;
     assert_invalid_gas_sources(uncollateralized_legacy_callback);
 
-    let direct_caller_with_refundable_source = vm::invoke_contract(
-        ContractCaller::System,
+    let wrong_payer = vm::invoke_contract(
+        ContractCaller::Impersonate(Cow::Borrowed(&account)),
         &mut state,
-        Cow::Owned(contract.clone()),
+        Cow::Borrowed(&contract),
         None,
         std::iter::empty(),
-        [(Source::AccountBalance(account), 100)].into(),
-        100,
+        [(Source::AccountBalance(KeyPair::new().get_public_key().compress()), 100)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
     ).await;
-    assert_invalid_gas_sources(direct_caller_with_refundable_source);
+    assert_invalid_gas_sources(wrong_payer);
+
+    let impersonated_caller_with_unreserved_source = vm::invoke_contract(
+        ContractCaller::Impersonate(Cow::Borrowed(&account)),
+        &mut state,
+        Cow::Owned(contract.clone()),
+        None,
+        std::iter::empty(),
+        [(Source::Account(account.clone()), 100)].into(),
+        InvokeContract::Entry(0),
+        Cow::Owned(Default::default()),
+        true,
+    ).await;
+    assert_invalid_gas_sources(impersonated_caller_with_unreserved_source);
 
     assert_eq!(state.get_contract_balance(&contract, &XELIS_ASSET), 1_000);
     assert_eq!(state.gas_fee, 0);
@@ -238,16 +250,15 @@ async fn rejects_zero_gas_scheduled_liabilities_at_creation() {
         "#,
         ContractVersion::V1,
     ).expect("create contract");
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut state);
 
     let result = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut state,
         Cow::Owned(contract),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100_000,
+        [(Source::AccountBalance(source.clone()), 100_000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -351,14 +362,14 @@ async fn increase_gas_limit_pre_invoke_check_includes_requested_amount() {
         .collect::<IndexMap<_, _>>();
     let decompressed_deposits = HashMap::new();
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract.clone()),
         Some((&deposits, &decompressed_deposits)),
         std::iter::empty(),
-        IndexMap::new(),
-        100_000,
+        [(Source::AccountBalance(payer), 100_000)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -397,14 +408,14 @@ async fn increase_gas_limit_rejects_zero_and_limit_overflow_without_charging() {
         *balance = initial_balance;
     }
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(payer), max_gas)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -486,8 +497,7 @@ async fn transaction_refund_gas_is_paid_only_to_tx_source() {
         Cow::Owned(contract),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::Account(source.clone()), max_gas)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -549,14 +559,14 @@ async fn successful_increase_gas_limit_charges_extra_gas_used() {
         *balance = injection;
     }
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(payer), max_gas)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -616,14 +626,14 @@ async fn failed_increase_gas_limit_charges_extra_gas_used() {
         *balance = injection;
     }
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(payer), max_gas)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -680,7 +690,7 @@ async fn account_gas_allowance_cannot_use_contract_injected_headroom() {
     let contract = create_contract(&mut state, &code, ContractVersion::V1)
         .expect("create contract");
     state.set_contract_balance(&contract, &XELIS_ASSET, initial_contract_balance);
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut state);
 
     let result = vm::invoke_contract(
         ContractCaller::Impersonate(Cow::Owned(source.clone())),
@@ -688,8 +698,7 @@ async fn account_gas_allowance_cannot_use_contract_injected_headroom() {
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        original_max_gas,
+        [(Source::AccountBalance(source.clone()), original_max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -739,7 +748,7 @@ async fn allowance_consumes_injected_gas_if_later_usage_exhausts_original_pool()
     let contract = create_contract(&mut state, &code, ContractVersion::V1)
         .expect("create contract");
     state.set_contract_balance(&contract, &XELIS_ASSET, initial_contract_balance);
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut state);
 
     let result = vm::invoke_contract(
         ContractCaller::Impersonate(Cow::Owned(source.clone())),
@@ -747,8 +756,7 @@ async fn allowance_consumes_injected_gas_if_later_usage_exhausts_original_pool()
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        original_max_gas,
+        [(Source::AccountBalance(source.clone()), original_max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -802,7 +810,7 @@ async fn successful_account_paid_scheduled_execution_keeps_reserved_gas_funded()
     let contract = create_contract(&mut chain_state, code, ContractVersion::V1)
         .expect("create contract");
 
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut chain_state);
     let max_gas = 100000u64;
 
     let result = vm::invoke_contract(
@@ -811,8 +819,7 @@ async fn successful_account_paid_scheduled_execution_keeps_reserved_gas_funded()
         Cow::Owned(contract),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(source.clone()), max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -894,8 +901,7 @@ async fn duplicate_account_paid_scheduled_execution_does_not_reserve_unowned_gas
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::Account(source.clone()), max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -963,17 +969,16 @@ async fn failed_account_paid_scheduled_execution_refunds_only_current_input() {
     let contract = create_contract(&mut chain_state, code, ContractVersion::V1)
         .expect("create contract");
 
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut chain_state);
     let max_gas = 100000u64;
 
     let result = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(contract),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(source.clone()), max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1032,8 +1037,7 @@ async fn block_end_noop_near_max_gas_pays_fee_and_refunds_only_leftover() {
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        MAX_GAS_USAGE_PER_TX,
+        [(Source::AccountBalance(source.clone()), MAX_GAS_USAGE_PER_TX)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1047,6 +1051,7 @@ async fn block_end_noop_near_max_gas_pays_fee_and_refunds_only_leftover() {
         "block-end execution must be registered"
     );
 
+    let balance_before = chain_state.accounts[&source].balances[&XELIS_ASSET].clone();
     let gas_fee_before = chain_state.gas_fee;
     let burned_fee_before = chain_state.burned_fee;
     let execution_hash = chain_state.executions.block_end.pop()
@@ -1070,7 +1075,6 @@ async fn block_end_noop_near_max_gas_pays_fee_and_refunds_only_leftover() {
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1098,6 +1102,7 @@ async fn block_end_noop_near_max_gas_pays_fee_and_refunds_only_leftover() {
         &source,
         schedule_max_gas,
         execution_result.used_gas,
+        &balance_before,
         gas_fee_before,
         burned_fee_before,
     );
@@ -1137,8 +1142,7 @@ async fn delayed_topoheight_noop_pays_fee_and_refunds_only_leftover() {
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        300000,
+        [(Source::AccountBalance(source.clone()), 300000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1152,6 +1156,7 @@ async fn delayed_topoheight_noop_pays_fee_and_refunds_only_leftover() {
         "delayed execution must be registered"
     );
 
+    let balance_before = chain_state.accounts[&source].balances[&XELIS_ASSET].clone();
     let gas_fee_before = chain_state.gas_fee;
     let burned_fee_before = chain_state.burned_fee;
     let execution_hash = chain_state.executions.at_topoheight.pop()
@@ -1171,7 +1176,6 @@ async fn delayed_topoheight_noop_pays_fee_and_refunds_only_leftover() {
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1202,6 +1206,7 @@ async fn delayed_topoheight_noop_pays_fee_and_refunds_only_leftover() {
         &source,
         scheduled_gas,
         execution_result.used_gas,
+        &balance_before,
         gas_fee_before,
         burned_fee_before,
     );
@@ -1230,14 +1235,14 @@ async fn contract_balance_paid_block_end_noop_pays_fee_and_refunds_only_leftover
         .expect("create contract");
     chain_state.set_contract_balance(&contract, &XELIS_ASSET, initial_balance);
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let registration = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100000,
+        [(Source::AccountBalance(payer), 100000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1272,7 +1277,6 @@ async fn contract_balance_paid_block_end_noop_pays_fee_and_refunds_only_leftover
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1335,15 +1339,14 @@ async fn block_end_noop_without_scheduling_headroom_fails_without_committing_exe
     let contract = create_contract(&mut chain_state, &code, ContractVersion::V1)
         .expect("create contract");
 
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(contract),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        MAX_GAS_USAGE_PER_TX,
+        [(Source::AccountBalance(source.clone()), MAX_GAS_USAGE_PER_TX)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1406,8 +1409,7 @@ async fn account_paid_scheduled_execution_increase_max_gas_conserves_funds() {
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        150_000,
+        [(Source::AccountBalance(source.clone()), 150_000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1428,6 +1430,7 @@ async fn account_paid_scheduled_execution_increase_max_gas_conserves_funds() {
         "same account source must fund both initial and increased scheduled gas"
     );
 
+    let balance_before = chain_state.accounts[&source].balances[&XELIS_ASSET].clone();
     let gas_fee_before = chain_state.gas_fee;
     let burned_fee_before = chain_state.burned_fee;
     let execution_result = vm::invoke_contract(
@@ -1440,7 +1443,6 @@ async fn account_paid_scheduled_execution_increase_max_gas_conserves_funds() {
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1454,6 +1456,7 @@ async fn account_paid_scheduled_execution_increase_max_gas_conserves_funds() {
         &source,
         total_reserved,
         execution_result.used_gas,
+        &balance_before,
         gas_fee_before,
         burned_fee_before,
     );
@@ -1502,8 +1505,7 @@ async fn account_paid_scheduled_execution_with_contract_gas_injection_above_rese
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        150_000,
+        [(Source::AccountBalance(source.clone()), 150_000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1532,7 +1534,6 @@ async fn account_paid_scheduled_execution_with_contract_gas_injection_above_rese
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1618,8 +1619,7 @@ async fn scheduled_execution_with_unused_contract_gas_injection_refunds_each_poo
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        150_000,
+        [(Source::AccountBalance(source.clone()), 150_000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1650,7 +1650,6 @@ async fn scheduled_execution_with_unused_contract_gas_injection_refunds_each_poo
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1739,8 +1738,7 @@ async fn failed_scheduled_execution_charges_used_contract_gas_injection_above_re
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        150_000,
+        [(Source::AccountBalance(source.clone()), 150_000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1769,7 +1767,6 @@ async fn failed_scheduled_execution_charges_used_contract_gas_injection_above_re
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1852,8 +1849,7 @@ async fn failed_scheduled_execution_refunds_unused_sources_and_unused_contract_g
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        150_000,
+        [(Source::AccountBalance(source.clone()), 150_000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -1884,7 +1880,6 @@ async fn failed_scheduled_execution_refunds_unused_sources_and_unused_contract_g
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -1954,14 +1949,14 @@ async fn contract_paid_scheduled_execution_increase_max_gas_conserves_funds() {
         .expect("create contract");
     chain_state.set_contract_balance(&contract, &XELIS_ASSET, initial_balance);
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let registration = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        150_000,
+        [(Source::AccountBalance(payer), 150_000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -2001,7 +1996,6 @@ async fn contract_paid_scheduled_execution_increase_max_gas_conserves_funds() {
         None,
         execution.params.into_iter(),
         execution.gas_sources,
-        execution.max_gas,
         InvokeContract::Chunk(execution.chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
@@ -2046,15 +2040,14 @@ async fn failed_account_paid_scheduled_execution_after_increase_refunds_reserved
     let contract = create_contract(&mut chain_state, &code, ContractVersion::V1)
         .expect("create contract");
 
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(contract),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(source.clone()), max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -2094,14 +2087,14 @@ async fn contract_paid_scheduled_execution_increase_over_limit_rolls_back() {
         .expect("create contract");
     chain_state.set_contract_balance(&contract, &XELIS_ASSET, initial_balance);
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        MAX_GAS_USAGE_PER_TX,
+        [(Source::AccountBalance(payer), MAX_GAS_USAGE_PER_TX)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -2147,7 +2140,7 @@ async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
 
     let listener = create_contract(&mut chain_state, &listener_code, ContractVersion::V1)
         .expect("create listener");
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut chain_state);
     // Room for the reserved callback gas and the registration cost
     let max_gas = 200000u64;
 
@@ -2157,8 +2150,7 @@ async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
         Cow::Owned(listener),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(source.clone()), max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -2216,17 +2208,16 @@ async fn failed_account_paid_event_listener_refunds_only_current_input() {
 
     let listener = create_contract(&mut chain_state, &listener_code, ContractVersion::V1)
         .expect("create listener");
-    let source = KeyPair::new().get_public_key().compress();
+    let source = add_zero_xelis_account(&mut chain_state);
     let max_gas = 100000u64;
 
     let result = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Owned(source)),
+        ContractCaller::Impersonate(Cow::Owned(source.clone())),
         &mut chain_state,
         Cow::Owned(listener),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        max_gas,
+        [(Source::AccountBalance(source.clone()), max_gas)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -2299,7 +2290,6 @@ async fn scheduled_callback_event_listener_funding_changes() {
         None,
         std::iter::empty(),
         [(Source::AccountBalance(source.clone()), 100000)].into(),
-        100000,
         InvokeContract::Chunk(1, false),
         Cow::Owned(Default::default()),
         true,
@@ -2325,7 +2315,6 @@ async fn scheduled_callback_event_listener_funding_changes() {
         None,
         std::iter::empty(),
         [(Source::AccountBalance(source.clone()), 100000)].into(),
-        100000,
         InvokeContract::Chunk(1, false),
         Cow::Owned(Default::default()),
         true,
@@ -2345,7 +2334,6 @@ async fn scheduled_callback_event_listener_funding_changes() {
         None,
         std::iter::empty(),
         [(Source::AccountBalance(source), 100000)].into(),
-        100000,
         InvokeContract::Chunk(1, false),
         Cow::Owned(Default::default()),
         true,
@@ -2413,8 +2401,7 @@ async fn fired_event_callback_pays_fee_and_refunds_only_leftover_to_account_sour
         Cow::Owned(listener.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100000,
+        [(Source::AccountBalance(source.clone()), 100000)].into(),
         InvokeContract::Entry(1),
         Cow::Owned(Default::default()),
         true,
@@ -2432,14 +2419,14 @@ async fn fired_event_callback_pays_fee_and_refunds_only_leftover_to_account_sour
         "event listener must be registered before firing event"
     );
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let emit = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(emitter),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100000,
+        [(Source::AccountBalance(payer), 100000)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         false,
@@ -2449,6 +2436,7 @@ async fn fired_event_callback_pays_fee_and_refunds_only_leftover_to_account_sour
     assert!(emit.is_success(), "event emitter should succeed: {:?}", emit);
     assert_eq!(chain_state.events.len(), 1, "event should be queued");
 
+    let balance_before = chain_state.accounts[&source].balances[&XELIS_ASSET].clone();
     let gas_fee_before = chain_state.gas_fee;
     let burned_fee_before = chain_state.burned_fee;
     chain_state.on_post_execution(&Hash::zero()).await
@@ -2476,6 +2464,7 @@ async fn fired_event_callback_pays_fee_and_refunds_only_leftover_to_account_sour
         &source,
         callback_gas,
         callback_used_gas,
+        &balance_before,
         gas_fee_before,
         burned_fee_before,
     );
@@ -2498,7 +2487,7 @@ async fn test_refund_gas_sources_single_contract() {
     
     // Used gas: 600, max gas: 1000
     // Should refund: 1000 - 600 = 400
-    refund_gas_sources(&mut state, gas_sources, 600, 1000).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new()).await.unwrap();
     
     // Check contract balance was refunded
     {
@@ -2528,7 +2517,7 @@ async fn test_refund_gas_sources_single_account() {
     
     // Used gas: 300, max gas: 500
     // Should refund: 500 - 300 = 200
-    refund_gas_sources(&mut state, gas_sources, 300, 500).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 300, 500, &mut Vec::new()).await.unwrap();
     
     // Check account balance was refunded (should add 200 to the ciphertext)
     let balance_ct = &state.accounts.get(&account).unwrap().balances[&XELIS_ASSET];
@@ -2562,7 +2551,7 @@ async fn test_refund_gas_sources_multiple_contracts() {
     // Used gas: 300, max gas: 400
     // Should refund: 400 - 300 = 100
     // Each contract should get proportional refund: 50 each (100 * 200/400)
-    refund_gas_sources(&mut state, gas_sources, 300, 400).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 300, 400, &mut Vec::new()).await.unwrap();
     
     // Check balances
     {
@@ -2602,7 +2591,7 @@ async fn test_refund_gas_sources_proportional_different_amounts() {
     // Should refund: 1000 - 600 = 400
     // contract1 should get: 400 * 300/1000 = 120
     // contract2 should get: 400 * 700/1000 = 280
-    refund_gas_sources(&mut state, gas_sources, 600, 1000).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new()).await.unwrap();
     
     // Check balances
     {
@@ -2632,7 +2621,7 @@ async fn test_refund_gas_sources_all_gas_used() {
     
     // Used gas: 500, max gas: 500
     // Should refund: 0 (all gas was used)
-    refund_gas_sources(&mut state, gas_sources, 500, 500).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 500, 500, &mut Vec::new()).await.unwrap();
     
     // Check contract balance - should be unchanged
     {
@@ -2659,7 +2648,7 @@ async fn test_refund_gas_sources_no_overflow() {
     // Used gas can exceed reserved gas when extra gas was paid by runtime
     // injections. There is no reserved gas left to refund, but this must not
     // overflow.
-    refund_gas_sources(&mut state, gas_sources, 1200, 1000).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 1200, 1000, &mut Vec::new()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
@@ -2700,7 +2689,12 @@ async fn test_refund_gas_sources_mixed_sources() {
     // Should refund: 1000 - 700 = 300
     // contract should get: 300 * 600/1000 = 180
     // account should get: 300 * 400/1000 = 120
-    refund_gas_sources(&mut state, gas_sources, 700, 1000).await.unwrap();
+    let mut logs = Vec::new();
+    refund_gas_sources(&mut state, gas_sources, 700, 1000, &mut logs).await.unwrap();
+    assert!(matches!(logs.as_slice(), [
+        ContractLog::RefundGas { amount: 180, source: Source::Contract(hash) },
+        ContractLog::RefundGas { amount: 120, source: Source::Account(key) },
+    ] if hash == &contract && key == &account));
     
     // Check contract balance
     {
@@ -2752,7 +2746,7 @@ async fn test_refund_gas_sources_rounding_remainder_conserves_and_pays_only_sour
     gas_sources.insert(Source::Contract(contract2.clone()), 3);
     gas_sources.insert(Source::Account(account.clone()), 5);
 
-    refund_gas_sources(&mut state, gas_sources, 2, 10).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 2, 10, &mut Vec::new()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract1).await.unwrap();
@@ -2790,7 +2784,7 @@ async fn test_refund_gas_sources_empty_sources() {
     // Empty gas sources are valid only for a zero max-gas source set.
     let gas_sources = IndexMap::new();
     
-    refund_gas_sources(&mut state, gas_sources, 0, 0).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 0, 0, &mut Vec::new()).await.unwrap();
     
     // Nothing should have changed
     assert!(state.contract_caches.is_empty());
@@ -2809,7 +2803,7 @@ async fn test_refund_gas_sources_rejects_max_gas_above_total_sources() {
     let mut gas_sources = IndexMap::new();
     gas_sources.insert(Source::Contract(contract.clone()), 100);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 1000).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new()).await;
     assert!(result.is_err(), "max gas must match the sum of all gas sources");
 
     {
@@ -2841,7 +2835,7 @@ async fn test_refund_gas_sources_mixed_source_max_gas_mismatch() {
     gas_sources.insert(Source::Contract(contract.clone()), 950);
     gas_sources.insert(Source::Account(account.clone()), 50);
 
-    refund_gas_sources(&mut state, gas_sources, 0, 1000).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
@@ -2876,7 +2870,7 @@ async fn test_refund_gas_sources_rejects_total_input_overflow_without_outputs() 
     gas_sources.insert(Source::Contract(contract1.clone()), u64::MAX);
     gas_sources.insert(Source::Contract(contract2.clone()), 1);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, u64::MAX).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, u64::MAX, &mut Vec::new()).await;
     assert!(result.is_err(), "overflowing source sum must be rejected");
 
     {
@@ -2902,7 +2896,7 @@ async fn test_refund_gas_sources_rejects_contract_balance_overflow_without_outpu
     let mut gas_sources = IndexMap::new();
     gas_sources.insert(Source::Contract(contract.clone()), 1);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 1).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 1, &mut Vec::new()).await;
     assert!(result.is_err(), "overflowing contract refund must be rejected");
 
     {
@@ -2934,7 +2928,9 @@ async fn test_refund_gas_sources_late_contract_overflow_does_not_partially_refun
     gas_sources.insert(Source::Contract(first.clone()), 50);
     gas_sources.insert(Source::Contract(second.clone()), 50);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 100).await;
+    let mut logs = Vec::new();
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs).await;
+    assert!(logs.is_empty(), "rejected refunds must not emit logs");
     assert!(result.is_err(), "late balance overflow must reject all refunds");
 
     {
@@ -2962,7 +2958,9 @@ async fn test_refund_gas_sources_late_missing_account_does_not_partially_refund(
     gas_sources.insert(Source::Contract(contract.clone()), 50);
     gas_sources.insert(Source::Account(missing_account), 50);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 100).await;
+    let mut logs = Vec::new();
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs).await;
+    assert!(logs.is_empty(), "rejected refunds must not emit logs");
     assert!(result.is_err(), "late missing account must reject all refunds");
 
     {
@@ -2990,7 +2988,7 @@ async fn test_refund_gas_sources_zero_amount_source_does_not_receive_refund() {
     gas_sources.insert(Source::Contract(zero_contract.clone()), 0);
     gas_sources.insert(Source::Contract(funded_contract.clone()), 100);
 
-    refund_gas_sources(&mut state, gas_sources, 25, 100).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 25, 100, &mut Vec::new()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&zero_contract).await.unwrap();
@@ -3019,7 +3017,7 @@ async fn test_refund_gas_sources_rounding_dust_does_not_over_refund() {
     gas_sources.insert(Source::Contract(contract2.clone()), 1);
     gas_sources.insert(Source::Contract(contract3.clone()), 1);
 
-    refund_gas_sources(&mut state, gas_sources, 2, 3).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 2, 3, &mut Vec::new()).await.unwrap();
 
     let mut total_refunded = 0u64;
     for contract in [&contract1, &contract2, &contract3] {

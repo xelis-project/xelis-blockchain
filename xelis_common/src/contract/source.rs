@@ -1,14 +1,9 @@
-
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
 use crate::{
     crypto::{Hash, PublicKey},
     serializer::{Error as SerializationError, *},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", tag = "type", content = "value")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Source {
     // Contract-funded gas used by scheduled executions and runtime injections.
     // For event callbacks created before V7, this also identifies a legacy

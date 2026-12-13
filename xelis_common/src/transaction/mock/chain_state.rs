@@ -180,7 +180,6 @@ impl MockChainState {
                         None,
                         event.params.iter().map(|p| p.clone()),
                         callback.gas_sources,
-                        callback.max_gas,
                         InvokeContract::Chunk(callback.chunk_id, false),
                         Cow::Owned(InterContractPermission::All),
                         false,

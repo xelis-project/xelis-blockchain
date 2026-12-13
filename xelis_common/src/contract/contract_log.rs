@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut};
 use xelis_vm::OwnedValue;
 
 use crate::{
-    contract::{ExitError, ScheduledExecutionKindLog},
+    contract::{ExitError, ScheduledExecutionKindLog, Source},
     crypto::{Hash, PublicKey},
     serializer::{Error as SerializationError, *},
 };
@@ -14,7 +14,9 @@ pub enum ContractLog {
     // Not all the gas got used, refund the remaining gas
     RefundGas {
         /// The amount of gas that is refunded
-        amount: u64
+        amount: u64,
+        // The source of the gas that is refunded
+        source: Source,
     },
     // Transfer an asset to another account
     Transfer {
@@ -203,9 +205,10 @@ impl Serializer for ContractLog {
     fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
         writer.write_with_context::<Self>(|writer| {
             match self {
-                ContractLog::RefundGas { amount } => {
+                ContractLog::RefundGas { amount, source } => {
                     0u8.write(writer)?;
-                    amount.write(writer)
+                    amount.write(writer)?;
+                    source.write(writer)
                 },
                 ContractLog::Transfer { contract, amount, asset, destination } => {
                     1u8.write(writer)?;
@@ -284,7 +287,8 @@ impl Serializer for ContractLog {
             Ok(match u8::read(reader)? {
                 0 => {
                     let amount = u64::read(reader)?;
-                    ContractLog::RefundGas { amount }
+                    let source = Source::read(reader)?;
+                    ContractLog::RefundGas { amount, source }
                 },
                 1 => {
                     let contract = Hash::read(reader)?;
@@ -356,7 +360,7 @@ impl Serializer for ContractLog {
 
     fn size(&self) -> usize {
         1 + match self {
-            ContractLog::RefundGas { amount } => amount.size(),
+            ContractLog::RefundGas { amount, source } => amount.size() + source.size(),
             ContractLog::Transfer { contract, amount, asset, destination } => contract.size() + amount.size() + asset.size() + destination.size(),
             ContractLog::TransferContract { contract, amount, asset, destination } => contract.size() + amount.size() + asset.size() + destination.size(),
             ContractLog::Mint { contract, asset, amount } => contract.size() + asset.size() + amount.size(),

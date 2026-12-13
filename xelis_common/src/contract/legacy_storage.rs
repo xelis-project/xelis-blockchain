@@ -90,7 +90,11 @@ mod tests {
     use xelis_vm::{Module, PrimitiveInteger};
     use crate::{contract::{ContractModule, ContractVersion}, transaction::{mock::MockChainState, verify::BlockchainContractState}, versioned::VersionedState};
     use std::{borrow::Cow, sync::Arc};
-    use crate::{block::BlockVersion, contract::vm::ContractCaller};
+    use crate::{block::BlockVersion, contract::vm::ContractCaller, crypto::KeyPair};
+
+    fn storage_caller() -> ContractCaller<'static> {
+        ContractCaller::Impersonate(Cow::Owned(KeyPair::new().get_public_key().compress()))
+    }
 
     #[tokio::test]
     async fn accessed_storage_exports_current_or_original_children_without_root_changes() {
@@ -111,7 +115,7 @@ mod tests {
                 // SAFETY: every runtime handle stays in this test's exclusive scope.
                 let mut heap = unsafe { Heap::new() };
                 let (_, mut state) = mock.get_contract_environment_for(
-                    Cow::Borrowed(&contract), None, ContractCaller::System, Default::default(),
+                    Cow::Borrowed(&contract), None, storage_caller(), Default::default(),
                 ).await.unwrap();
                 state.changes.caches.insert(contract.clone(), cache);
                 let mut storage = LegacyStorage::default();
@@ -166,7 +170,7 @@ mod tests {
         // SAFETY: the state and every runtime handle are confined to this scope.
         let mut heap = unsafe { Heap::new() };
         let (_, state) = mock.get_contract_environment_for(
-            Cow::Borrowed(&contract), None, ContractCaller::System, Default::default(),
+            Cow::Borrowed(&contract), None, storage_caller(), Default::default(),
         ).await.unwrap();
         let mut storage = LegacyStorage::default();
         storage.value(contract.clone(), 1u64.into(), Some(OwnedValue::Object(vec![1u64.into()])), false, &mut heap);

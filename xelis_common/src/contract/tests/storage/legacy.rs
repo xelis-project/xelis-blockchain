@@ -124,7 +124,7 @@ async fn cancelled_vm_scope_releases_legacy_storage_without_exporting() {
     let contract = create_contract(&mut state, code, ContractVersion::V0).unwrap();
     let seed = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![]).await.unwrap();
     assert!(seed.is_success(), "seed: {:?}", seed);
-    let caller = ContractCaller::System;
+    let caller = ContractCaller::Impersonate(Cow::Owned(add_zero_xelis_account(&mut state)));
     let (environment, mut chain_state) = state.get_contract_environment_for(
         Cow::Borrowed(&contract), None, caller.clone(), Default::default(),
     ).await.unwrap();
@@ -213,9 +213,10 @@ async fn payload_gas_failure_does_not_commit_storage_writes() {
         let seed = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![]).await.unwrap();
         assert!(seed.is_success(), "seed: {:?}", seed);
         let max_gas = if limited { full_gas.unwrap() - 1 } else { 1_000_000 };
+        let payer = add_zero_xelis_account(&mut state);
         let result = vm::invoke_contract(
-            ContractCaller::System, &mut state, Cow::Borrowed(&contract), None,
-            vec![].into_iter(), IndexMap::new(), max_gas, InvokeContract::Entry(1),
+            ContractCaller::Impersonate(Cow::Owned(payer.clone())), &mut state, Cow::Borrowed(&contract), None,
+            vec![].into_iter(), [(Source::Account(payer), max_gas)].into(), InvokeContract::Entry(1),
             Cow::Owned(InterContractPermission::default()), true,
         ).await.unwrap();
         assert_eq!(result.is_success(), !limited, "limited {}: {:?}", limited, result);

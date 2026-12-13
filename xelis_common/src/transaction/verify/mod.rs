@@ -34,6 +34,7 @@ use crate::{
             InvokeContract,
             HOOK_CONSTRUCTOR_ID
         },
+        Source,
         ContractProvider,
         InterContractPermission,
         data_size_in_bytes,
@@ -1251,8 +1252,7 @@ impl Transaction {
                         Cow::Borrowed(&payload.contract),
                         Some((&payload.deposits, &decompressed_deposits)),
                         payload.parameters.iter().cloned(),
-                        Default::default(),
-                        payload.max_gas,
+                        [(Source::Account(self.get_source().clone()), payload.max_gas)].into(),
                         InvokeContract::Entry(payload.entry_id),
                         Cow::Borrowed(&payload.permission),
                         true
@@ -1276,8 +1276,7 @@ impl Transaction {
                         Cow::Borrowed(tx_hash),
                         Some((&invoke.deposits, &decompressed_deposits)),
                         iter::empty(),
-                        Default::default(),
-                        invoke.max_gas,
+                        [(Source::Account(self.get_source().clone()), invoke.max_gas)].into(),
                         InvokeContract::Hook(HOOK_CONSTRUCTOR_ID),
                         Cow::Owned(InterContractPermission::All),
                         true
