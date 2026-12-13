@@ -915,7 +915,8 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
 
         if !self.load_contract_module(contract.clone()).await? {
             warn!("failed to load contract module for scheduled execution of contract {} with caller {}", contract, caller.get_hash());
-            vm::refund_gas_sources(self, gas_sources, 0, max_gas).await?;
+            // No execution logs are emitted when the module could not be loaded.
+            vm::refund_gas_sources(self, gas_sources, 0, max_gas, &mut Vec::new()).await?;
 
             return Ok(());
         }
@@ -927,7 +928,6 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
             None,
             params,
             gas_sources,
-            max_gas,
             InvokeContract::Chunk(chunk_id, false),
             Cow::Owned(InterContractPermission::All),
             post_hook,

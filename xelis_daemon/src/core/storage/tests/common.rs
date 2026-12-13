@@ -831,7 +831,10 @@ pub async fn test_cleanup_all_data_types_at_topoheight<S: Storage>(mut storage: 
 
 pub async fn test_contract_logs_cleanup<S: Storage>(mut storage: S) -> Result<()> {
     let caller = Hash::new([230u8; 32]);
-    let logs = ContractLogs::from(vec![ContractLog::RefundGas { amount: 10 }]);
+    let logs = ContractLogs::from(vec![ContractLog::RefundGas {
+        amount: 10,
+        source: Source::Contract(caller.clone()),
+    }]);
 
     storage.set_contract_logs_for_caller(&caller, &logs).await?;
     assert!(storage.has_contract_logs_for_caller(&caller).await?, "contract logs should exist before cleanup");

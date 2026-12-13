@@ -50,7 +50,7 @@ use xelis_common::{
     contract::{
         vm::{self, ContractCaller, InvokeContract, ContractStateError},
         ContractLog,
-        ScheduledExecution,
+        Source,
         ScheduledExecutionKindLog,
     },
     crypto::{
@@ -2016,7 +2016,7 @@ async fn get_contract_logs<S: Storage>(context: &Context<'_, '_>, params: GetCon
     Ok(rpc_logs)
 }
 
-async fn get_contract_scheduled_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<ScheduledExecution>, InternalRpcError> {
+async fn get_contract_scheduled_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<RPCScheduledExecution<'static>>, InternalRpcError> {
     let blockchain = chain_from_context::<S>(context)?;
 
     if params.max.is_some_and(|max| max > MAX_SCHEDULED_EXECUTIONS) {
@@ -2027,16 +2027,18 @@ async fn get_contract_scheduled_executions_at_topoheight<S: Storage>(context: &C
     let max = params.max.unwrap_or(MAX_SCHEDULED_EXECUTIONS);
 
     let storage = blockchain.get_storage().read().await;
+    let mainnet = storage.is_mainnet();
     let executions = storage.get_contract_scheduled_executions_at_topoheight(params.topoheight).await
         .context("Error while retrieving contract scheduled executions")?
         .skip(params.skip.unwrap_or(0))
         .take(max)
+        .map(|res| res.map(|execution| RPCScheduledExecution::from_owned(execution, mainnet)))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(executions)
 }
 
-async fn get_contract_registered_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<ScheduledExecution>, InternalRpcError> {
+async fn get_contract_registered_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<RPCScheduledExecution<'static>>, InternalRpcError> {
     let blockchain = chain_from_context::<S>(context)?;
 
     if params.max.is_some_and(|max| max > MAX_SCHEDULED_EXECUTIONS) {
@@ -2055,20 +2057,20 @@ async fn get_contract_registered_executions_at_topoheight<S: Storage>(context: &
         let (topoheight, execution_contract) = res?;
 
         let scheduled_execution = storage.get_contract_scheduled_execution_at_topoheight(&execution_contract, topoheight).await?;
-        executions.push(scheduled_execution);
+        executions.push(RPCScheduledExecution::from_owned(scheduled_execution, storage.is_mainnet()));
     }
 
     Ok(executions)
 }
 
-async fn get_contract_scheduled_execution<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionParams<'_>) -> Result<ScheduledExecution, InternalRpcError> {
+async fn get_contract_scheduled_execution<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionParams<'_>) -> Result<RPCScheduledExecution<'static>, InternalRpcError> {
     let blockchain = chain_from_context::<S>(context)?;
     let storage = blockchain.get_storage().read().await;
 
     let scheduled_execution = storage.get_contract_scheduled_execution_at_topoheight(&params.contract, params.execution_topoheight).await
         .context("Error while retrieving contract scheduled execution")?;
 
-    Ok(scheduled_execution)
+    Ok(RPCScheduledExecution::from_owned(scheduled_execution, storage.is_mainnet()))
 }
 
 async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: GetContractOutputsParams<'_>) -> Result<GetContractsOutputsResult<'static>, InternalRpcError> {
@@ -2422,8 +2424,7 @@ async fn simulate_contract_invoke<'a, S: Storage>(context: &Context<'_, '_>, par
         params.contract,
         Some((&params.deposits.0, &decompressed_deposits)),
         params.parameters.into_owned().into_iter(),
-        Default::default(),
-        MAX_GAS_USAGE_PER_TX,
+        [(Source::AccountBalance(params.source.get_public_key().clone()), MAX_GAS_USAGE_PER_TX)].into(),
         InvokeContract::Entry(params.entry_id),
         params.permission,
         false,
