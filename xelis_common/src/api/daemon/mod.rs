@@ -1,5 +1,4 @@
 mod direction;
-mod refund;
 
 use std::{
     borrow::Cow,
@@ -33,7 +32,6 @@ use crate::{
 use super::{default_true_value, DataElement, RPCContractLog, RPCTransaction};
 
 pub use direction::*;
-pub use refund::*;
 
 #[derive(Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub enum BlockType {
