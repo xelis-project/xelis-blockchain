@@ -1281,7 +1281,7 @@ impl Wallet {
         writeln!(w, "Date,TopoHeight,Hash,Type,From/To,Asset,Amount,Fee,Nonce").context("Error while writing headers")?;
         for tx in transactions {
             match tx.get_entry() {
-                EntryData::GasRefund { caller, amount } => writeln!(w, "{},{},{},GasRefund,{},XELIS,{},-,-", datetime_from_timestamp(tx.get_timestamp())?, tx.get_topoheight(), tx.get_hash(), caller, format_xelis(*amount)).context("Error while writing refund")?,
+                EntryData::GasRefund { amount } => writeln!(w, "{},{},{},GasRefund,{},XELIS,-,-,-", datetime_from_timestamp(tx.get_timestamp())?, tx.get_topoheight(), tx.get_hash(), format_xelis(*amount)).context("Error while writing refund")?,
                 EntryData::Burn { asset, amount, fee, nonce } => {
                     let data = storage.get_asset(&asset).await?;
                     writeln!(w, "{},{},{},{},{},-,{},{},{}", datetime_from_timestamp(tx.get_timestamp())?, tx.get_topoheight(), tx.get_hash(), "Burn", data.get_name(), format_coin(*amount, data.get_decimals()), format_xelis(*fee), nonce).context("Error while writing csv line")?;
