@@ -270,6 +270,10 @@ impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainApplyState<'b, 'ty,
 
 #[async_trait]
 impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainContractState<'b, 'ty, P, BlockchainError> for ApplicableChainState<'s, 'b, P> {
+    fn get_contract_tracker_mut(&mut self) -> &mut ContractEventTracker {
+        &mut self.contract_manager.tracker
+    }
+
     async fn set_contract_logs(
         &mut self,
         caller: ContractCaller<'b>,
@@ -665,7 +669,6 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
         &self.contract_manager.tracker
     } 
 
-    // Get the contract outputs for TX
     pub fn get_contract_logs_for_tx(&self, tx_hash: &Hash) -> Option<&ContractLogs> {
         self.contract_manager.logs.get(tx_hash)
     }
@@ -915,8 +918,11 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
 
         if !self.load_contract_module(contract.clone()).await? {
             warn!("failed to load contract module for scheduled execution of contract {} with caller {}", contract, caller.get_hash());
-            // No execution logs are emitted when the module could not be loaded.
-            vm::refund_gas_sources(self, gas_sources, 0, max_gas, &mut Vec::new()).await?;
+            let mut logs = ContractLogs::default();
+            vm::refund_gas_sources(self, gas_sources, 0, max_gas, &mut logs, &caller.get_hash()).await?;
+            if !logs.is_empty() {
+                self.set_contract_logs(caller, logs).await?;
+            }
 
             return Ok(());
         }
@@ -1346,10 +1352,73 @@ mod tests {
             *balance
         };
         assert_eq!(refunded, 1_000);
-        assert!(
-            state.contract_manager.logs.get(&Cow::Owned(caller)).is_none(),
-            "missing module should not emit callback logs"
+        let logs = state.contract_manager.logs.get(&Cow::Owned(caller)).expect("refund logs");
+        assert!(matches!(logs.as_slice(), [
+            ContractLog::RefundGas { amount: 1_000, source: Source::Contract(hash) },
+        ] if hash == &listener));
+        assert!(state.get_contract_tracker().aggregated_gas_refunds.is_empty());
+    }
+
+    #[test]
+    fn refunds_are_grouped_by_recipient_and_caller() {
+        let storage = MemoryStorage::new(Network::Devnet, 1);
+        let environments = HashMap::new();
+        let account = KeyPair::new().get_public_key().compress();
+        let block_hash = Hash::new([1; 32]);
+        let header = BlockHeader::new(
+            BlockVersion::V7, 0, 0, IndexSet::new(), [0; EXTRA_NONCE_SIZE],
+            account.clone(), IndexSet::new(),
         );
+        let block = Block::new(header, Vec::new());
+        let mut state = ApplicableChainState::new(
+            &storage, &environments, 0, 1, BlockVersion::V7, &block_hash, &block,
+            false, 0, 0, Level::Info,
+        );
+        let other = KeyPair::new().get_public_key().compress();
+        let caller = Hash::new([2; 32]);
+        let second = Hash::new([3; 32]);
+        let tracker = state.get_contract_tracker_mut();
+        tracker.track_gas_refund(&caller, &account, 10).unwrap();
+        tracker.track_gas_refund(&caller, &other, 20).unwrap();
+        tracker.track_gas_refund(&caller, &account, 30).unwrap();
+        tracker.track_gas_refund(&second, &account, 50).unwrap();
+        assert!(tracker.track_gas_refund(&caller, &account, u64::MAX).is_err());
+
+        let refunds = &tracker.aggregated_gas_refunds;
+        assert_eq!(refunds.len(), 2);
+        assert_eq!(refunds[&account][&caller], 40);
+        assert_eq!(refunds[&account][&second], 50);
+        assert_eq!(refunds[&other][&caller], 20);
+    }
+
+    #[tokio::test]
+    async fn missing_module_exposes_account_refund_under_its_caller() {
+        let storage = MemoryStorage::new(Network::Devnet, 1);
+        let environments = HashMap::new();
+        let account = KeyPair::new().get_public_key().compress();
+        let block_hash = Hash::new([1; 32]);
+        let header = BlockHeader::new(
+            BlockVersion::V7, 0, 0, IndexSet::new(), [0; EXTRA_NONCE_SIZE],
+            account.clone(), IndexSet::new(),
+        );
+        let block = Block::new(header, Vec::new());
+        let mut state = ApplicableChainState::new(
+            &storage, &environments, 0, 1, BlockVersion::V7, &block_hash, &block,
+            false, 0, 0, Level::Info,
+        );
+        let contract = Hash::new([2; 32]);
+        let caller = Hash::new([3; 32]);
+        state.inner.contracts.insert(Cow::Owned(contract.clone()), Some((VersionedState::New, None)));
+        state.process_execution(
+            Cow::Borrowed(&contract),
+            ContractCaller::Scheduled(Cow::Borrowed(&caller), Cow::Borrowed(&contract)),
+            [(Source::AccountBalance(account.clone()), 1_000)].into(),
+            1_000, 0, Vec::new().into_iter(), false,
+        ).await.unwrap();
+
+        let credits = &state.get_contract_tracker().aggregated_gas_refunds;
+        assert_eq!(credits[&account][&caller], 1_000);
+        assert!(state.get_contract_tracker().aggregated_transfers.is_empty());
     }
 
     #[tokio::test]

@@ -70,7 +70,7 @@ use xelis_common::{
         TimestampMillis
     },
     transaction::{
-        verify::BlockchainVerificationState,
+        verify::{BlockchainContractState, BlockchainVerificationState},
         Transaction,
         TransactionType
     },
@@ -2360,7 +2360,7 @@ impl<S: Storage> Blockchain<S> {
                             if storage.is_tx_executed_in_block(tx_hash, &hash_at_topo).await? {
                                 debug!("Removing execution of {}", tx_hash);
                                 storage.unmark_tx_from_executed(tx_hash).await?;
-                                storage.delete_contract_logs_for_caller(tx_hash).await?;
+                                storage.delete_contract_logs_for_caller(&tx_hash).await?;
     
                                 if is_orphaned {
                                     debug!("Tx {} is now marked as orphaned", tx_hash);
@@ -2620,7 +2620,7 @@ impl<S: Storage> Blockchain<S> {
                     // Fire all the contract events
                     {
                         let start = Instant::now();
-                        let contract_tracker = chain_state.get_contract_tracker();
+                        let contract_tracker = chain_state.get_contract_tracker_mut();
                         let is_mainnet = self.network.is_mainnet();
     
                         // We want to only fire one event per key/hash pair
@@ -2640,6 +2640,22 @@ impl<S: Storage> Blockchain<S> {
                         }
     
                         let mut aggregated_events = HashMap::new();
+                        let new_event = || ContractTransfersEvent {
+                            executions: HashMap::new(),
+                            refunds: HashMap::new(),
+                            block_timestamp: block.get_timestamp(),
+                            block_hash: Cow::Borrowed(&hash),
+                            topoheight: highest_topo,
+                        };
+                        for (key, refunds) in contract_tracker.aggregated_gas_refunds.drain() {
+                            let event = NotifyEvent::ContractTransfers { address: key.as_address(is_mainnet) };
+                            if should_track_events.contains(&event) {
+                                aggregated_events.entry(event)
+                                    .or_insert_with(new_event)
+                                    .refunds = refunds;
+                            }
+                        }
+
                         for ((caller, contract), transfers) in contract_tracker.contracts_transfers.iter() {
                             for (key, assets) in transfers.iter() {
                                 let event = NotifyEvent::ContractTransfers {
@@ -2648,12 +2664,7 @@ impl<S: Storage> Blockchain<S> {
     
                                 if should_track_events.contains(&event) {
                                     let aggregated_transfers = &mut aggregated_events.entry(event)
-                                        .or_insert_with(|| ContractTransfersEvent {
-                                            executions: HashMap::new(),
-                                            block_timestamp: block.get_timestamp(),
-                                            block_hash: Cow::Borrowed(&hash),
-                                            topoheight: highest_topo,
-                                        })
+                                        .or_insert_with(new_event)
                                         .executions
                                         .entry(ContractTransfersEntryKey { contract: Cow::Borrowed(contract), caller: Cow::Borrowed(caller) })
                                         .or_insert_with(ContractTransfersEntry::default)
