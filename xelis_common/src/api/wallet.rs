@@ -635,8 +635,10 @@ pub enum EntryType<'a> {
         /// Constructor invocation.
         invoke: Option<Cow<'a, DeployInvoke>>
     },
-    /// Standalone refund from a delayed execution.
+    /// Gas refunded by a transaction or scheduled execution.
     GasRefund {
+        /// Gas refunded in atomic XELIS units.
+        amount: u64,
         /// Caller hash of the execution that returned the gas.
         caller: Hash,
     },
@@ -674,9 +676,6 @@ pub struct TransactionEntry<'a> {
     pub topoheight: TopoHeight,
     /// Transaction timestamp in milliseconds.
     pub timestamp: TimestampMillis,
-    /// Total gas refunded to this wallet in atomic XELIS units.
-    #[serde(default)]
-    pub gas_refund_amount: u64,
     /// Entry value.
     #[serde(flatten)]
     pub entry: EntryType<'a>,
