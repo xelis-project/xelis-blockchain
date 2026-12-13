@@ -1353,6 +1353,7 @@ impl EncryptedStorage {
             let mut transfers: Option<Vec<Transfer>> = None;
             let mut blob_matches_query = false;
             match entry.get_mut_entry() {
+                EntryData::GasRefund { .. } if accept_incoming && asset.as_ref().is_none_or(|a| *a.as_ref() == XELIS_ASSET) => {},
                 EntryData::Coinbase { .. } if accept_coinbase && (asset.as_ref().map(|a| *a.as_ref() == XELIS_ASSET).unwrap_or(true)) => {},
                 EntryData::Burn { asset: burn_asset, .. } if accept_burn => {
                     if let Some(asset) = asset.as_ref() {

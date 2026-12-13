@@ -442,7 +442,8 @@ impl NetworkHandler {
         if handle_contracts_outputs {
             debug!("Handling contract outputs for block {} at topoheight {}", block_hash, topoheight);
             let outputs = self.api.get_contracts_outputs(address, topoheight).await?;
-            let outputs_assets = self.handle_contracts_outputs(outputs.executions, topoheight, block.timestamp).await?;
+            let outputs_assets = self.handle_contracts_outputs(outputs.executions, outputs.refunds, topoheight, block.timestamp).await?;
+            changes_stored |= !outputs_assets.is_empty();
             assets_changed.extend(outputs_assets);
         }
 
@@ -465,7 +466,51 @@ impl NetworkHandler {
         }
     }
 
-    async fn handle_contracts_outputs(&self, outputs: HashMap<ContractTransfersEntryKey<'_>, ContractTransfersEntry<'_>>, topoheight: u64, timestamp: TimestampMillis) -> Result<HashSet<Hash>, Error> {
+    async fn handle_contracts_outputs<'a>(
+        &'a self,
+        executions: HashMap<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>,
+        refunds: HashMap<Hash, u64>,
+        topoheight: u64,
+        timestamp: TimestampMillis
+    ) -> Result<HashSet<Hash>, Error> {
+        let mut assets = self.handle_contracts_transfers(executions, topoheight, timestamp).await?;
+
+        // Handle it after the transfers so we hold the real context of such refund.
+        for (caller, amount) in refunds.into_iter() {
+            debug!("Handling gas refund for caller {} of amount {}", caller, amount);
+            assets.insert(XELIS_ASSET);
+
+            let entry = TransactionEntry::new(
+                caller,
+                topoheight,
+                timestamp,
+                EntryData::GasRefund { amount }
+            );
+
+            let broadcast = {
+                let mut storage = self.wallet.get_storage().write().await;
+
+                if storage.has_transaction(entry.get_hash())? {
+                    false
+                } else {
+                    storage.save_transaction(entry.get_hash(), &entry)?;
+
+                    // Store the changes for history
+                    storage.add_topoheight_to_changes(topoheight, &entry.get_hash())?;
+                    true
+                }
+            };
+
+            // Propagate the event to the wallet if we stored it
+            if broadcast {
+                self.wallet.propagate_event(Event::NewTransaction(entry.serializable(self.wallet.get_network().is_mainnet()))).await;
+            }
+        }
+
+        Ok(assets)
+    }
+
+    async fn handle_contracts_transfers(&self, outputs: HashMap<ContractTransfersEntryKey<'_>, ContractTransfersEntry<'_>>, topoheight: u64, timestamp: TimestampMillis) -> Result<HashSet<Hash>, Error> {
         debug!("Handling contracts outputs at topoheight {}", topoheight);
         // Aggregate all transfers per transaction caller
         let mut assets = HashSet::new();
@@ -547,7 +592,7 @@ impl NetworkHandler {
         let changes = self.process_block(address, block_response, topoheight, false).await?;
 
         // It was requested at the same time of the block processing, so we can handle it now
-        let assets = self.handle_contracts_outputs(outputs.executions, topoheight, timestamp).await?;
+        let assets = self.handle_contracts_outputs(outputs.executions, outputs.refunds, topoheight, timestamp).await?;
         trace!("Contract outputs at topoheight {} affected {} assets", topoheight, assets.len());
 
         // Contract outputs can be the only change in a block. They still require
@@ -1396,7 +1441,7 @@ impl NetworkHandler {
                 res = on_contract_transfers.next() => {
                     let event = res?;
                     debug!("on contract transfers event at topo {} {}", event.topoheight, event.block_hash);
-                    let assets = self.handle_contracts_outputs(event.executions, event.topoheight, event.block_timestamp).await?;
+                    let assets = self.handle_contracts_outputs(event.executions, event.refunds, event.topoheight, event.block_timestamp).await?;
 
                     // We only sync the head state if we have assets
                     // No need to sync the block because we would receive it by the on_block_ordered event

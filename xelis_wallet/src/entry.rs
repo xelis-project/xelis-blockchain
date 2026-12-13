@@ -287,7 +287,10 @@ pub enum EntryData {
         from: PublicKey,
         destinations: IndexSet<PublicKey>,
         data: PlaintextExtraData
-    }
+    },
+    GasRefund {
+        amount: u64
+    },
 }
 
 impl EntryData {
@@ -326,6 +329,7 @@ impl EntryData {
                 });
                 RPCEntryType::DeployContract { fee, nonce, invoke: invoke.map(Cow::Owned) }
             },
+            EntryData::GasRefund { amount } => RPCEntryType::GasRefund { amount },
             EntryData::IncomingContract { transfers } => {
                 RPCEntryType::IncomingContract { transfers: Cow::Owned(transfers) }
             },
@@ -352,7 +356,7 @@ impl Serializer for EntryData {
     fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
         reader.read_with_context(|reader| {
             let id = u8::read(reader)?;
-            Ok(match id  {
+            Ok(match id {
                 0 => Self::Coinbase { reward: u64::read(reader)? },
                 1 => Self::Burn {
                     asset: Hash::read(reader)?,
@@ -477,6 +481,7 @@ impl Serializer for EntryData {
                         data
                     }
                 }
+                10 => Self::GasRefund { amount: u64::read(reader)? },
                 tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown wallet entry data tag {tag}"))),
             })
         })
@@ -588,6 +593,10 @@ impl Serializer for EntryData {
                     nonce.write(writer)?;
                     data.write(writer)
                 },
+                Self::GasRefund { amount } => {
+                    10u8.write(writer)?;
+                    amount.write(writer)
+                },
             }
         })
     }
@@ -639,6 +648,7 @@ impl Serializer for EntryData {
                 + destinations.iter().map(|key| key.size()).sum::<usize>()
                 + data.size()
             },
+            Self::GasRefund { amount } => amount.size(),
         }
     }
 }
@@ -741,6 +751,7 @@ impl TransactionEntry {
 
     pub async fn summary(&self, mainnet: bool, storage: &EncryptedStorage) -> Result<String> {
         let entry_str = match self.get_entry() {
+            EntryData::GasRefund { amount, .. } => format!("Gas refund {} XELIS", format_xelis(*amount)),
             EntryData::Coinbase { reward } => format!("Coinbase {} XELIS", format_xelis(*reward)),
             EntryData::Burn { asset, amount, fee, nonce } => {
                 let data = storage.get_asset(asset).await?;
@@ -886,13 +897,7 @@ impl Serializer for TransactionEntry {
             let topoheight = u64::read(reader)?;
             let timestamp = u64::read(reader)?;
             let entry = EntryData::read(reader)?;
-
-            Ok(Self::new(
-                hash,
-                topoheight,
-                timestamp,
-                entry
-            ))
+            Ok(Self { hash, topoheight, timestamp, entry })
         })
     }
 

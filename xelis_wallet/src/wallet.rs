@@ -157,6 +157,11 @@ pub enum RecoverOption<'a> {
 pub enum Event {
     // When a TX is detected from daemon and is added in wallet storage
     NewTransaction(TransactionEntry<'static>),
+    GasRefund {
+        caller: Hash,
+        topoheight: TopoHeight,
+        amount: u64,
+    },
     NewPendingTransaction(TransactionPending<'static>),
     // When a new block is detected from daemon
     // NOTE: Same topoheight can be broadcasted several times if DAG reorg it
@@ -199,6 +204,7 @@ impl Event {
     pub fn kind(&self) -> NotifyEvent {
         match self {
             Event::NewTransaction(_) => NotifyEvent::NewTransaction,
+            Event::GasRefund { .. } => NotifyEvent::GasRefund,
             Event::NewPendingTransaction(_) => NotifyEvent::NewPendingTransaction,
             Event::NewTopoHeight { .. } => NotifyEvent::NewTopoHeight,
             Event::BalanceChanged(_) => NotifyEvent::BalanceChanged,
@@ -1275,6 +1281,7 @@ impl Wallet {
         writeln!(w, "Date,TopoHeight,Hash,Type,From/To,Asset,Amount,Fee,Nonce").context("Error while writing headers")?;
         for tx in transactions {
             match tx.get_entry() {
+                EntryData::GasRefund { caller, amount } => writeln!(w, "{},{},{},GasRefund,{},XELIS,{},-,-", datetime_from_timestamp(tx.get_timestamp())?, tx.get_topoheight(), tx.get_hash(), caller, format_xelis(*amount)).context("Error while writing refund")?,
                 EntryData::Burn { asset, amount, fee, nonce } => {
                     let data = storage.get_asset(&asset).await?;
                     writeln!(w, "{},{},{},{},{},-,{},{},{}", datetime_from_timestamp(tx.get_timestamp())?, tx.get_topoheight(), tx.get_hash(), "Burn", data.get_name(), format_coin(*amount, data.get_decimals()), format_xelis(*fee), nonce).context("Error while writing csv line")?;
