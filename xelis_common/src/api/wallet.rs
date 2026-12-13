@@ -639,8 +639,6 @@ pub enum EntryType<'a> {
     GasRefund {
         /// Gas refunded in atomic XELIS units.
         amount: u64,
-        /// Caller hash of the execution that returned the gas.
-        caller: Hash,
     },
     IncomingContract {
         /// Transfers received from each contract, grouped by asset.
