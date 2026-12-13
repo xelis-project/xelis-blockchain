@@ -36,7 +36,6 @@ use xelis_common::{
         daemon::*,
         *
     },
-    immutable::Immutable,
     asset::RPCAssetData,
     async_handler,
     block::{
@@ -431,7 +430,7 @@ pub fn register_methods<T: ShareableTid<'static>, S: Storage>(handler: &mut RPCH
     handler.register_method_with_params(("get_contract_registered_executions_at_topoheight", "Retrieve the registered scheduled contract executions at a specific topoheight."), async_handler!(get_contract_registered_executions_at_topoheight::<S>));
     handler.register_method_with_params(("get_contract_scheduled_execution", "Retrieve the scheduled contract execution planned at a specific execution topoheight."), async_handler!(get_contract_scheduled_execution::<S>));
 
-    handler.register_method_with_params(("get_contracts_outputs", "Retrieve contract transfers made to an address at a specific topoheight."), async_handler!(get_contracts_outputs::<S>));
+    handler.register_method_with_params(("get_contracts_outputs", "Retrieve contract transfers and gas refunds credited to an address at a specific topoheight."), async_handler!(get_contracts_outputs::<S>));
     handler.register_method_with_params_and_return_schema::<_, RPCVersioned<Versioned<Option<Cow<Module>>>>>(("get_contract_module", "Retrieve the contract module (compiled code) for a specific contract."), async_handler!(get_contract_module::<S>));
     handler.register_method_with_params(("get_contract_data", "Retrieve the contract data with the requested key."), async_handler!(get_contract_data::<S>));
     handler.register_method_with_params(("has_contract_data", "Verify if contract data exists for the requested key."), async_handler!(has_contract_data::<S>));
@@ -1396,8 +1395,12 @@ async fn get_account_history<S: Storage>(context: &Context<'_, '_>, params: GetA
                                     block_timestamp: block_header.get_timestamp()
                                 });
                             },
-                        ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } => {
-                            let execution_logs = storage.get_contract_logs_for_caller(&hash).await
+                        ContractLog::ScheduledExecution { hash: caller, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } => {
+                            if !storage.has_contract_logs_for_caller(&caller).await? {
+                                continue;
+                            }
+
+                            let execution_logs = storage.get_contract_logs_for_caller(&caller).await
                                 .context("Error while retrieving scheduled execution logs")?;
 
                             for execution_log in execution_logs {
@@ -1407,7 +1410,7 @@ async fn get_account_history<S: Storage>(context: &Context<'_, '_>, params: GetA
                                     if params.incoming_flow && destination == *params.address.get_public_key() && params.asset == asset => {
                                         history.push(AccountHistoryEntry {
                                             topoheight: topo,
-                                            hash: hash.clone(),
+                                            hash: caller.clone(),
                                             history_type: AccountHistoryType::FromContract {
                                                 asset,
                                                 contract,
@@ -2081,6 +2084,32 @@ async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: Ge
         .context("Error while retrieving block header at topoheight")?;
 
     let mut executions = HashMap::new();
+    let mut refunds = HashMap::<Hash, u64>::new();
+    let mut collect_output = |caller: &Hash, log: &ContractLog| -> Result<(), InternalRpcError> {
+        match log {
+            ContractLog::RefundGas { source: Source::Account(key) | Source::AccountBalance(key), amount }
+            | ContractLog::GasInjectionRefund { source: Source::Account(key) | Source::AccountBalance(key), amount }
+                if *amount > 0 && key == params.address.get_public_key() => {
+                    let total = refunds.entry(caller.clone())
+                        .or_default();
+                    *total = total.checked_add(*amount)
+                        .context("Gas refund total overflow")?;
+            },
+            ContractLog::Transfer { destination, contract, amount, asset }
+            | ContractLog::TransferPayload { destination, contract, amount, asset, .. }
+                if destination == params.address.get_public_key() => {
+                    *executions.entry(ContractTransfersEntryKey {
+                        caller: Cow::Owned(caller.clone()),
+                        contract: Cow::Owned(contract.clone()),
+                    })
+                        .or_insert_with(ContractTransfersEntry::default)
+                        .transfers.entry(Cow::Owned(asset.clone())).or_insert(0) += *amount;
+            },
+            _ => {}
+        }
+        Ok(())
+    };
+
     let mut scheduled_executions = LinkedHashSet::new();
     for tx_hash in header.get_transactions() {
         let is_executed = storage.is_tx_executed_in_block(tx_hash, &block_hash).await
@@ -2093,25 +2122,9 @@ async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: Ge
                 .context("Error while retrieving contract logs")?;
 
             for log in logs {
-                match &log {
-                    ContractLog::Transfer { destination, contract, amount, asset }
-                    | ContractLog::TransferPayload { destination, contract, amount, asset, .. }
-                        if destination == params.address.get_public_key() => {
-                            *executions.entry(ContractTransfersEntryKey {
-                                caller: Cow::Owned(tx_hash.clone()),
-                                contract: Cow::Owned(contract.clone()),
-                            })
-                                .or_insert_with(|| ContractTransfersEntry {
-                                    transfers: HashMap::new(),
-                                })
-                                .transfers
-                                .entry(Cow::Owned(asset.clone()))
-                                .or_insert(0) += *amount;
-                    },
-                    ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } => {
-                        scheduled_executions.insert(Immutable::Owned(hash.clone()));
-                    },
-                    _ => {}
+                collect_output(tx_hash, &log)?;
+                if let ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } = log {
+                    scheduled_executions.insert(hash);
                 }
             }
         }
@@ -2121,38 +2134,30 @@ async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: Ge
     // in the block header, so discover their caller hashes from the execution index.
     for res in storage.get_contract_scheduled_executions_at_topoheight(params.topoheight).await? {
         let entry = res?;
-        scheduled_executions.insert(Immutable::Arc(entry.hash));
-    }
-
-    // Also handle the scheduled executions that were triggered at block end
-    for hash in scheduled_executions {
-        let logs =  storage.get_contract_logs_for_caller(&hash).await
-            .context("Error while retrieving contract outputs")?;
-
-        for log in logs {
-            match &log {
-                ContractLog::Transfer { destination, contract, amount, asset }
-                | ContractLog::TransferPayload { destination, contract, amount, asset, .. }
-                    if destination == params.address.get_public_key() => {
-                        *executions.entry(ContractTransfersEntryKey {
-                            caller: Cow::Owned(hash.as_ref().clone()),
-                            contract: Cow::Owned(contract.clone()),
-                        })
-                            .or_insert_with(|| ContractTransfersEntry {
-                                transfers: HashMap::new(),
-                            })
-                            .transfers
-                            .entry(Cow::Owned(asset.clone()))
-                            .or_insert(0) += *amount;
-                    },
-                _ => {}
+        if storage.has_contract_logs_for_caller(&entry.hash).await? {
+            let logs = storage.get_contract_logs_for_caller(&entry.hash).await?;
+            for log in logs {
+                collect_output(&entry.hash, &log)?;
+                if let ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } = log {
+                    scheduled_executions.insert(hash);
+                }
             }
         }
     }
 
-    Ok(GetContractsOutputsResult {
-        executions
-    })
+    for caller in scheduled_executions {
+        if !storage.has_contract_logs_for_caller(&caller).await? {
+            continue;
+        }
+
+        let logs = storage.get_contract_logs_for_caller(&caller).await
+            .context("Error while retrieving block-end outputs")?;
+        for log in logs {
+            collect_output(&caller, &log)?;
+        }
+    }
+
+    Ok(GetContractsOutputsResult { executions, refunds })
 }
 
 async fn get_contract_module<S: Storage>(context: &Context<'_, '_>, params: GetContractModuleParams<'_>) -> Result<Value, InternalRpcError> {
