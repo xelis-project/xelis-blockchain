@@ -32,7 +32,8 @@ use super::{
     query::Query,
     default_false_value,
     default_true_value,
-    daemon
+    daemon,
+    daemon::GasRefund
 };
 
 /// Optional internal RPC method used by XSWD
@@ -510,6 +511,8 @@ pub enum NotifyEvent {
     // When a new transaction is added to wallet
     // Contains TransactionEntry struct as value
     NewTransaction,
+    /// A caller returned unused gas to this wallet.
+    GasRefund,
     // When a balance is changed
     // Contains a BalanceChanged as value
     BalanceChanged,
@@ -633,6 +636,11 @@ pub enum EntryType<'a> {
         /// Constructor invocation.
         invoke: Option<Cow<'a, DeployInvoke>>
     },
+    /// Standalone refund from a delayed execution.
+    GasRefund {
+        /// Caller hash of the execution that returned the gas.
+        caller: Hash,
+    },
     IncomingContract {
         /// Transfers received from each contract, grouped by asset.
         transfers: Cow<'a, IndexMap<Hash, IndexMap<Hash, u64>>>,
@@ -667,6 +675,9 @@ pub struct TransactionEntry<'a> {
     pub topoheight: TopoHeight,
     /// Transaction timestamp in milliseconds.
     pub timestamp: TimestampMillis,
+    /// Refunds credited to this wallet, in execution log order.
+    #[serde(default)]
+    pub gas_refunds: Vec<GasRefund>,
     /// Entry value.
     #[serde(flatten)]
     pub entry: EntryType<'a>,

@@ -107,7 +107,7 @@ mod tests {
     fn topoheight_execution(contract: &Hash, execution_topoheight: u64) -> ScheduledExecution {
         let kind = ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: 1 };
         ScheduledExecution {
-            hash: Arc::new(kind.get_hash(contract)),
+            hash: Arc::new(kind.get_hash(contract, &Hash::zero())),
             contract: contract.clone(),
             chunk_id: 0,
             params: Vec::new(),

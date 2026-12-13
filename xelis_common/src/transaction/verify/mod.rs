@@ -35,6 +35,7 @@ use crate::{
             HOOK_CONSTRUCTOR_ID
         },
         Source,
+        ContractLog,
         ContractProvider,
         InterContractPermission,
         data_size_in_bytes,
@@ -1263,6 +1264,14 @@ impl Transaction {
                     // Nothing was spent, we must refund the gas and deposits
                     vm::handle_gas(&ContractCaller::Transaction(tx_hash, self), state, 0, payload.max_gas).await?;
                     vm::refund_deposits(self.get_source(), state, &payload.deposits, decompressed_deposits).await?;
+                    if payload.max_gas > 0 {
+                        let log = ContractLog::RefundGas {
+                            amount: payload.max_gas,
+                            source: Source::Account(self.get_source().clone()),
+                        };
+                        state.set_contract_logs(ContractCaller::Transaction(tx_hash, self), vec![log].into()).await
+                            .map_err(VerificationStateError::State)?;
+                    }
                 }
             },
             TransactionType::DeployContract(payload) => {

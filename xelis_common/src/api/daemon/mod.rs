@@ -1,4 +1,5 @@
 mod direction;
+mod refund;
 
 use std::{
     borrow::Cow,
@@ -32,6 +33,7 @@ use crate::{
 use super::{default_true_value, DataElement, RPCContractLog, RPCTransaction};
 
 pub use direction::*;
+pub use refund::*;
 
 #[derive(Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub enum BlockType {
@@ -1133,6 +1135,9 @@ pub struct GetContractsOutputsResult<'a> {
     /// Contract executions.
     #[schemars(with = "Vec<KV<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>>")]
     pub executions: HashMap<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>,
+    /// Account refunds grouped by execution caller hash, in log order.
+    #[serde(default)]
+    pub refunds: HashMap<Hash, Vec<GasRefund>>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -1443,6 +1448,9 @@ pub struct ContractTransfersEvent<'a> {
     /// Contract executions.
     #[schemars(with = "Vec<KV<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>>")]
     pub executions: HashMap<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>,
+    /// Account refunds grouped by execution caller hash, in log order.
+    #[serde(default)]
+    pub refunds: HashMap<Hash, Vec<GasRefund>>,
     /// Block topoheight in which this transfer happened
     pub topoheight: TopoHeight,
 }

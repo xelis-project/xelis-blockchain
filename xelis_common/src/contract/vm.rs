@@ -779,10 +779,10 @@ pub async fn refund_extra_gas_injections<'a, 'ty, P: for<'x> ContractProvider<'x
     }
 
     for (source, refund, consumed) in refunds {
-        match source {
+        match &source {
             Source::Contract(contract) | Source::ContractBalance(contract) => {
                 if refund > 0 {
-                    let cache = caches.get_mut(&contract)
+                    let cache = caches.get_mut(contract)
                         .ok_or(ContractError::ContractCache)?;
 
                     let (state, balance) = cache.balances.get_mut(&XELIS_ASSET)
@@ -799,19 +799,23 @@ pub async fn refund_extra_gas_injections<'a, 'ty, P: for<'x> ContractProvider<'x
                 debug!("Contract {} refunded {}, consumed {}", contract, refund, consumed);
 
                 if consumed > 0 {
-                    outputs.push(ContractLog::GasInjection { contract, amount: consumed });
+                    outputs.push(ContractLog::GasInjection { contract: contract.clone(), amount: consumed });
                 }
             },
             Source::Account(account) | Source::AccountBalance(account) => {
                 if refund > 0 {
                     debug!("Refund {} XEL to account {} for gas fee", refund, account.as_address(state.is_mainnet()));
 
-                    let balance = state.get_receiver_balance(Cow::Owned(account), Cow::Owned(XELIS_ASSET)).await
+                    let balance = state.get_receiver_balance(Cow::Owned(account.clone()), Cow::Owned(XELIS_ASSET)).await
                         .map_err(ContractStateError::State)?;
 
                     *balance += refund;
                 }
             }
+        }
+
+        if refund > 0 {
+            outputs.push(ContractLog::GasInjectionRefund { amount: refund, source });
         }
     }
 

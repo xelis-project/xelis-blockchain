@@ -479,8 +479,14 @@ pub enum RPCContractLog<'a> {
     GasInjection {
         /// Contract from which gas is injected.
         contract: Cow<'a, Hash>,
-        /// Gas amount injected.
+        /// Amount of injected gas consumed.
         amount: u64,
+    },
+    GasInjectionRefund {
+        /// Amount of unused injected gas returned.
+        amount: u64,
+        /// Account or contract receiving the refund.
+        source: RPCGasSource<'a>,
     },
     ScheduledExecution {
         /// Contract that scheduled the execution.
@@ -522,6 +528,10 @@ impl<'a> RPCContractLog<'a> {
     pub fn from_owned(output: ContractLog, mainnet: bool) -> Self {
         match output {
             ContractLog::RefundGas { amount, source } => RPCContractLog::RefundGas {
+                amount,
+                source: RPCGasSource::from_owned(source, mainnet),
+            },
+            ContractLog::GasInjectionRefund { amount, source } => RPCContractLog::GasInjectionRefund {
                 amount,
                 source: RPCGasSource::from_owned(source, mainnet),
             },
@@ -581,6 +591,10 @@ impl<'a> RPCContractLog<'a> {
                 amount: *amount,
                 source: RPCGasSource::from_source(source, mainnet),
             },
+            ContractLog::GasInjectionRefund { amount, source } => RPCContractLog::GasInjectionRefund {
+                amount: *amount,
+                source: RPCGasSource::from_source(source, mainnet),
+            },
             ContractLog::Transfer { contract, amount, asset, destination } => RPCContractLog::Transfer {
                 contract: Cow::Borrowed(contract),
                 amount: *amount,
@@ -635,6 +649,10 @@ impl<'a> From<RPCContractLog<'a>> for ContractLog {
     fn from(output: RPCContractLog<'a>) -> Self {
         match output {
             RPCContractLog::RefundGas { amount, source } => ContractLog::RefundGas {
+                amount,
+                source: source.into(),
+            },
+            RPCContractLog::GasInjectionRefund { amount, source } => ContractLog::GasInjectionRefund {
                 amount,
                 source: source.into(),
             },
@@ -701,4 +719,30 @@ fn default_true_value() -> bool {
 // same here
 fn default_false_value() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{from_value, json, to_value};
+    use crate::crypto::KeyPair;
+    use super::{ContractLog, Hash, RPCContractLog, Source};
+
+    #[test]
+    fn gas_injection_refund_json_round_trip() {
+        let account = KeyPair::new().get_public_key().compress();
+        let contract = Hash::new([1; 32]);
+        for mainnet in [false, true] {
+            for (source, expected) in [
+                (Source::Account(account.clone()), json!({"type": "account", "value": account.as_address(mainnet)})),
+                (Source::Contract(contract.clone()), json!({"type": "contract", "value": contract})),
+            ] {
+                let log = ContractLog::GasInjectionRefund { amount: 70, source };
+                let value = to_value(RPCContractLog::from_log(&log, mainnet)).unwrap();
+                assert_eq!(value, json!({"type": "gas_injection_refund", "value": {"amount": 70, "source": expected}}));
+                assert_eq!(to_value(RPCContractLog::from_owned(log, mainnet)).unwrap(), value);
+                let decoded: RPCContractLog<'static> = from_value(value.clone()).unwrap();
+                assert_eq!(to_value(RPCContractLog::from_owned(decoded.into(), mainnet)).unwrap(), value);
+            }
+        }
+    }
 }

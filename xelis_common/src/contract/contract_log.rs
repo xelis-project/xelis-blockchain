@@ -65,10 +65,15 @@ pub enum ContractLog {
     ExitCode(Option<u64>),
     // Inform that we refund the deposits
     RefundDeposits,
-    // Increase the gas limit by a contract
+    // Gas consumed from a contract injection
     GasInjection {
         contract: Hash,
         amount: u64,
+    },
+    // Unused injected gas returned to its source.
+    GasInjectionRefund {
+        amount: u64,
+        source: Source,
     },
     // Contract registered a scheduled execution
     ScheduledExecution {
@@ -278,6 +283,11 @@ impl Serializer for ContractLog {
                     contract.write(writer)?;
                     event_id.write(writer)
                 },
+                ContractLog::GasInjectionRefund { amount, source } => {
+                    14u8.write(writer)?;
+                    amount.write(writer)?;
+                    source.write(writer)
+                },
             }
         })
     }
@@ -353,6 +363,10 @@ impl Serializer for ContractLog {
                     let event_id = u64::read(reader)?;
                     ContractLog::Event { contract, event_id }
                 },
+                14 => ContractLog::GasInjectionRefund {
+                    amount: u64::read(reader)?,
+                    source: Source::read(reader)?,
+                },
                 tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown contract log tag {tag}")))
             })
         })
@@ -360,7 +374,8 @@ impl Serializer for ContractLog {
 
     fn size(&self) -> usize {
         1 + match self {
-            ContractLog::RefundGas { amount, source } => amount.size() + source.size(),
+            ContractLog::RefundGas { amount, source }
+            | ContractLog::GasInjectionRefund { amount, source } => amount.size() + source.size(),
             ContractLog::Transfer { contract, amount, asset, destination } => contract.size() + amount.size() + asset.size() + destination.size(),
             ContractLog::TransferContract { contract, amount, asset, destination } => contract.size() + amount.size() + asset.size() + destination.size(),
             ContractLog::Mint { contract, asset, amount } => contract.size() + asset.size() + amount.size(),
@@ -381,6 +396,18 @@ impl Serializer for ContractLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gas_injection_refund_round_trip() {
+        let source = Source::Contract(Hash::new([7; 32]));
+        let log = ContractLog::GasInjectionRefund { amount: 70, source: source.clone() };
+        let bytes = log.to_bytes().unwrap();
+        assert_eq!(bytes[0], 14);
+        assert_eq!(bytes.len(), log.size());
+        assert!(matches!(ContractLog::from_bytes(&bytes).unwrap(),
+            ContractLog::GasInjectionRefund { amount: 70, source: decoded } if decoded == source
+        ));
+    }
 
     #[test]
     fn contract_logs_support_more_than_default_vec_limit() {

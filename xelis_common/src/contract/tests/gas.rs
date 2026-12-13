@@ -133,6 +133,16 @@ fn assert_gas_injection_log(log: &ContractLog, expected_contract: &Hash, expecte
 }
 
 #[track_caller]
+fn assert_injection_refund(log: &ContractLog, expected_source: Source, expected_amount: u64) {
+    match log {
+        ContractLog::GasInjectionRefund { source, amount } => {
+            assert_eq!(source, &expected_source);
+            assert_eq!(*amount, expected_amount);
+        },
+        other => panic!("expected gas injection refund, got {:?}", other)
+    }
+}
+
 fn assert_invalid_gas_sources(result: Result<vm::ExecutionResult, ContractStateError<anyhow::Error>>) {
     assert!(matches!(
         result,
@@ -198,31 +208,25 @@ async fn vm_rejects_untrusted_or_wrong_domain_gas_sources_before_execution() {
     ).await;
     assert_invalid_gas_sources(uncollateralized_legacy_callback);
 
-    let wrong_payer = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Borrowed(&account)),
-        &mut state,
-        Cow::Borrowed(&contract),
-        None,
-        std::iter::empty(),
-        [(Source::AccountBalance(KeyPair::new().get_public_key().compress()), 100)].into(),
-        InvokeContract::Entry(0),
-        Cow::Owned(Default::default()),
-        true,
-    ).await;
-    assert_invalid_gas_sources(wrong_payer);
-
-    let impersonated_caller_with_unreserved_source = vm::invoke_contract(
-        ContractCaller::Impersonate(Cow::Borrowed(&account)),
-        &mut state,
-        Cow::Owned(contract.clone()),
-        None,
-        std::iter::empty(),
-        [(Source::Account(account.clone()), 100)].into(),
-        InvokeContract::Entry(0),
-        Cow::Owned(Default::default()),
-        true,
-    ).await;
-    assert_invalid_gas_sources(impersonated_caller_with_unreserved_source);
+    let other = KeyPair::new().get_public_key().compress();
+    for source in [
+        Source::Account(other.clone()),
+        Source::AccountBalance(other),
+        Source::Contract(contract.clone()),
+    ] {
+        let wrong_payer = vm::invoke_contract(
+            ContractCaller::Impersonate(Cow::Borrowed(&account)),
+            &mut state,
+            Cow::Borrowed(&contract),
+            None,
+            std::iter::empty(),
+            [(source, 100)].into(),
+            InvokeContract::Entry(0),
+            Cow::Owned(Default::default()),
+            true,
+        ).await;
+        assert_invalid_gas_sources(wrong_payer);
+    }
 
     assert_eq!(state.get_contract_balance(&contract, &XELIS_ASSET), 1_000);
     assert_eq!(state.gas_fee, 0);
@@ -1692,6 +1696,10 @@ async fn scheduled_execution_with_unused_contract_gas_injection_refunds_each_poo
             )),
         "unused runtime gas injection must not be logged as consumed"
     );
+    let mut refunds = chain_state.contract_logs[execution.hash.as_ref()].iter()
+        .filter(|log| matches!(log, ContractLog::GasInjectionRefund { .. }));
+    assert_injection_refund(refunds.next().unwrap(), Source::Contract(contract), injection);
+    assert!(refunds.next().is_none());
 }
 
 #[tokio::test]
@@ -3069,12 +3077,14 @@ async fn test_refund_extra_gas_injections_refunds_latest_sources_first() {
     let second_balance = caches[&second].balances[&XELIS_ASSET].as_ref().unwrap().1;
     assert_eq!(second_balance, 50, "latest source should be refunded first");
     assert_eq!(first_balance, 70, "older source receives remaining refund");
-    assert_eq!(outputs.len(), 1, "only consumed gas should be logged");
-    assert_gas_injection_log(&outputs[0], &first, 30);
+    assert_eq!(outputs.len(), 3);
+    assert_injection_refund(&outputs[0], Source::Contract(second), 50);
+    assert_gas_injection_log(&outputs[1], &first, 30);
+    assert_injection_refund(&outputs[2], Source::Contract(first), 70);
 }
 
 #[tokio::test]
-async fn test_refund_extra_gas_injections_all_unused_refunds_all_sources_without_logs() {
+async fn test_refund_extra_gas_injections_all_unused_logs_only_refunds() {
     let mut state = MockChainState::new();
     let first = Hash::zero();
     let second = Hash::new([1u8; 32]);
@@ -3115,7 +3125,9 @@ async fn test_refund_extra_gas_injections_all_unused_refunds_all_sources_without
         50,
         "second source must receive its full unused injection"
     );
-    assert!(outputs.is_empty(), "fully refunded injections must not be logged as consumed");
+    assert_eq!(outputs.len(), 2);
+    assert_injection_refund(&outputs[0], Source::Contract(second), 50);
+    assert_injection_refund(&outputs[1], Source::Contract(first), 100);
 }
 
 #[tokio::test]
@@ -3222,8 +3234,10 @@ async fn test_refund_extra_gas_injections_mixed_account_contract_pays_correct_so
         700,
         "non-source account must not receive extra gas refund"
     );
-    assert_eq!(outputs.len(), 1, "only consumed contract gas should be logged");
-    assert_gas_injection_log(&outputs[0], &contract, 30);
+    assert_eq!(outputs.len(), 3);
+    assert_injection_refund(&outputs[0], Source::Account(account), 50);
+    assert_gas_injection_log(&outputs[1], &contract, 30);
+    assert_injection_refund(&outputs[2], Source::Contract(contract), 70);
 
     let refunded = 70 + (550 - 500);
     let consumed = 30;

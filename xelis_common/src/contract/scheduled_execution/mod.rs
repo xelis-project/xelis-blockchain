@@ -163,35 +163,6 @@ impl PartialEq for OpaqueScheduledExecution {
 
 impl Eq for OpaqueScheduledExecution {}
 
-#[cfg(test)]
-mod tests {
-    use std::{collections::HashSet, hash::{BuildHasher, RandomState}};
-
-    use super::*;
-
-    #[test]
-    fn opaque_scheduled_execution_uses_execution_hash_as_identity() {
-        let executor = Hash::zero();
-        let at_topoheight = |execution_topoheight, registration_topoheight| {
-            let kind = ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight };
-            OpaqueScheduledExecution { kind, hash: kind.get_hash(&executor) }
-        };
-        let registered = at_topoheight(10, 1);
-        let lookup = at_topoheight(10, 2);
-        let different = at_topoheight(11, 1);
-        let block_end = ScheduledExecutionKind::BlockEnd;
-        let block_end = OpaqueScheduledExecution { kind: block_end, hash: block_end.get_hash(&executor) };
-
-        let mut executions = HashSet::from([registered.clone()]);
-        assert_eq!(registered, lookup);
-        let hasher = RandomState::new();
-        assert_eq!(hasher.hash_one(&registered), hasher.hash_one(&registered.hash));
-        assert!(executions.contains(&lookup));
-        assert!(executions.insert(different));
-        assert!(executions.insert(block_end));
-    }
-}
-
 async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     kind: ScheduledExecutionKind,
     _: FnInstance<'a>,
@@ -260,7 +231,7 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     };
 
     // build the caller hash
-    let hash = kind.get_hash(&metadata.metadata.contract_executor);
+    let hash = kind.get_hash(&metadata.metadata.contract_executor, &state.block_hash);
 
     // Reject duplicates before reserving gas. Account-paid scheduling records the
     // reservation through gas allowance, so doing this after insert failure would
@@ -431,7 +402,7 @@ pub fn scheduled_execution_get_pending<'a, 'ty, 'r>(
         ScheduledExecutionKind::BlockEnd
     };
 
-    let hash = kind.get_hash(&metadata.metadata.contract_executor);
+    let hash = kind.get_hash(&metadata.metadata.contract_executor, &state.block_hash);
 
     if state.executions.contains_key(&hash) {
         Ok(SysCallResult::Return(OpaqueScheduledExecution {
@@ -531,4 +502,42 @@ pub async fn scheduled_execution_increase_max_gas<'a, 'ty, 'r, P: ContractProvid
         .ok_or(EnvironmentError::GasOverflow)?;
 
     Ok(SysCallResult::Return(Primitive::Boolean(true).into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, hash::{BuildHasher, RandomState}};
+
+    use super::*;
+
+    #[test]
+    fn block_end_hash_is_unique_per_block() {
+        let executor = Hash::zero();
+        let kind = ScheduledExecutionKind::BlockEnd;
+        let first = kind.get_hash(&executor, &Hash::new([1; 32]));
+        let second = kind.get_hash(&executor, &Hash::new([2; 32]));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn opaque_scheduled_execution_uses_execution_hash_as_identity() {
+        let executor = Hash::zero();
+        let at_topoheight = |execution_topoheight, registration_topoheight| {
+            let kind = ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight };
+            OpaqueScheduledExecution { kind, hash: kind.get_hash(&executor, &Hash::zero()) }
+        };
+        let registered = at_topoheight(10, 1);
+        let lookup = at_topoheight(10, 2);
+        let different = at_topoheight(11, 1);
+        let block_end = ScheduledExecutionKind::BlockEnd;
+        let block_end = OpaqueScheduledExecution { kind: block_end, hash: block_end.get_hash(&executor, &Hash::zero()) };
+
+        let mut executions = HashSet::from([registered.clone()]);
+        assert_eq!(registered, lookup);
+        let hasher = RandomState::new();
+        assert_eq!(hasher.hash_one(&registered), hasher.hash_one(&registered.hash));
+        assert!(executions.contains(&lookup));
+        assert!(executions.insert(different));
+        assert!(executions.insert(block_end));
+    }
 }

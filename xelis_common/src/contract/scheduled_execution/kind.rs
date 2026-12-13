@@ -37,7 +37,7 @@ impl ScheduledExecutionKind {
     }
 
     // Returns a hash of the scheduled execution kind and the executor's hash
-    pub fn get_hash(&self, executor: &Hash) -> Hash {
+    pub fn get_hash(&self, executor: &Hash, block_hash: &Hash) -> Hash {
         match self {
             ScheduledExecutionKind::TopoHeight { execution_topoheight, .. } => {
                 hash_multiple(&[
@@ -46,7 +46,7 @@ impl ScheduledExecutionKind {
                     &execution_topoheight.to_be_bytes(),
                 ])
             },
-            ScheduledExecutionKind::BlockEnd => hash_multiple(&[executor.as_bytes(), &[self.id()]])
+            ScheduledExecutionKind::BlockEnd => hash_multiple(&[executor.as_bytes(), &[self.id()], block_hash.as_bytes()])
         }
     }
 }
