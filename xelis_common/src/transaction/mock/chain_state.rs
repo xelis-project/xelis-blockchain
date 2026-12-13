@@ -403,6 +403,10 @@ impl<'a> BlockchainVerificationState<'a, anyhow::Error> for MockChainState {
 
 #[async_trait]
 impl<'a, 'ty> BlockchainContractState<'a, 'ty, MockStorageProvider, anyhow::Error> for MockChainState {
+    fn get_contract_tracker_mut(&mut self) -> &mut ContractEventTracker {
+        &mut self.tracker
+    }
+
     async fn set_contract_logs(
         &mut self,
         caller: ContractCaller<'a>,

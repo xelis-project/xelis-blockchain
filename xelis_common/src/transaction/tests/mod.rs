@@ -1062,6 +1062,7 @@ async fn test_apply_partial_fee_paid_on_missing_contract() {
 
     let hash = tx.hash();
     tx.apply_with_partial_verify(&hash, &mut state).await.unwrap();
+    assert_eq!(state.tracker.aggregated_gas_refunds[tx.get_source()][&hash], max_gas);
 
     // Nonce must be consumed even though the contract was not executed.
     assert_eq!(
@@ -1141,6 +1142,7 @@ async fn test_apply_partial_deposit_refunded_fee_paid_on_missing_contract() {
 
     let hash = tx.hash();
     tx.apply_with_partial_verify(&hash, &mut state).await.unwrap();
+    assert_eq!(state.tracker.aggregated_gas_refunds[tx.get_source()][&hash], max_gas);
 
     // Nonce consumed.
     assert_eq!(

@@ -95,13 +95,11 @@ mod tests {
         });
         let legacy: ContractTransfersEvent = from_value(event.clone()).unwrap();
         assert!(legacy.refunds.is_empty());
-        event["refunds"] = json!({ (caller.to_string()): [
-            {"kind": "execution", "amount": 10}, {"kind": "injection", "amount": 3}
-        ] });
+        event["refunds"] = json!({ (caller.to_string()): 13 });
         let live: ContractTransfersEvent = from_value(event.clone()).unwrap();
         let history: GetContractsOutputsResult = from_value(event.clone()).unwrap();
         assert_eq!(live.refunds, history.refunds);
-        assert_eq!(history.refunds[&caller].len(), 2);
+        assert_eq!(history.refunds[&caller], 13);
         assert_eq!(to_value(history).unwrap()["refunds"], event["refunds"]);
     }
 }

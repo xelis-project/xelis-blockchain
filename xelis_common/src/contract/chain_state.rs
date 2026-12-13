@@ -4,7 +4,7 @@ use indexmap::{IndexMap, IndexSet};
 use log::Level;
 use crate::{
     block::{Block, TopoHeight, BlockVersion},
-    contract::vm::ContractCaller,
+    contract::vm::{ContractCaller, ContractError},
     crypto::{Hash, PublicKey},
     versioned::VersionedState
 };
@@ -91,6 +91,70 @@ pub struct ContractEventTracker {
     pub contracts_transfers: HashMap<(Hash, Hash), HashMap<PublicKey, HashMap<Hash, u64>>>,
     // All the transfers made by all contracts aggregated per public key
     pub aggregated_transfers: HashMap<PublicKey, HashMap<Hash, u64>>,
+    // Gas already credited by the VM, grouped by recipient and caller.
+    pub aggregated_gas_refunds: HashMap<PublicKey, HashMap<Hash, u64>>,
     // All assets registered by all contracts
     pub assets_created: IndexSet<Hash>
+}
+
+impl ContractEventTracker {
+    pub fn track_transfer(&mut self, caller: Hash, contract: &Hash, account: &PublicKey, asset: &Hash, amount: u64) -> Result<(), Error> {
+        let total = self.aggregated_transfers.entry(account.clone())
+            .or_default()
+            .entry(asset.clone())
+            .or_default();
+
+        let new_total = total.checked_add(amount)
+            .context("Overflow while aggregating contract transfer")?;
+
+        let output = self.contracts_transfers.entry((caller, contract.clone()))
+            .or_default()
+            .entry(account.clone())
+            .or_default()
+            .entry(asset.clone())
+            .or_default();
+
+        *output = output.checked_add(amount)
+            .context("Overflow while aggregating contract output")?;
+        *total = new_total;
+
+        Ok(())
+    }
+
+    pub fn track_gas_refund(&mut self, executor: &Hash, account: &PublicKey, amount: u64) -> Result<(), ContractError> {
+        let total = self.aggregated_gas_refunds.entry(account.clone())
+            .or_default()
+            .entry(executor.clone())
+            .or_default();
+
+        *total = total.checked_add(amount)
+            .ok_or(ContractError::GasOverflow)?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::KeyPair;
+
+    #[test]
+    fn transfers_accumulate_per_account_and_keep_caller_totals() {
+        let mut tracker = ContractEventTracker::default();
+        let account = KeyPair::new().get_public_key().compress();
+        let contract = Hash::new([1; 32]);
+        let first = Hash::new([2; 32]);
+        let second = Hash::new([3; 32]);
+        let asset = Hash::zero();
+
+        tracker.track_transfer(first.clone(), &contract, &account, &asset, 10).unwrap();
+        tracker.track_transfer(first.clone(), &contract, &account, &asset, 20).unwrap();
+        tracker.track_transfer(second.clone(), &contract, &account, &asset, 40).unwrap();
+        assert!(tracker.track_transfer(first.clone(), &contract, &account, &asset, u64::MAX).is_err());
+
+        assert_eq!(tracker.aggregated_transfers[&account][&asset], 70);
+        assert_eq!(tracker.contracts_transfers[&(first, contract.clone())][&account][&asset], 30);
+        assert_eq!(tracker.contracts_transfers[&(second, contract)][&account][&asset], 40);
+    }
 }

@@ -11,6 +11,7 @@ use crate::{
         ExecutionsChanges,
         ChainStateChanges,
         ChainState,
+        ContractEventTracker,
         ContractLogs,
         ContractProvider,
         InterContractPermission,
@@ -157,6 +158,8 @@ pub struct ContractEnvironment<'a, 'ty: 'a, P: ContractProvider<'ty>> {
 
 #[async_trait]
 pub trait BlockchainContractState<'a, 'ty, P: ContractProvider<'ty>, E> {
+    fn get_contract_tracker_mut(&mut self) -> &mut ContractEventTracker;
+
     /// Track the contract logs
     async fn set_contract_logs(
         &mut self,

@@ -1135,9 +1135,9 @@ pub struct GetContractsOutputsResult<'a> {
     /// Contract executions.
     #[schemars(with = "Vec<KV<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>>")]
     pub executions: HashMap<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>,
-    /// Account refunds grouped by execution caller hash, in log order.
+    /// Total gas refunded to the account per execution hash, in atomic XELIS units.
     #[serde(default)]
-    pub refunds: HashMap<Hash, Vec<GasRefund>>,
+    pub refunds: HashMap<Hash, u64>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -1448,9 +1448,9 @@ pub struct ContractTransfersEvent<'a> {
     /// Contract executions.
     #[schemars(with = "Vec<KV<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>>")]
     pub executions: HashMap<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>,
-    /// Account refunds grouped by execution caller hash, in log order.
+    /// Total gas refunded to the account per execution hash, in atomic XELIS units.
     #[serde(default)]
-    pub refunds: HashMap<Hash, Vec<GasRefund>>,
+    pub refunds: HashMap<Hash, u64>,
     /// Block topoheight in which this transfer happened
     pub topoheight: TopoHeight,
 }

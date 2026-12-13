@@ -15,6 +15,7 @@ use crate::{
     },
     contract::{
         ContractCache,
+        ContractEventTracker,
         ContractLog,
         ContractLogs,
         ContractVersion,
@@ -526,6 +527,9 @@ async fn transaction_refund_gas_is_paid_only_to_tx_source() {
         0,
         "unused tx gas must not be refunded to unrelated accounts"
     );
+    let refunds = &chain_state.tracker.aggregated_gas_refunds;
+    assert_eq!(refunds.len(), 1);
+    assert_eq!(refunds[&source][&tx_hash], expected_refund);
     assert_eq!(
         refund_gas_amount(&chain_state, &tx_hash),
         expected_refund,
@@ -2495,7 +2499,7 @@ async fn test_refund_gas_sources_single_contract() {
     
     // Used gas: 600, max gas: 1000
     // Should refund: 1000 - 600 = 400
-    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check contract balance was refunded
     {
@@ -2525,7 +2529,7 @@ async fn test_refund_gas_sources_single_account() {
     
     // Used gas: 300, max gas: 500
     // Should refund: 500 - 300 = 200
-    refund_gas_sources(&mut state, gas_sources, 300, 500, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 300, 500, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check account balance was refunded (should add 200 to the ciphertext)
     let balance_ct = &state.accounts.get(&account).unwrap().balances[&XELIS_ASSET];
@@ -2559,7 +2563,7 @@ async fn test_refund_gas_sources_multiple_contracts() {
     // Used gas: 300, max gas: 400
     // Should refund: 400 - 300 = 100
     // Each contract should get proportional refund: 50 each (100 * 200/400)
-    refund_gas_sources(&mut state, gas_sources, 300, 400, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 300, 400, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check balances
     {
@@ -2599,7 +2603,7 @@ async fn test_refund_gas_sources_proportional_different_amounts() {
     // Should refund: 1000 - 600 = 400
     // contract1 should get: 400 * 300/1000 = 120
     // contract2 should get: 400 * 700/1000 = 280
-    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check balances
     {
@@ -2629,7 +2633,7 @@ async fn test_refund_gas_sources_all_gas_used() {
     
     // Used gas: 500, max gas: 500
     // Should refund: 0 (all gas was used)
-    refund_gas_sources(&mut state, gas_sources, 500, 500, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 500, 500, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check contract balance - should be unchanged
     {
@@ -2656,7 +2660,7 @@ async fn test_refund_gas_sources_no_overflow() {
     // Used gas can exceed reserved gas when extra gas was paid by runtime
     // injections. There is no reserved gas left to refund, but this must not
     // overflow.
-    refund_gas_sources(&mut state, gas_sources, 1200, 1000, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 1200, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
@@ -2698,7 +2702,7 @@ async fn test_refund_gas_sources_mixed_sources() {
     // contract should get: 300 * 600/1000 = 180
     // account should get: 300 * 400/1000 = 120
     let mut logs = Vec::new();
-    refund_gas_sources(&mut state, gas_sources, 700, 1000, &mut logs).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 700, 1000, &mut logs, &Hash::zero()).await.unwrap();
     assert!(matches!(logs.as_slice(), [
         ContractLog::RefundGas { amount: 180, source: Source::Contract(hash) },
         ContractLog::RefundGas { amount: 120, source: Source::Account(key) },
@@ -2754,7 +2758,7 @@ async fn test_refund_gas_sources_rounding_remainder_conserves_and_pays_only_sour
     gas_sources.insert(Source::Contract(contract2.clone()), 3);
     gas_sources.insert(Source::Account(account.clone()), 5);
 
-    refund_gas_sources(&mut state, gas_sources, 2, 10, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 2, 10, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract1).await.unwrap();
@@ -2792,7 +2796,7 @@ async fn test_refund_gas_sources_empty_sources() {
     // Empty gas sources are valid only for a zero max-gas source set.
     let gas_sources = IndexMap::new();
     
-    refund_gas_sources(&mut state, gas_sources, 0, 0, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 0, 0, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Nothing should have changed
     assert!(state.contract_caches.is_empty());
@@ -2811,7 +2815,7 @@ async fn test_refund_gas_sources_rejects_max_gas_above_total_sources() {
     let mut gas_sources = IndexMap::new();
     gas_sources.insert(Source::Contract(contract.clone()), 100);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new()).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new(), &Hash::zero()).await;
     assert!(result.is_err(), "max gas must match the sum of all gas sources");
 
     {
@@ -2843,7 +2847,7 @@ async fn test_refund_gas_sources_mixed_source_max_gas_mismatch() {
     gas_sources.insert(Source::Contract(contract.clone()), 950);
     gas_sources.insert(Source::Account(account.clone()), 50);
 
-    refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
@@ -2878,7 +2882,7 @@ async fn test_refund_gas_sources_rejects_total_input_overflow_without_outputs() 
     gas_sources.insert(Source::Contract(contract1.clone()), u64::MAX);
     gas_sources.insert(Source::Contract(contract2.clone()), 1);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, u64::MAX, &mut Vec::new()).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, u64::MAX, &mut Vec::new(), &Hash::zero()).await;
     assert!(result.is_err(), "overflowing source sum must be rejected");
 
     {
@@ -2904,7 +2908,7 @@ async fn test_refund_gas_sources_rejects_contract_balance_overflow_without_outpu
     let mut gas_sources = IndexMap::new();
     gas_sources.insert(Source::Contract(contract.clone()), 1);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 1, &mut Vec::new()).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 1, &mut Vec::new(), &Hash::zero()).await;
     assert!(result.is_err(), "overflowing contract refund must be rejected");
 
     {
@@ -2937,7 +2941,7 @@ async fn test_refund_gas_sources_late_contract_overflow_does_not_partially_refun
     gas_sources.insert(Source::Contract(second.clone()), 50);
 
     let mut logs = Vec::new();
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs, &Hash::zero()).await;
     assert!(logs.is_empty(), "rejected refunds must not emit logs");
     assert!(result.is_err(), "late balance overflow must reject all refunds");
 
@@ -2967,7 +2971,7 @@ async fn test_refund_gas_sources_late_missing_account_does_not_partially_refund(
     gas_sources.insert(Source::Account(missing_account), 50);
 
     let mut logs = Vec::new();
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs, &Hash::zero()).await;
     assert!(logs.is_empty(), "rejected refunds must not emit logs");
     assert!(result.is_err(), "late missing account must reject all refunds");
 
@@ -2996,7 +3000,7 @@ async fn test_refund_gas_sources_zero_amount_source_does_not_receive_refund() {
     gas_sources.insert(Source::Contract(zero_contract.clone()), 0);
     gas_sources.insert(Source::Contract(funded_contract.clone()), 100);
 
-    refund_gas_sources(&mut state, gas_sources, 25, 100, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 25, 100, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&zero_contract).await.unwrap();
@@ -3025,7 +3029,7 @@ async fn test_refund_gas_sources_rounding_dust_does_not_over_refund() {
     gas_sources.insert(Source::Contract(contract2.clone()), 1);
     gas_sources.insert(Source::Contract(contract3.clone()), 1);
 
-    refund_gas_sources(&mut state, gas_sources, 2, 3, &mut Vec::new()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 2, 3, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     let mut total_refunded = 0u64;
     for contract in [&contract1, &contract2, &contract3] {
@@ -3070,6 +3074,8 @@ async fn test_refund_extra_gas_injections_refunds_latest_sources_first() {
         250,
         &mut outputs,
         &mut caches,
+        &mut ContractEventTracker::default(),
+        &Hash::zero(),
     ).await
         .expect("refund extra gas injections");
 
@@ -3112,6 +3118,8 @@ async fn test_refund_extra_gas_injections_all_unused_logs_only_refunds() {
         250,
         &mut outputs,
         &mut caches,
+        &mut ContractEventTracker::default(),
+        &Hash::zero(),
     ).await
         .expect("refund extra gas injections");
 
@@ -3159,6 +3167,8 @@ async fn test_refund_extra_gas_injections_all_consumed_refunds_nothing_and_logs_
         250,
         &mut outputs,
         &mut caches,
+        &mut ContractEventTracker::default(),
+        &Hash::zero(),
     ).await
         .expect("refund extra gas injections");
 
@@ -3204,6 +3214,8 @@ async fn test_refund_extra_gas_injections_mixed_account_contract_pays_correct_so
     gas_injections.insert(Source::Account(account.clone()), 50);
     let mut outputs = ContractLogs::default();
 
+    let mut tracker = ContractEventTracker::default();
+    tracker.track_gas_refund(&Hash::zero(), &account, 10).unwrap();
     vm::refund_extra_gas_injections(
         &mut state,
         gas_injections,
@@ -3212,9 +3224,12 @@ async fn test_refund_extra_gas_injections_mixed_account_contract_pays_correct_so
         250,
         &mut outputs,
         &mut caches,
+        &mut tracker,
+        &Hash::zero(),
     ).await
         .expect("refund extra gas injections");
 
+    assert_eq!(tracker.aggregated_gas_refunds[&account][&Hash::zero()], 60);
     assert_eq!(
         caches[&contract].balances[&XELIS_ASSET].as_ref().unwrap().1,
         70,
@@ -3265,6 +3280,8 @@ async fn test_refund_extra_gas_injections_rejects_missing_cache_without_outputs(
         150,
         &mut outputs,
         &mut caches,
+        &mut ContractEventTracker::default(),
+        &Hash::zero(),
     ).await;
 
     assert!(result.is_err(), "missing cache must reject refund");
@@ -3295,6 +3312,8 @@ async fn test_refund_extra_gas_injections_late_missing_cache_does_not_partially_
         200,
         &mut outputs,
         &mut caches,
+        &mut ContractEventTracker::default(),
+        &Hash::zero(),
     ).await;
 
     assert!(result.is_err(), "late missing cache must reject all refunds");
@@ -3340,6 +3359,8 @@ async fn test_refund_extra_gas_injections_late_overflow_does_not_partially_refun
         200,
         &mut outputs,
         &mut caches,
+        &mut ContractEventTracker::default(),
+        &Hash::zero(),
     ).await;
 
     assert!(result.is_err(), "late overflow must reject all refunds");

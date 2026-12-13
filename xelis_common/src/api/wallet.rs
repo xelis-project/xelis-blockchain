@@ -32,8 +32,7 @@ use super::{
     query::Query,
     default_false_value,
     default_true_value,
-    daemon,
-    daemon::GasRefund
+    daemon
 };
 
 /// Optional internal RPC method used by XSWD
@@ -675,9 +674,9 @@ pub struct TransactionEntry<'a> {
     pub topoheight: TopoHeight,
     /// Transaction timestamp in milliseconds.
     pub timestamp: TimestampMillis,
-    /// Refunds credited to this wallet, in execution log order.
+    /// Total gas refunded to this wallet in atomic XELIS units.
     #[serde(default)]
-    pub gas_refunds: Vec<GasRefund>,
+    pub gas_refund_amount: u64,
     /// Entry value.
     #[serde(flatten)]
     pub entry: EntryType<'a>,

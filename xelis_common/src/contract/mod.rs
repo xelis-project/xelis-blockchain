@@ -2572,41 +2572,7 @@ pub async fn record_account_balance_credit<'a, 'b>(
     log!(state.log_level, "Transferring {} of asset {} from contract {} to {}{}", amount, asset, from_contract, address, if payload.is_some() { " with payload" } else { "" });
     let key = address.to_public_key();
 
-    // Aggregated transfers for this address
-    // this is easier to apply at the end of the execution
-    match state.changes.tracker.aggregated_transfers.entry(key.clone())
-        .or_insert_with(HashMap::new)
-        .entry(asset.clone())
-    {
-        Entry::Occupied(mut entry) => {
-            *entry.get_mut() = entry.get().checked_add(amount)
-                .context("Overflow while aggregating contract transfer")?;
-        },
-        Entry::Vacant(entry) => {
-            entry.insert(amount);
-        }
-    }
-
-    // The caller hash (either scheduled execution or TX contract call)
-    let caller = state.caller.get_hash()
-        .as_ref()
-        .clone();
-
-    // Detailed transfers from contract to address for better outputs tracking
-    match state.changes.tracker.contracts_transfers.entry((caller, from_contract.clone()))
-        .or_insert_with(HashMap::new)
-        .entry(key.clone())
-        .or_insert_with(HashMap::new)
-        .entry(asset.clone())
-    {
-        Entry::Occupied(mut entry) => {
-            *entry.get_mut() = entry.get().checked_add(amount)
-                .context("Overflow while aggregating contract output")?;
-        },
-        Entry::Vacant(entry) => {
-            entry.insert(amount);
-        }
-    }
+    state.changes.tracker.track_transfer(state.caller.get_hash().into_owned(), &from_contract, &key, &asset, amount)?;
 
     // Add the output
     state.logs.push(match payload {

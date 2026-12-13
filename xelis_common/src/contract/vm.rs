@@ -20,6 +20,7 @@ use crate::{
         ChainState,
         legacy_storage::LegacyStorage,
         ContractCache,
+        ContractEventTracker,
         ContractLog,
         ContractLogs,
         ContractMetadata,
@@ -425,6 +426,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         debug!("real used gas after allowance: {}", used_gas);
     }
 
+    let executor = caller.get_hash();
     // In case of success, used_gas <= vm_max_gas
     if is_success {
         let mut changes = chain_state.changes;
@@ -443,7 +445,17 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
             };
 
             // Refund only based on the extra max gas
-            refund_extra_gas_injections(state, gas_injections, max_gas, injection_refund_gas_usage, vm_max_gas, &mut logs, &mut changes.caches).await?;
+            refund_extra_gas_injections(
+                state,
+                gas_injections,
+                max_gas,
+                injection_refund_gas_usage,
+                vm_max_gas,
+                &mut logs,
+                &mut changes.caches,
+                &mut changes.tracker,
+                &executor,
+            ).await?;
         }
 
         state.merge_contract_changes(
@@ -453,7 +465,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
             .map_err(ContractStateError::State)?;
 
         if !gas_sources.is_empty() {
-            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs).await?;
+            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs, &executor).await?;
         }
 
         // Post contract execution hook
@@ -472,7 +484,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         }
 
         if !gas_sources.is_empty() {
-            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs).await?;
+            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs, &executor).await?;
         }
 
         // But, if we got any gas injection, fully consume it despite the error returned
@@ -620,6 +632,7 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
     used_gas: u64,
     tx_max_gas: u64,
     logs: &mut Vec<ContractLog>,
+    executor: &Hash,
 ) -> Result<(), ContractStateError<E>> {
     let total_sources = sum_gas_sources(&gas_sources)?;
     if total_sources != tx_max_gas {
@@ -714,6 +727,7 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
                     .map_err(ContractStateError::State)?;
 
                 *balance += refund_amount;
+                state.get_contract_tracker_mut().track_gas_refund(executor, account, refund_amount)?;
             }
         }
 
@@ -733,6 +747,8 @@ pub async fn refund_extra_gas_injections<'a, 'ty, P: for<'x> ContractProvider<'x
     vm_max_gas: u64,
     outputs: &mut ContractLogs,
     caches: &mut HashMap<Hash, ContractCache>,
+    tracker: &mut ContractEventTracker,
+    executor: &Hash,
 ) -> Result<(), ContractStateError<E>> {
     let gas_paid_by_invoke = max_gas.max(used_gas);
     let mut gas_refund_left = vm_max_gas.checked_sub(gas_paid_by_invoke)
@@ -810,6 +826,7 @@ pub async fn refund_extra_gas_injections<'a, 'ty, P: for<'x> ContractProvider<'x
                         .map_err(ContractStateError::State)?;
 
                     *balance += refund;
+                    tracker.track_gas_refund(executor, account, refund)?;
                 }
             }
         }
@@ -914,11 +931,12 @@ pub async fn handle_gas<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blockcha
     if refund_gas > 0 {
         // If we have some funds to refund, we add it to the sender balance
         // But to prevent any front running, we add to the sender balance by considering him as a receiver.
-        if let ContractCaller::Transaction(_, tx) = caller {
+        if let ContractCaller::Transaction(hash, tx) = caller {
             let balance = state.get_receiver_balance(Cow::Borrowed(tx.get_source()), Cow::Owned(XELIS_ASSET)).await
                 .map_err(ContractStateError::State)?;
 
             *balance += Scalar::from(refund_gas);
+            state.get_contract_tracker_mut().track_gas_refund(hash, tx.get_source(), refund_gas)?;
         }
     }
 
