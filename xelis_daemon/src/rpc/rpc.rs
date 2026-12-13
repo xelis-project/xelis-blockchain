@@ -70,7 +70,7 @@ use xelis_common::{
         Transaction,
         TransactionType,
         MAX_DEPOSITS_PER_INVOKE_CALL,
-        verify::DecompressedDepositCt,
+        verify::{DecompressedDepositCt, BlockchainVerificationState},
     },
     utils::format_hashrate,
     versioned::Versioned
@@ -2420,6 +2420,12 @@ async fn simulate_contract_invoke<'a, S: Storage>(context: &Context<'_, '_>, par
             };
             decompressed_deposits.insert(asset, decompressed);
         }
+    }
+
+    // The simulation state starts with an empty module cache:
+    // load the contract from storage like a TX verification does
+    if !chain_state.load_contract_module(params.contract.clone()).await? {
+        return Err(BlockchainError::ContractNotFound(params.contract.into_owned()).into());
     }
 
     // Run the VM simulation to measure gas consumption
