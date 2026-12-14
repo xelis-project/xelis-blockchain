@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 
 use crate::{
-    contract::Source,
+    contract::{vm::{sum_gas_sources, ContractError}, Source},
     serializer::{Error as SerializationError, *},
 };
 
@@ -11,9 +11,6 @@ use crate::{
 pub struct EventCallbackRegistration {
     // Chunk ID to invoke on the listener contract
     pub chunk_id: u16,
-    // max_gas is the maximum gas that can be used for this callback
-    // it is already paid/reserved at the time of registration
-    pub max_gas: u64,
     // Sources that paid/reserved the callback gas.
     pub gas_sources: IndexMap<Source, u64>,
 }
@@ -22,9 +19,12 @@ impl EventCallbackRegistration {
     pub fn new(chunk_id: u16, max_gas: u64, source: Source) -> Self {
         Self {
             chunk_id,
-            max_gas,
             gas_sources: [(source, max_gas)].into(),
         }
+    }
+
+    pub fn max_gas(&self) -> Result<u64, ContractError> {
+        sum_gas_sources(&self.gas_sources)
     }
 }
 
@@ -32,21 +32,20 @@ impl Serializer for EventCallbackRegistration {
     fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
         writer.write_with_context::<Self>(|writer| {
             self.chunk_id.write(writer)?;
-            self.max_gas.write(writer)?;
             self.gas_sources.write(writer)
         })
     }
 
     fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
         reader.read_with_context(|reader| {
-            let chunk_id = u16::read(reader)?;
-            let max_gas = u64::read(reader)?;
-            let gas_sources = IndexMap::read(reader)?;
-            Ok(EventCallbackRegistration { chunk_id, max_gas, gas_sources })
+            Ok(Self {
+                chunk_id: u16::read(reader)?,
+                gas_sources: IndexMap::read(reader)?,
+            })
         })
     }
 
     fn size(&self) -> usize {
-        self.chunk_id.size() + self.max_gas.size() + self.gas_sources.size()
+        self.chunk_id.size() + self.gas_sources.size()
     }
 }

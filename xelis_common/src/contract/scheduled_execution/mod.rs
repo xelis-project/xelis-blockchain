@@ -31,6 +31,7 @@ use crate::{
     },
     block::BlockVersion,
     contract::{
+        vm::{sum_gas_sources, ContractError},
         export_contract_parameters,
         from_context,
         has_enough_balance_for_contract,
@@ -73,14 +74,65 @@ pub struct ScheduledExecution {
     pub chunk_id: u16,
     // Parameters to give for the invoke
     pub params: Vec<OwnedValue>,
-    // Max gas available to the execution
-    // the remaining gas will be paid back to
-    // the contract balance
-    pub max_gas: u64,
     // Kind of scheduled execution
     pub kind: ScheduledExecutionKind,
-    // Gas sources done for this scheduled execution
-    pub gas_sources: IndexMap<Source, u64>,
+    // Derived from gas_sources on creation and decoding. Never serialized.
+    max_gas: u64,
+    gas_sources: IndexMap<Source, u64>,
+}
+
+impl ScheduledExecution {
+    pub fn try_new(
+        hash: Arc<Hash>,
+        contract: Hash,
+        chunk_id: u16,
+        params: Vec<OwnedValue>,
+        kind: ScheduledExecutionKind,
+        gas_sources: IndexMap<Source, u64>,
+    ) -> Result<Self, ContractError> {
+        let max_gas = sum_gas_sources(&gas_sources)?;
+        Ok(Self { hash, contract, chunk_id, params, kind, max_gas, gas_sources })
+    }
+
+    pub fn max_gas(&self) -> u64 {
+        self.max_gas
+    }
+
+    pub fn gas_sources(&self) -> &IndexMap<Source, u64> {
+        &self.gas_sources
+    }
+
+    pub fn into_parts(self) -> (Arc<Hash>, Hash, u16, Vec<OwnedValue>, ScheduledExecutionKind, IndexMap<Source, u64>) {
+        (self.hash, self.contract, self.chunk_id, self.params, self.kind, self.gas_sources)
+    }
+
+    fn checked_increase(&self, amount: u64) -> Result<u64, EnvironmentError> {
+        let total = self.max_gas.checked_add(amount).ok_or(EnvironmentError::GasOverflow)?;
+        if total > MAX_GAS_USAGE_PER_TX {
+            return Err(EnvironmentError::Static("max_gas exceeds allowed limit"))
+        }
+        Ok(total)
+    }
+
+    fn check_source_capacity(&self, source: &Source) -> Result<(), EnvironmentError> {
+        if self.gas_sources.len() >= u16::MAX as usize && !self.gas_sources.contains_key(source) {
+            return Err(EnvironmentError::Static("too many gas injection sources"))
+        }
+        Ok(())
+    }
+
+    pub fn increase_max_gas(&mut self, source: Source, amount: u64) -> Result<(), EnvironmentError> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let total = self.checked_increase(amount)?;
+        self.check_source_capacity(&source)?;
+
+        // Every contribution is bounded by the checked total.
+        *self.gas_sources.entry(source).or_insert(0) += amount;
+        self.max_gas = total;
+        Ok(())
+    }
 }
 
 impl hash::Hash for ScheduledExecution {
@@ -106,15 +158,14 @@ impl Borrow<Hash> for ScheduledExecution {
 impl Serializer for ScheduledExecution {
     fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
         reader.read_with_context(|reader| {
-            Ok(Self {
-                hash: Arc::new(Hash::read(reader)?),
-                contract: Hash::read(reader)?,
-                chunk_id: u16::read(reader)?,
-                params: Vec::read(reader)?,
-                max_gas: u64::read(reader)?,
-                kind: ScheduledExecutionKind::read(reader)?,
-                gas_sources: IndexMap::read(reader)?,
-            })
+            Self::try_new(
+                Arc::new(Hash::read(reader)?),
+                Hash::read(reader)?,
+                u16::read(reader)?,
+                Vec::read(reader)?,
+                ScheduledExecutionKind::read(reader)?,
+                IndexMap::read(reader)?,
+            ).map_err(SerializationError::new)
         })
     }
 
@@ -124,7 +175,6 @@ impl Serializer for ScheduledExecution {
             self.contract.write(writer)?;
             self.chunk_id.write(writer)?;
             self.params.write(writer)?;
-            self.max_gas.write(writer)?;
             self.kind.write(writer)?;
             self.gas_sources.write(writer)
         })
@@ -135,7 +185,6 @@ impl Serializer for ScheduledExecution {
         self.contract.size() +
         self.chunk_id.size() +
         self.params.size() +
-        self.max_gas.size() +
         self.kind.size() +
         self.gas_sources.size()
     }
@@ -275,9 +324,9 @@ async fn schedule_execution<'a, 'ty, 'r, P: ContractProvider<'ty>>(
         hash: Arc::new(hash.clone()),
         contract: metadata.metadata.contract_executor.clone(),
         chunk_id,
-        max_gas,
         params: execution_params.clone(),
         kind,
+        max_gas,
         gas_sources: [(source, max_gas)].into(),
     };
 
@@ -385,7 +434,8 @@ pub fn scheduled_execution_get_max_gas<'a, 'ty, 'r>(
 
     let execution = state.executions.get(&scheduled_execution.hash)?;
 
-    Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U64(execution.max_gas)).into()))
+    let max_gas = execution.max_gas();
+    Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U64(max_gas)).into()))
 }
 
 pub fn scheduled_execution_get_pending<'a, 'ty, 'r>(
@@ -443,11 +493,7 @@ pub async fn scheduled_execution_increase_max_gas<'a, 'ty, 'r, P: ContractProvid
         return Ok(SysCallResult::Return(Primitive::Boolean(false).into()));
     }
 
-    let new_max_gas = execution.max_gas.checked_add(amount)
-        .ok_or(EnvironmentError::GasOverflow)?;
-    if new_max_gas > MAX_GAS_USAGE_PER_TX {
-        return Err(EnvironmentError::Static("max_gas exceeds allowed limit"))
-    }
+    execution.checked_increase(amount)?;
 
     let source = if use_contract_balance {
         Source::Contract(metadata.metadata.contract_executor.clone())
@@ -463,9 +509,7 @@ pub async fn scheduled_execution_increase_max_gas<'a, 'ty, 'r, P: ContractProvid
         }
     };
 
-    if execution.gas_sources.len() >= u16::MAX as usize && !execution.gas_sources.contains_key(&source) {
-        return Err(EnvironmentError::Static("too many gas injection sources")).into();
-    }
+    execution.check_source_capacity(&source)?;
 
     if use_contract_balance {
         // Check that we have enough to pay the reserved gas.
@@ -491,15 +535,7 @@ pub async fn scheduled_execution_increase_max_gas<'a, 'ty, 'r, P: ContractProvid
 
     let execution = state.executions.get_mut(&scheduled_execution.hash)?;
 
-    // Total max gas allocated to this execution
-    execution.max_gas = new_max_gas;
-
-    // Individual gas injected from this source
-    // This is used for a better tracking of gas usage per source
-    // for refunds and accounting
-    let injected_gas = execution.gas_sources.entry(source).or_insert(0);
-    *injected_gas = injected_gas.checked_add(amount)
-        .ok_or(EnvironmentError::GasOverflow)?;
+    execution.increase_max_gas(source, amount)?;
 
     Ok(SysCallResult::Return(Primitive::Boolean(true).into()))
 }
@@ -509,6 +545,48 @@ mod tests {
     use std::{collections::HashSet, hash::{BuildHasher, RandomState}};
 
     use super::*;
+
+    #[test]
+    fn scheduled_execution_encodes_only_gas_sources() {
+        let first = Source::Contract(Hash::zero());
+        let second = Source::Contract(Hash::new([1; 32]));
+        let mut execution = ScheduledExecution::try_new(
+            Arc::new(Hash::zero()),
+            Hash::zero(),
+            1,
+            Vec::new(),
+            ScheduledExecutionKind::BlockEnd,
+            [(first.clone(), 10)].into(),
+        ).unwrap();
+        assert_eq!(execution.max_gas(), 10);
+        execution.increase_max_gas(first.clone(), 30).unwrap();
+        execution.increase_max_gas(second.clone(), 60).unwrap();
+        assert_eq!(execution.max_gas(), 100);
+        assert_eq!(execution.gas_sources()[&first], 40);
+        assert_eq!(execution.gas_sources()[&second], 60);
+        let bytes = execution.to_bytes().unwrap();
+        let mut expected = execution.hash.as_bytes().to_vec();
+        expected.extend_from_slice(execution.contract.as_bytes());
+        expected.extend(execution.chunk_id.to_bytes().unwrap());
+        expected.extend(execution.params.to_bytes().unwrap());
+        expected.extend(execution.kind.to_bytes().unwrap());
+        expected.extend(execution.gas_sources.to_bytes().unwrap());
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.len(), execution.size());
+        let decoded = ScheduledExecution::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.gas_sources, execution.gas_sources);
+        assert_eq!(decoded.max_gas(), 100);
+
+        assert!(execution.increase_max_gas(first.clone(), u64::MAX).is_err());
+        assert!(execution.increase_max_gas(second.clone(), MAX_GAS_USAGE_PER_TX).is_err());
+        assert_eq!(execution.max_gas(), 100);
+        assert_eq!(execution.gas_sources(), decoded.gas_sources());
+
+        let invalid = IndexMap::from([(first, u64::MAX), (second, 1)]);
+        expected.truncate(expected.len() - execution.gas_sources.size());
+        expected.extend(invalid.to_bytes().unwrap());
+        assert!(ScheduledExecution::from_bytes(&expected).is_err());
+    }
 
     #[test]
     fn block_end_hash_is_unique_per_block() {

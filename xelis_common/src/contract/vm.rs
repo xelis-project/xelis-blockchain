@@ -464,9 +464,13 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         ).await
             .map_err(ContractStateError::State)?;
 
-        if !gas_sources.is_empty() {
-            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs, &executor).await?;
-        }
+        // Historically, only scheduled calls and callbacks used the source refund path.
+        // From V7 they fund new reservations directly from the contract balance.
+        let source_usage = match &caller {
+            ContractCaller::Scheduled(..) | ContractCaller::EventCallback(..) => used_gas,
+            ContractCaller::Transaction(..) | ContractCaller::Impersonate(..) => refund_gas_usage,
+        };
+        refund_gas_sources(state, gas_sources, source_usage, &mut logs, &executor).await?;
 
         // Post contract execution hook
         if post_execution {
@@ -484,7 +488,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         }
 
         if !gas_sources.is_empty() {
-            refund_gas_sources(state, gas_sources, refund_gas_usage, max_gas, &mut logs, &executor).await?;
+            refund_gas_sources(state, gas_sources, used_gas, &mut logs, &executor).await?;
         }
 
         // But, if we got any gas injection, fully consume it despite the error returned
@@ -562,7 +566,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
     })
 }
 
-fn sum_gas_sources(gas_sources: &IndexMap<Source, u64>) -> Result<u64, ContractError> {
+pub(crate) fn sum_gas_sources(gas_sources: &IndexMap<Source, u64>) -> Result<u64, ContractError> {
     gas_sources.values()
         .try_fold(0u64, |sum, gas| sum.checked_add(*gas))
         .ok_or(ContractError::GasOverflow)
@@ -625,31 +629,15 @@ fn validate_gas_sources(
 }
 
 // We need to refund the unused scheduled gas sources.
-// The provided max gas must equal the sum of all sources.
 pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: BlockchainApplyState<'a, 'ty, P, E>>(
     state: &mut B,
     gas_sources: IndexMap<Source, u64>,
     used_gas: u64,
-    tx_max_gas: u64,
     logs: &mut Vec<ContractLog>,
     executor: &Hash,
 ) -> Result<(), ContractStateError<E>> {
     let total_sources = sum_gas_sources(&gas_sources)?;
-    if total_sources != tx_max_gas {
-        return Err(ContractError::GasOverflow.into());
-    }
-
-    let gas_refund = tx_max_gas.saturating_sub(used_gas);
-
-    // Refund proportionally to the scheduled gas sources
-    // examples:
-    // available: 1000
-    // source 1: 200
-    // source 2: 200
-    // used: 1200
-    // refund 1: 100
-    // refund 2: 100
-    let target_refund = gas_refund.min(total_sources);
+    let target_refund = total_sources.saturating_sub(used_gas);
     if target_refund == 0 {
         return Ok(());
     }

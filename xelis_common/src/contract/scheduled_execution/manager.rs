@@ -76,20 +76,20 @@ impl<'a> ExecutionsManager<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::contract::Source;
     use super::*;
 
     #[test]
     fn global_execution_is_copied_before_mutation() {
         let hash = Arc::new(Hash::zero());
-        let execution = ScheduledExecution {
-            hash: hash.clone(),
-            contract: Hash::zero(),
-            chunk_id: 0,
-            params: Vec::new(),
-            max_gas: 10,
-            kind: ScheduledExecutionKind::BlockEnd,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            hash.clone(),
+            Hash::zero(),
+            0,
+            Vec::new(),
+            ScheduledExecutionKind::BlockEnd,
+            [(Source::Contract(Hash::zero()), 10)].into(),
+        ).unwrap();
         let global_executions = [(hash.clone(), execution)].into_iter().collect();
         let mut manager = ExecutionsManager {
             allow_executions: true,
@@ -97,24 +97,23 @@ mod tests {
             changes: Default::default(),
         };
 
-        manager.get_mut(hash.as_ref()).unwrap().max_gas = 20;
+        manager.get_mut(hash.as_ref()).unwrap().increase_max_gas(Source::Contract(Hash::zero()), 10).unwrap();
 
-        assert_eq!(global_executions.get(hash.as_ref()).unwrap().max_gas, 10);
-        assert_eq!(manager.get(hash.as_ref()).unwrap().max_gas, 20);
-        assert_eq!(manager.changes.executions.get(hash.as_ref()).unwrap().max_gas, 20);
+        assert_eq!(global_executions.get(hash.as_ref()).unwrap().max_gas(), 10);
+        assert_eq!(manager.get(hash.as_ref()).unwrap().max_gas(), 20);
+        assert_eq!(manager.changes.executions.get(hash.as_ref()).unwrap().max_gas(), 20);
     }
 
     fn topoheight_execution(contract: &Hash, execution_topoheight: u64) -> ScheduledExecution {
         let kind = ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: 1 };
-        ScheduledExecution {
-            hash: Arc::new(kind.get_hash(contract, &Hash::zero())),
-            contract: contract.clone(),
-            chunk_id: 0,
-            params: Vec::new(),
-            max_gas: 10,
+        ScheduledExecution::try_new(
+            Arc::new(kind.get_hash(contract, &Hash::zero())),
+            contract.clone(),
+            0,
+            Vec::new(),
             kind,
-            gas_sources: Default::default(),
-        }
+            [(Source::Contract(contract.clone()), 10)].into(),
+        ).unwrap()
     }
 
     #[test]

@@ -405,14 +405,16 @@ pub struct RPCScheduledExecution<'a> {
 
 impl RPCScheduledExecution<'static> {
     pub fn from_owned(execution: ScheduledExecution, mainnet: bool) -> Self {
+        let max_gas = execution.max_gas();
+        let (hash, contract, chunk_id, params, kind, gas_sources) = execution.into_parts();
         Self {
-            hash: (*execution.hash).clone(),
-            contract: execution.contract,
-            chunk_id: execution.chunk_id,
-            params: execution.params,
-            max_gas: execution.max_gas,
-            kind: execution.kind,
-            gas_sources: execution.gas_sources.into_iter()
+            hash: (*hash).clone(),
+            contract,
+            chunk_id,
+            params,
+            max_gas,
+            kind,
+            gas_sources: gas_sources.into_iter()
                 .map(|(key, value)| GasSourceEntry {
                     key: Cow::Owned(RPCGasSource::from_owned(key, mainnet)),
                     value,

@@ -777,7 +777,7 @@ async fn allowance_consumes_injected_gas_if_later_usage_exhausts_original_pool()
     let execution = state.executions.executions.get(execution_hash)
         .expect("scheduled execution");
     assert_eq!(
-        execution.gas_sources.get(&Source::AccountBalance(source)).copied(),
+        execution.gas_sources().get(&Source::AccountBalance(source)).copied(),
         Some(scheduled_gas),
         "account reservations must carry the verified funding marker"
     );
@@ -843,9 +843,9 @@ async fn successful_account_paid_scheduled_execution_keeps_reserved_gas_funded()
 
     let synthetic_caller = Hash::zero();
     let refund = refund_gas_amount(&chain_state, &synthetic_caller);
-    assert!(
-        refund <= max_gas - 50000,
-        "outer refund must not include gas reserved for the future scheduled execution"
+    assert_eq!(
+        refund + result.used_gas + 50_000, max_gas,
+        "the account must fund both execution fees and the scheduled gas"
     );
 }
 
@@ -927,9 +927,9 @@ async fn duplicate_account_paid_scheduled_execution_does_not_reserve_unowned_gas
         .expect("block-end execution hash");
     let execution = chain_state.executions.executions.get(execution_hash)
         .expect("scheduled execution");
-    assert_eq!(execution.max_gas, scheduled_gas);
+    assert_eq!(execution.max_gas(), scheduled_gas);
     assert_eq!(
-        execution.gas_sources.get(&Source::Account(source.clone())).copied(),
+        execution.gas_sources().get(&Source::Account(source.clone())).copied(),
         Some(scheduled_gas),
         "only the registered execution may own reserved account gas"
     );
@@ -1001,13 +1001,9 @@ async fn failed_account_paid_scheduled_execution_refunds_only_current_input() {
 
     let synthetic_caller = Hash::zero();
     let refund = refund_gas_amount(&chain_state, &synthetic_caller);
-    assert!(
-        refund <= max_gas,
-        "failed execution refund must never exceed the original tx gas input"
-    );
-    assert!(
-        refund > max_gas - 50000,
-        "discarded scheduled gas allowance should be refundable on failure"
+    assert_eq!(
+        refund + result.used_gas, max_gas,
+        "failed execution must release the entire discarded allowance"
     );
 }
 
@@ -1068,22 +1064,20 @@ async fn block_end_noop_near_max_gas_pays_fee_and_refunds_only_leftover() {
         .expect("scheduled execution");
 
     assert_eq!(
-        execution.max_gas,
+        execution.max_gas(),
         schedule_max_gas,
         "scheduled execution should reserve almost the tx gas limit"
     );
 
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1172,19 +1166,17 @@ async fn delayed_topoheight_noop_pays_fee_and_refunds_only_leftover() {
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
-    assert_eq!(execution.max_gas, scheduled_gas);
+    assert_eq!(execution.max_gas(), scheduled_gas);
 
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1275,17 +1267,15 @@ async fn contract_balance_paid_block_end_noop_pays_fee_and_refunds_only_leftover
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1431,9 +1421,9 @@ async fn account_paid_scheduled_execution_increase_max_gas_conserves_funds() {
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
-    assert_eq!(execution.max_gas, total_reserved);
+    assert_eq!(execution.max_gas(), total_reserved);
     assert_eq!(
-        execution.gas_sources.get(&Source::Account(source.clone())).copied(),
+        execution.gas_sources().get(&Source::Account(source.clone())).copied(),
         Some(total_reserved),
         "same account source must fund both initial and increased scheduled gas"
     );
@@ -1441,17 +1431,15 @@ async fn account_paid_scheduled_execution_increase_max_gas_conserves_funds() {
     let balance_before = chain_state.accounts[&source].balances[&XELIS_ASSET].clone();
     let gas_fee_before = chain_state.gas_fee;
     let burned_fee_before = chain_state.burned_fee;
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1532,17 +1520,15 @@ async fn account_paid_scheduled_execution_with_contract_gas_injection_above_rese
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1648,17 +1634,15 @@ async fn scheduled_execution_with_unused_contract_gas_injection_refunds_each_poo
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1700,7 +1684,7 @@ async fn scheduled_execution_with_unused_contract_gas_injection_refunds_each_poo
             )),
         "unused runtime gas injection must not be logged as consumed"
     );
-    let mut refunds = chain_state.contract_logs[execution.hash.as_ref()].iter()
+    let mut refunds = chain_state.contract_logs[hash.as_ref()].iter()
         .filter(|log| matches!(log, ContractLog::GasInjectionRefund { .. }));
     assert_injection_refund(refunds.next().unwrap(), Source::Contract(contract), injection);
     assert!(refunds.next().is_none());
@@ -1769,17 +1753,15 @@ async fn failed_scheduled_execution_charges_used_contract_gas_injection_above_re
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1882,17 +1864,15 @@ async fn failed_scheduled_execution_refunds_unused_sources_and_unused_contract_g
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -1989,26 +1969,24 @@ async fn contract_paid_scheduled_execution_increase_max_gas_conserves_funds() {
     let execution = chain_state.executions.executions.remove(&execution_hash)
         .expect("scheduled execution");
 
-    assert_eq!(execution.max_gas, total_reserved);
+    assert_eq!(execution.max_gas(), total_reserved);
     assert_eq!(
-        execution.gas_sources.get(&Source::Contract(contract.clone())).copied(),
+        execution.gas_sources().get(&Source::Contract(contract.clone())).copied(),
         Some(total_reserved),
         "contract source must fund both initial and increased scheduled gas"
     );
 
     let gas_fee_before = chain_state.gas_fee;
     let burned_fee_before = chain_state.burned_fee;
+    let (hash, executor, chunk_id, params, _, gas_sources) = execution.into_parts();
     let execution_result = vm::invoke_contract(
-        ContractCaller::Scheduled(
-            Cow::Owned(execution.hash.as_ref().clone()),
-            Cow::Owned(execution.contract.clone())
-        ),
+        ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(executor.clone())),
         &mut chain_state,
-        Cow::Owned(execution.contract),
+        Cow::Owned(executor),
         None,
-        execution.params.into_iter(),
-        execution.gas_sources,
-        InvokeContract::Chunk(execution.chunk_id, false),
+        params.into_iter(),
+        gas_sources,
+        InvokeContract::Chunk(chunk_id, false),
         Cow::Owned(InterContractPermission::All),
         true,
     ).await
@@ -2123,8 +2101,7 @@ async fn contract_paid_scheduled_execution_increase_over_limit_rolls_back() {
     assert!(chain_state.executions.executions.is_empty(), "failed over-limit increase must not commit execution");
 }
 
-#[tokio::test]
-async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
+fn create_gas_test_listener(chain_state: &mut MockChainState) -> (Hash, Hash) {
     let emitter_code = r#"
         entry emit() -> u64 {
             emit_event(7, []);
@@ -2132,8 +2109,7 @@ async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
         }
     "#;
 
-    let mut chain_state = MockChainState::with(BlockVersion::V7);
-    let emitter = create_contract(&mut chain_state, emitter_code, ContractVersion::V1)
+    let emitter = create_contract(chain_state, emitter_code, ContractVersion::V1)
         .expect("create emitter");
 
     let listener_code = r#"
@@ -2150,8 +2126,48 @@ async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
         }
     "#.replace("EMITTER_HASH", &emitter.to_string());
 
-    let listener = create_contract(&mut chain_state, &listener_code, ContractVersion::V1)
+    let listener = create_contract(chain_state, &listener_code, ContractVersion::V1)
         .expect("create listener");
+    (emitter, listener)
+}
+
+#[tokio::test]
+async fn pre_v7_delayed_calls_preserve_historical_listener_refunds() {
+    for scheduled in [true, false] {
+        let mut state = MockChainState::with(BlockVersion::V6);
+        let (emitter, listener) = create_gas_test_listener(&mut state);
+        let source = add_zero_xelis_account(&mut state);
+        let mut expected = state.accounts[&source].balances[&XELIS_ASSET].clone();
+        let max_gas = 200_000u64;
+        let hash = Hash::zero();
+        let caller = if scheduled {
+            ContractCaller::Scheduled(Cow::Borrowed(&hash), Cow::Borrowed(&listener))
+        } else {
+            ContractCaller::EventCallback(Cow::Borrowed(&hash), Cow::Borrowed(&emitter))
+        };
+        let result = vm::invoke_contract(
+            caller,
+            &mut state,
+            Cow::Borrowed(&listener),
+            None,
+            std::iter::empty(),
+            [(Source::Account(source.clone()), max_gas)].into(),
+            InvokeContract::Entry(1),
+            Cow::Owned(Default::default()),
+            false,
+        ).await.expect("invoke legacy listener");
+
+        assert!(result.is_success());
+        assert_eq!(state.events_listeners[&(emitter, 7)][0].1.max_gas().unwrap(), 50_000);
+        expected += max_gas - result.used_gas;
+        assert_eq!(state.accounts[&source].balances[&XELIS_ASSET], expected);
+    }
+}
+
+#[tokio::test]
+async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
+    let mut chain_state = MockChainState::with(BlockVersion::V7);
+    let (emitter, listener) = create_gas_test_listener(&mut chain_state);
     let source = add_zero_xelis_account(&mut chain_state);
     // Room for the reserved callback gas and the registration cost
     let max_gas = 200000u64;
@@ -2184,6 +2200,7 @@ async fn successful_account_paid_event_listener_keeps_callback_gas_funded() {
 
     let synthetic_caller = Hash::zero();
     let refund = refund_gas_amount(&chain_state, &synthetic_caller);
+    assert_eq!(refund + result.used_gas + 50_000, max_gas);
     assert!(
         refund <= max_gas - 50000 - COST_PER_EVENT_LISTENER,
         "outer refund must not include gas reserved for the future event callback nor its registration cost"
@@ -2499,7 +2516,7 @@ async fn test_refund_gas_sources_single_contract() {
     
     // Used gas: 600, max gas: 1000
     // Should refund: 1000 - 600 = 400
-    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 600, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check contract balance was refunded
     {
@@ -2529,7 +2546,7 @@ async fn test_refund_gas_sources_single_account() {
     
     // Used gas: 300, max gas: 500
     // Should refund: 500 - 300 = 200
-    refund_gas_sources(&mut state, gas_sources, 300, 500, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 300, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check account balance was refunded (should add 200 to the ciphertext)
     let balance_ct = &state.accounts.get(&account).unwrap().balances[&XELIS_ASSET];
@@ -2563,7 +2580,7 @@ async fn test_refund_gas_sources_multiple_contracts() {
     // Used gas: 300, max gas: 400
     // Should refund: 400 - 300 = 100
     // Each contract should get proportional refund: 50 each (100 * 200/400)
-    refund_gas_sources(&mut state, gas_sources, 300, 400, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 300, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check balances
     {
@@ -2603,7 +2620,7 @@ async fn test_refund_gas_sources_proportional_different_amounts() {
     // Should refund: 1000 - 600 = 400
     // contract1 should get: 400 * 300/1000 = 120
     // contract2 should get: 400 * 700/1000 = 280
-    refund_gas_sources(&mut state, gas_sources, 600, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 600, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check balances
     {
@@ -2633,7 +2650,7 @@ async fn test_refund_gas_sources_all_gas_used() {
     
     // Used gas: 500, max gas: 500
     // Should refund: 0 (all gas was used)
-    refund_gas_sources(&mut state, gas_sources, 500, 500, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 500, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Check contract balance - should be unchanged
     {
@@ -2660,7 +2677,7 @@ async fn test_refund_gas_sources_no_overflow() {
     // Used gas can exceed reserved gas when extra gas was paid by runtime
     // injections. There is no reserved gas left to refund, but this must not
     // overflow.
-    refund_gas_sources(&mut state, gas_sources, 1200, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 1200, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
@@ -2702,7 +2719,7 @@ async fn test_refund_gas_sources_mixed_sources() {
     // contract should get: 300 * 600/1000 = 180
     // account should get: 300 * 400/1000 = 120
     let mut logs = Vec::new();
-    refund_gas_sources(&mut state, gas_sources, 700, 1000, &mut logs, &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 700, &mut logs, &Hash::zero()).await.unwrap();
     assert!(matches!(logs.as_slice(), [
         ContractLog::RefundGas { amount: 180, source: Source::Contract(hash) },
         ContractLog::RefundGas { amount: 120, source: Source::Account(key) },
@@ -2758,7 +2775,7 @@ async fn test_refund_gas_sources_rounding_remainder_conserves_and_pays_only_sour
     gas_sources.insert(Source::Contract(contract2.clone()), 3);
     gas_sources.insert(Source::Account(account.clone()), 5);
 
-    refund_gas_sources(&mut state, gas_sources, 2, 10, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 2, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract1).await.unwrap();
@@ -2796,40 +2813,25 @@ async fn test_refund_gas_sources_empty_sources() {
     // Empty gas sources are valid only for a zero max-gas source set.
     let gas_sources = IndexMap::new();
     
-    refund_gas_sources(&mut state, gas_sources, 0, 0, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 0, &mut Vec::new(), &Hash::zero()).await.unwrap();
     
     // Nothing should have changed
     assert!(state.contract_caches.is_empty());
 }
 
-#[tokio::test]
-async fn test_refund_gas_sources_rejects_max_gas_above_total_sources() {
-    let mut state = MockChainState::new();
-    let contract = Hash::zero();
-
-    {
-        let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
-        *balance = 1000;
-    }
-
-    let mut gas_sources = IndexMap::new();
-    gas_sources.insert(Source::Contract(contract.clone()), 100);
-
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new(), &Hash::zero()).await;
-    assert!(result.is_err(), "max gas must match the sum of all gas sources");
-
-    {
-        let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
-        assert_eq!(
-            *balance,
-            1000,
-            "rejected mismatch must not mutate contract balance"
-        );
-    }
+#[test]
+fn callback_encodes_only_chunk_and_gas_sources() {
+    let callback = EventCallbackRegistration::new(1, 100, Source::Contract(Hash::zero()));
+    let bytes = callback.to_bytes().unwrap();
+    let mut expected = callback.chunk_id.to_bytes().unwrap();
+    expected.extend(callback.gas_sources.to_bytes().unwrap());
+    assert_eq!(bytes, expected);
+    assert_eq!(bytes.len(), callback.size());
+    assert_eq!(EventCallbackRegistration::from_bytes(&bytes).unwrap(), callback);
 }
 
 #[tokio::test]
-async fn test_refund_gas_sources_mixed_source_max_gas_mismatch() {
+async fn test_refund_gas_sources_mixed_source_full_refund() {
     let mut state = MockChainState::new();
     let contract = Hash::zero();
     let keypair = KeyPair::new();
@@ -2847,11 +2849,11 @@ async fn test_refund_gas_sources_mixed_source_max_gas_mismatch() {
     gas_sources.insert(Source::Contract(contract.clone()), 950);
     gas_sources.insert(Source::Account(account.clone()), 50);
 
-    refund_gas_sources(&mut state, gas_sources, 0, 1000, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 0, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&contract).await.unwrap();
-        assert_eq!(*balance, 950, "rejected mismatch must not mutate contract balance");
+        assert_eq!(*balance, 950, "contract should receive its contribution");
     }
 
     let balance_ct = &state.accounts.get(&account).unwrap().balances[&XELIS_ASSET];
@@ -2859,7 +2861,7 @@ async fn test_refund_gas_sources_mixed_source_max_gas_mismatch() {
     assert_eq!(
         balance_point,
         Scalar::from(2050u64) * (*G),
-        "rejected mismatch must not mutate account balance"
+        "account should receive its contribution"
     );
 }
 
@@ -2882,7 +2884,7 @@ async fn test_refund_gas_sources_rejects_total_input_overflow_without_outputs() 
     gas_sources.insert(Source::Contract(contract1.clone()), u64::MAX);
     gas_sources.insert(Source::Contract(contract2.clone()), 1);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, u64::MAX, &mut Vec::new(), &Hash::zero()).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, &mut Vec::new(), &Hash::zero()).await;
     assert!(result.is_err(), "overflowing source sum must be rejected");
 
     {
@@ -2908,7 +2910,7 @@ async fn test_refund_gas_sources_rejects_contract_balance_overflow_without_outpu
     let mut gas_sources = IndexMap::new();
     gas_sources.insert(Source::Contract(contract.clone()), 1);
 
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 1, &mut Vec::new(), &Hash::zero()).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, &mut Vec::new(), &Hash::zero()).await;
     assert!(result.is_err(), "overflowing contract refund must be rejected");
 
     {
@@ -2941,7 +2943,7 @@ async fn test_refund_gas_sources_late_contract_overflow_does_not_partially_refun
     gas_sources.insert(Source::Contract(second.clone()), 50);
 
     let mut logs = Vec::new();
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs, &Hash::zero()).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, &mut logs, &Hash::zero()).await;
     assert!(logs.is_empty(), "rejected refunds must not emit logs");
     assert!(result.is_err(), "late balance overflow must reject all refunds");
 
@@ -2971,7 +2973,7 @@ async fn test_refund_gas_sources_late_missing_account_does_not_partially_refund(
     gas_sources.insert(Source::Account(missing_account), 50);
 
     let mut logs = Vec::new();
-    let result = refund_gas_sources(&mut state, gas_sources, 0, 100, &mut logs, &Hash::zero()).await;
+    let result = refund_gas_sources(&mut state, gas_sources, 0, &mut logs, &Hash::zero()).await;
     assert!(logs.is_empty(), "rejected refunds must not emit logs");
     assert!(result.is_err(), "late missing account must reject all refunds");
 
@@ -3000,7 +3002,7 @@ async fn test_refund_gas_sources_zero_amount_source_does_not_receive_refund() {
     gas_sources.insert(Source::Contract(zero_contract.clone()), 0);
     gas_sources.insert(Source::Contract(funded_contract.clone()), 100);
 
-    refund_gas_sources(&mut state, gas_sources, 25, 100, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 25, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     {
         let (_, balance) = state.get_contract_balance_for_gas(&zero_contract).await.unwrap();
@@ -3029,7 +3031,7 @@ async fn test_refund_gas_sources_rounding_dust_does_not_over_refund() {
     gas_sources.insert(Source::Contract(contract2.clone()), 1);
     gas_sources.insert(Source::Contract(contract3.clone()), 1);
 
-    refund_gas_sources(&mut state, gas_sources, 2, 3, &mut Vec::new(), &Hash::zero()).await.unwrap();
+    refund_gas_sources(&mut state, gas_sources, 2, &mut Vec::new(), &Hash::zero()).await.unwrap();
 
     let mut total_refunded = 0u64;
     for contract in [&contract1, &contract2, &contract3] {
