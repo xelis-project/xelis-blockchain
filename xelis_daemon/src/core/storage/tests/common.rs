@@ -231,7 +231,7 @@ pub async fn test_contract_event_callback_storage<S: Storage>(mut storage: S) ->
     assert!(retrieved_versioned.get().is_some(), "Callback registration should exist");
     let retrieved_callback = retrieved_versioned.get().as_ref().unwrap();
     assert_eq!(retrieved_callback.chunk_id, 0, "Chunk ID mismatch");
-    assert_eq!(retrieved_callback.max_gas, 100, "Max gas mismatch");
+    assert_eq!(retrieved_callback.max_gas().unwrap(), 100, "Max gas mismatch");
     
     Ok(())
 }
@@ -364,7 +364,7 @@ pub async fn test_contract_event_callback_versioning<S: Storage>(mut storage: S)
     
     assert!(result_v1.is_some(), "Should find v1 at topoheight 8");
     let result_v1 = result_v1.unwrap();
-    assert_eq!(result_v1.1.get().as_ref().unwrap().max_gas, 300, "v1 max_gas should be 300");
+    assert_eq!(result_v1.1.get().as_ref().unwrap().max_gas().unwrap(), 300, "v1 max_gas should be 300");
     
     // Get at topoheight 15 should return v2
     let result_v2 = storage.get_event_callback_for_contract_at_maximum_topoheight(
@@ -376,7 +376,7 @@ pub async fn test_contract_event_callback_versioning<S: Storage>(mut storage: S)
     
     assert!(result_v2.is_some(), "Should find v2 at topoheight 15");
     let result_v2 = result_v2.unwrap();
-    assert_eq!(result_v2.1.get().as_ref().unwrap().max_gas, 400, "v2 max_gas should be 400");
+    assert_eq!(result_v2.1.get().as_ref().unwrap().max_gas().unwrap(), 400, "v2 max_gas should be 400");
     
     Ok(())
 }
@@ -452,15 +452,14 @@ pub async fn test_contract_scheduled_execution_storage<S: Storage>(mut storage: 
     storage.set_last_contract_to(&contract_hash, topoheight, &versioned).await.context("Failed to create contract")?;
     
     // Create a scheduled execution
-    let execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([51u8; 32])),
-        contract: contract_hash.clone(),
-        kind: ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: topoheight },
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 1000,
-        gas_sources: Default::default(),
-    };
+    let execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([51u8; 32])),
+        contract_hash.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: topoheight },
+        [(Source::Contract(contract_hash.clone()), 1000)].into(),
+    ).unwrap();
     
     // Store scheduled execution
     storage.set_contract_scheduled_execution_at_topoheight(
@@ -508,15 +507,14 @@ pub async fn test_contract_scheduled_execution_retrieval<S: Storage>(mut storage
     
     // Store multiple scheduled executions for different contracts at the same execution topoheight
     for (idx, contract) in vec![(0u64, contract1), (1u64, contract2)].into_iter() {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([62u8 + idx as u8; 32])),
-            contract: contract.clone(),
-            kind: ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: topoheight + idx },
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 2000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([62u8 + idx as u8; 32])),
+            contract.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: topoheight + idx },
+            [(Source::Contract(contract.clone()), 2000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract,
@@ -558,15 +556,14 @@ pub async fn test_contract_scheduled_execution_at_topoheight_range<S: Storage>(m
     
     // Store scheduled executions registered at different topoheights
     for reg_topo in 0u64..5 {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([71 + reg_topo as u8; 32])),
-            contract: contract_hash.clone(),
-            kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: 100 + reg_topo, registration_topoheight: reg_topo },
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 3000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([71 + reg_topo as u8; 32])),
+            contract_hash.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 100 + reg_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract_hash.clone()), 3000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract_hash,
@@ -686,15 +683,14 @@ pub async fn test_cleanup_below_topoheight_with_mixed_data<S: Storage>(mut stora
     storage.set_last_contract_to(&contract_hash, 0u64, &versioned).await.context("Failed to create contract")?;
     
     for topo in 0u64..10 {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([141u8 + topo as u8; 32])),
-            contract: contract_hash.clone(),
-            kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: 50 + topo, registration_topoheight: topo },
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 6000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([141u8 + topo as u8; 32])),
+            contract_hash.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 50 + topo, registration_topoheight: topo },
+            [(Source::Contract(contract_hash.clone()), 6000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract_hash,
@@ -757,15 +753,14 @@ pub async fn test_cleanup_all_data_types_at_topoheight<S: Storage>(mut storage: 
     ).await.context("Failed to set callback")?;
     
     // Set scheduled execution at target topoheight
-    let execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([152u8; 32])),
-        contract: contract_hash.clone(),
-        kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: 60, registration_topoheight: target_topo },
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 4000,
-        gas_sources: Default::default(),
-    };
+    let execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([152u8; 32])),
+        contract_hash.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight: 60, registration_topoheight: target_topo },
+        [(Source::Contract(contract_hash.clone()), 4000)].into(),
+    ).unwrap();
     storage.set_contract_scheduled_execution_at_topoheight(
         &contract_hash,
         target_topo,
@@ -938,15 +933,14 @@ pub async fn test_versioned_scheduled_execution_in_range<S: Storage>(mut storage
     
     // Register scheduled executions at various topoheights
     for reg_topo in 0u64..10 {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([171 + reg_topo as u8; 32])),
-            contract: contract_hash.clone(),
-            kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: 100 + reg_topo, registration_topoheight: reg_topo },
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 5000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([171 + reg_topo as u8; 32])),
+            contract_hash.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 100 + reg_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract_hash.clone()), 5000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract_hash,
@@ -1835,7 +1829,7 @@ pub async fn test_event_callbacks_available_at_maximum_topoheight<S: Storage>(mu
     let mut found = std::collections::HashMap::new();
     while let Some(result) = stream.next().await {
         let (listener, cb) = result.context("Failed to read from available callbacks stream")?;
-        found.insert(cb.chunk_id, (listener, cb.max_gas));
+        found.insert(cb.chunk_id, (listener, cb.max_gas().unwrap()));
     }
 
     assert_eq!(found.len(), 3, "Should have 3 active callbacks, got {}", found.len());
@@ -2406,15 +2400,14 @@ pub async fn test_scheduled_execution_lifecycle<S: Storage>(mut storage: S) -> R
 
     // Register executions at different registration topoheights, each targeting different execution topoheights
     for (reg_topo, exec_topo) in [(1u64, 10u64), (3, 20), (5, 30), (8, 40)] {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([1 + reg_topo as u8; 32])),
-            contract: contract.clone(),
-            kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: exec_topo, registration_topoheight: reg_topo },
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 1000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([1 + reg_topo as u8; 32])),
+            contract.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: exec_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract.clone()), 1000)].into(),
+        ).unwrap();
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract, reg_topo, &execution, exec_topo,
         ).await?;
@@ -2455,15 +2448,14 @@ pub async fn test_scheduled_execution_range_query<S: Storage>(mut storage: S) ->
     // Register 6 executions spanning topoheights 1..=6
     for reg_topo in 1u64..=6 {
         let exec_topo = 100 + reg_topo;
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([254u8; 32])),
-            contract: contract.clone(),
-            kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: exec_topo, registration_topoheight: reg_topo },
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 500,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([254u8; 32])),
+            contract.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: exec_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract.clone()), 500)].into(),
+        ).unwrap();
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract, reg_topo, &execution, exec_topo,
         ).await?;
@@ -2725,28 +2717,26 @@ pub async fn test_scheduled_execution_prune_keeps_future_execution<S: Storage>(m
     let contract = Hash::new([251u8; 32]);
     register_contract(&mut storage, &contract, 0).await?;
 
-    let future_execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([250u8; 32])),
-        contract: contract.clone(),
-        kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: 100, registration_topoheight: 1 },
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 1000,
-        gas_sources: Default::default(),
-    };
+    let future_execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([250u8; 32])),
+        contract.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight: 100, registration_topoheight: 1 },
+        [(Source::Contract(contract.clone()), 1000)].into(),
+    ).unwrap();
     storage.set_contract_scheduled_execution_at_topoheight(
         &contract, 1, &future_execution, 100,
     ).await?;
 
-    let past_execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([249u8; 32])),
-        contract: contract.clone(),
-        kind: ScheduledExecutionKind::TopoHeight { execution_topoheight: 3, registration_topoheight: 2 },
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 1000,
-        gas_sources: Default::default(),
-    };
+    let past_execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([249u8; 32])),
+        contract.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight: 3, registration_topoheight: 2 },
+        [(Source::Contract(contract.clone()), 1000)].into(),
+    ).unwrap();
     storage.set_contract_scheduled_execution_at_topoheight(
         &contract, 2, &past_execution, 3,
     ).await?;

@@ -12,7 +12,7 @@ pub trait ContractEventCallbackProvider {
     // contract: the contract that emits the event
     // event_id: the event identifier to listen to
     // listener_contract: the contract that will receive the callback
-    // version: the event callback registration data (chunk_id, max_gas)
+    // version: the event callback registration data (chunk_id, gas_sources)
     // topoheight: the topoheight at which this registration is made
     async fn set_last_contract_event_callback(
         &mut self,
