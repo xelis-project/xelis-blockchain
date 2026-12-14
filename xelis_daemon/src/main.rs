@@ -10,7 +10,7 @@ use xelis_common::{
     config::{init, VERSION, XELIS_ASSET, FEE_PER_KB},
     context::Context,
     block::Block,
-    contract::vm::HOOK_CONSTRUCTOR_ID,
+    contract::{vm::HOOK_CONSTRUCTOR_ID, ContractLog, ScheduledExecutionKindLog},
     crypto::{
         Address,
         Hashable
@@ -71,7 +71,7 @@ use xelis_daemon::core::storage::RocksStorage;
 use xelis_daemon::core::storage::SledStorage;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -251,6 +251,7 @@ async fn run_prompt<S: Storage>(prompt: ShareablePrompt, blockchain: Arc<Blockch
     command_manager.add_command(Command::new("request_peers_inventory", "Request peers inventory", CommandHandler::Async(async_handler!(request_peers_inventory::<S>))))?;
     command_manager.add_command(Command::new("snapshot_mode", "Force to be in snapshot mode (memory only)", CommandHandler::Async(async_handler!(snapshot_mode::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("inspect_contract", "Inspect a smart contract by its hash", vec![Arg::new("contract", ArgType::Hash), Arg::new("show-storage", ArgType::Bool)], CommandHandler::Async(async_handler!(inspect_contract::<S>))))?;
+    command_manager.add_command(Command::with_required_arguments("list_scheduled_executions", "List scheduled executions that ran at a topoheight and their logs", vec![Arg::new("topoheight", ArgType::Number)], CommandHandler::Async(async_handler!(list_scheduled_executions::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("show_mempool", "Show information about the mempool", vec![Arg::new("show_transactions", ArgType::Bool)], CommandHandler::Async(async_handler!(show_mempool::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("import_block", "Import a block in hexadecimal format", vec![Arg::new("hex", ArgType::String)], CommandHandler::Async(async_handler!(import_block::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("import_tx", "Import a TX in hexadecimal format", vec![Arg::new("hex", ArgType::String)], CommandHandler::Async(async_handler!(import_tx::<S>))))?;
@@ -1428,6 +1429,63 @@ async fn clear_mempool<S: Storage>(manager: &CommandManager, _: ArgumentManager)
     mempool.clear();
     info!("Mempool cleared");
 
+    Ok(())
+}
+
+async fn list_scheduled_executions<S: Storage>(manager: &CommandManager, mut arguments: ArgumentManager) -> Result<(), CommandError> {
+    let topoheight = arguments.get_value("topoheight")?.to_number()?;
+    let context = manager.get_context().lock()?;
+    let blockchain: &Arc<Blockchain<S>> = context.get()?;
+    let storage = blockchain.get_storage().read().await;
+    let (block_hash, header) = storage.get_block_header_at_topoheight(topoheight).await
+        .context("Error while retrieving block header at topoheight")?;
+
+    let mut callers = VecDeque::new();
+    for entry in storage.get_contract_scheduled_executions_at_topoheight(topoheight).await
+        .context("Error while retrieving scheduled executions")?
+    {
+        let execution = entry.context("Error while reading scheduled execution")?;
+        callers.push_back((execution.hash.as_ref().clone(), Some((execution.contract, execution.chunk_id, "topoheight"))));
+    }
+
+    // Executed transactions can schedule block-end calls. Only show the calls themselves.
+    for hash in header.get_transactions() {
+        if storage.is_tx_executed_in_block(hash, &block_hash).await
+            .context("Error while checking transaction execution")?
+        {
+            callers.push_back((hash.clone(), None));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    while let Some((hash, execution)) = callers.pop_front() {
+        if !seen.insert(hash.clone()) || !storage.has_contract_logs_for_caller(&hash).await
+            .context("Error while checking for contract logs")?
+        {
+            continue;
+        }
+
+        let logs = storage.get_contract_logs_for_caller(&hash).await
+            .context("Error while retrieving contract logs")?;
+        if let Some((contract, chunk_id, kind)) = &execution {
+            count += 1;
+            manager.message(format!("Execution {} ({}), contract {}, chunk {}", hash, kind, contract, chunk_id));
+        }
+
+        for log in logs {
+            if execution.is_some() {
+                manager.message(format!("  - {:?}", log));
+            }
+
+            // Block-end executions can themselves trigger more callbacks.
+            if let ContractLog::ScheduledExecution { hash, contract, kind: ScheduledExecutionKindLog::BlockEnd { chunk_id, .. } } = log {
+                callers.push_back((hash, Some((contract, chunk_id, "block end"))));
+            }
+        }
+    }
+
+    manager.message(format!("{} scheduled executions at topoheight {}", count, topoheight));
     Ok(())
 }
 
