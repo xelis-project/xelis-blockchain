@@ -456,7 +456,7 @@ async fn listener_registration_cost_is_paid_by_contract_balance_in_callback() {
     assert_eq!(failures, 0, "callback must be able to register again");
 
     let registration = EventCallbackRegistration::new(0, 1000, Source::ContractBalance(listener_hash.clone()));
-    let stored_size = emitter_hash.size() + 42u64.size() + listener_hash.size() + registration.size();
+    let stored_size = emitter_hash.size() + 42u64.size() + listener_hash.size() + registration.size() + 8;
     let registration_cost = COST_PER_EVENT_LISTENER + stored_size as u64 * FEE_PER_BYTE_STORED_CONTRACT;
     assert_eq!(
         chain_state.get_contract_balance(&listener_hash, &XELIS_ASSET),

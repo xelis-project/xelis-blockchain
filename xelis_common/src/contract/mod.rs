@@ -2777,7 +2777,8 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
         let stored_size = contract.size()
             + event_id.size()
             + metadata.metadata.contract_executor.size()
-            + EventCallbackRegistration::new(chunk_id, max_gas, Source::Contract(metadata.metadata.contract_executor.clone())).size();
+            + EventCallbackRegistration::new(chunk_id, max_gas, Source::Contract(metadata.metadata.contract_executor.clone())).size()
+            + 8; // Preserve the V7 charge for the former serialized max_gas field.
 
         (stored_size as u64).checked_mul(FEE_PER_BYTE_STORED_CONTRACT)
             .and_then(|cost| cost.checked_add(COST_PER_EVENT_LISTENER))

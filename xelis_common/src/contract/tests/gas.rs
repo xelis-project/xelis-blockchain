@@ -2332,8 +2332,9 @@ async fn scheduled_callback_event_listener_funding_changes() {
 
     // The contract balance pays the reserved gas and the registration cost
     let registration = EventCallbackRegistration::new(0, callback_gas, Source::ContractBalance(listener.clone()));
-    let stored_size = emitter.size() + 7u64.size() + listener.size() + registration.size();
+    let stored_size = emitter.size() + 7u64.size() + listener.size() + registration.size() + 8;
     let registration_cost = COST_PER_EVENT_LISTENER + stored_size as u64 * FEE_PER_BYTE_STORED_CONTRACT;
+    assert_eq!(registration_cost, 58_000, "preserve the original V7 registration cost");
 
     // Enough for the reserved gas only
     chain_state.set_contract_balance(&listener, &XELIS_ASSET, callback_gas);
