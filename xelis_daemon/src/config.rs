@@ -322,7 +322,7 @@ const OTHERS_NETWORK_HARD_FORKS: [HardFork; 8] = [
 const DEV_NET_HARD_FORKS: [HardFork; 1] = [
     HardFork {
         height: 0,
-        version: BlockVersion::V6,
+        version: BlockVersion::V7,
         changelog: "Initial version for devnet with all features enabled",
         version_requirement: None
     }
