@@ -4,7 +4,6 @@ mod ordered;
 #[cfg(test)]
 mod mergeset_tests;
 
-use linked_hash_table::LinkedHashSet;
 pub use mergeset::*;
 pub use ordered::*;
 
@@ -15,7 +14,7 @@ use itertools::Either;
 use log::{debug, error, trace};
 use futures::{StreamExt, TryStreamExt, future::ready, stream};
 use xelis_common::{
-    block::{BlockVersion, TopoHeight},
+    block::{BlockHeader, BlockVersion, TopoHeight},
     crypto::Hash,
     difficulty::{CumulativeDifficulty, Difficulty},
     time::TimestampMillis,
@@ -689,43 +688,77 @@ where
     }
 }
 
-/// Find the nearest base topoheight (ordered block) with main chain
-/// Instead of collecting all ancestors from all tips and try to find a common base
-/// we simply generate the full order from the tips and find the nearest ordered block with main chain
-/// As long as the block is ordered and at the expected topoheight, we update the nearest base topoheight, otherwise we stop
-/// This trick allows to be much more efficient in a really simple way
-pub async fn find_nearest_base_topoheight<P, I>(provider: &P, tips: I, base_topoheight: TopoHeight, base: &Hash) -> Result<TopoHeight, BlockchainError>
+/// The candidate's past from its common base through all its tips, including
+/// parents that have no position in the local order yet.
+#[derive(Default)]
+pub struct VerificationOrder {
+    pub(crate) ancestors: IndexSet<Hash>,
+    pub(crate) nearest_base_topoheight: TopoHeight,
+    pub(crate) expected_topoheight: TopoHeight,
+}
+
+impl VerificationOrder {
+    /// Historical chain verification and pre-V6 blocks use a fixed snapshot.
+    /// V4 and later still need the block's own past for the miner rule.
+    pub async fn new<P>(
+        provider: &P,
+        header: &BlockHeader,
+        base: &Hash,
+        topoheight: TopoHeight,
+        expected_topoheight: TopoHeight,
+    ) -> Result<Self, BlockchainError>
+    where
+        P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
+    {
+        let ancestors = if header.get_version() >= BlockVersion::V4 && !header.get_txs_hashes().is_empty() {
+            let base_topoheight = provider.get_topo_height_for_hash(base).await?;
+            generate_full_order(provider, header.get_tips().iter().cloned(), base, base_topoheight).await?
+        } else {
+            IndexSet::new()
+        };
+        Ok(Self { ancestors, nearest_base_topoheight: topoheight, expected_topoheight })
+    }
+}
+
+/// Generate the order once for reference checks and both verification heights.
+pub async fn find_verification_order<P, I>(provider: &P, tips: I, base: &Hash, base_topoheight: TopoHeight) -> Result<VerificationOrder, BlockchainError>
 where
     P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
     I: Iterator<Item = Hash> + ExactSizeIterator + Send + Sync,
 {
-    let order = generate_full_order::<_, _, LinkedHashSet<_>>(provider, tips, base, Some(base_topoheight)).await?;
+    let ancestors = generate_full_order::<_, _, IndexSet<_>>(provider, tips, base, base_topoheight).await?;
+    debug_assert_eq!(ancestors.first(), Some(base));
+    let expected_topoheight = base_topoheight + ancestors.len() as u64;
 
+    // Only the matching prefix of the local order can supply the initial state.
     let mut highest_topo = base_topoheight;
-    for hash in order.into_iter().skip(1) {
+    for hash in ancestors.iter().skip(1) {
         let expected_topo = highest_topo + 1;
-        if provider.is_block_topological_ordered(&hash).await? && provider.get_topo_height_for_hash(&hash).await? == expected_topo {
+        if provider.is_block_topological_ordered(hash).await? && provider.get_topo_height_for_hash(hash).await? == expected_topo {
             highest_topo = expected_topo;
         } else {
             break;
         }
     }
 
-    Ok(highest_topo)
+    Ok(VerificationOrder { ancestors, nearest_base_topoheight: highest_topo, expected_topoheight })
 }
 
-/// Find the expected topoheight function using the generate_full_dag_order between the given base and the tips.
-/// The block for the provided tip will be expected to be the given topoheight result.
+pub async fn find_nearest_base_topoheight<P, I>(provider: &P, tips: I, base_topoheight: TopoHeight, base: &Hash) -> Result<TopoHeight, BlockchainError>
+where
+    P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
+    I: Iterator<Item = Hash> + ExactSizeIterator + Send + Sync,
+{
+    Ok(find_verification_order(provider, tips, base, base_topoheight).await?.nearest_base_topoheight)
+}
+
+/// Find the candidate's expected topoheight after ordering all its parents.
 pub async fn find_expected_topoheight<P, I>(provider: &P, tips: I, base: &Hash, base_topoheight: TopoHeight) -> Result<TopoHeight, BlockchainError>
 where
     P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
     I: Iterator<Item = Hash> + ExactSizeIterator + Send + Sync,
 {
-    let order = generate_full_order::<_, _, LinkedHashSet<_>>(provider, tips, base, Some(base_topoheight)).await?;
-    debug_assert!(order.front() == Some(base));
-    let expected_topo = base_topoheight + order.len() as u64;
-
-    Ok(expected_topo)
+    Ok(find_verification_order(provider, tips, base, base_topoheight).await?.expected_topoheight)
 }
 
 pub async fn build_reachability<P: DifficultyProvider>(provider: &P, hash: Hash, block_version: BlockVersion) -> Result<HashSet<Hash>, BlockchainError> {

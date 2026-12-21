@@ -5,8 +5,7 @@ use xelis_common::{
 };
 use crate::core::error::BlockchainError;
 
-/// Abstracts the DAG-order and pruning lookups needed to resolve the best
-/// topoheight for a transaction reference.
+/// DAG order and pruning lookups for resolving a transaction reference.
 #[async_trait]
 pub trait ReferenceProvider: Send + Sync {
     /// Whether the given block hash has been assigned a topoheight in the DAG order.

@@ -102,7 +102,7 @@ use crate::{
     core::{
         hard_fork,
         config::BlockchainConfig,
-        blockdag,
+        blockdag::{self, VerificationOrder},
         difficulty,
         error::{BlockchainError, DiskContext},
         mempool::Mempool,
@@ -1440,10 +1440,9 @@ impl<S: Storage> Blockchain<S> {
         // Find the base height for this block
         let (base, base_height) = blockdag::find_common_base(&*storage, block.get_tips(), block.get_version()).await?;
         let base_topoheight = storage.get_topo_height_for_hash(&base).await?;
-        let nearest_base_topoheight = blockdag::find_nearest_base_topoheight(&*storage, block.get_tips().iter().cloned(), base_topoheight, &base).await?;
-        let expected_topoheight = blockdag::find_expected_topoheight(&*storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
+        let order = blockdag::find_verification_order(storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
 
-        let mut chain_state = ChainState::new(storage, &self.environments, base_topoheight, nearest_base_topoheight, expected_topoheight, block.get_version(), base_fee, base_height);
+        let mut chain_state = ChainState::new_for_block(storage, &self.environments, base_topoheight, &order, block.get_version(), base_fee, base_height);
 
         if !tx_selector.is_empty() {
             let tx_cache = TxCache::new(storage, &*mempool, self.disable_zkp_cache);
@@ -1466,7 +1465,7 @@ impl<S: Storage> Blockchain<S> {
                 let is_v6_enabled = block.get_version() >= BlockVersion::V6;
                 for hash in processed_txs.iter() {
                     let is_executed = if is_v6_enabled {
-                        blockdag::is_tx_executed_for_topoheight(&*storage, hash, nearest_base_topoheight).await?
+                        blockdag::is_tx_executed_for_topoheight(&*storage, hash, order.nearest_base_topoheight).await?
                     } else {
                         storage.is_tx_executed_in_a_block(hash).await?
                     };
@@ -1936,24 +1935,25 @@ impl<S: Storage> Blockchain<S> {
 
         // find the common base block from tips
         // We retrieve it to pass it as a param below for p2p broadcast
-        let (base, base_height, base_topoheight, nearest_base_topoheight, expected_topoheight) = if tips_count == 0 {
-            (None, 0, 0, 0, 0)
+        let (base, base_height, base_topoheight, order) = if tips_count == 0 {
+            (None, 0, 0, VerificationOrder::default())
         } else {
             debug!("Computing cumulative difficulty for block {}", block_hash);
             let (base, base_height) = blockdag::find_common_base(&*storage, block.get_tips(), version).await?;
 
-            let (base_topoheight, nearest_base_topoheight, expected_topoheight) = if is_v6_enabled {
+            let (base_topoheight, order) = if is_v6_enabled {
                 let base_topoheight = storage.get_topo_height_for_hash(&base).await?;
-                let nearest_base_topoheight = blockdag::find_nearest_base_topoheight(&*storage, block.get_tips().iter().cloned(), base_topoheight, &base).await?;
-                let expected_topoheight = blockdag::find_expected_topoheight(&*storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
-                (base_topoheight, nearest_base_topoheight, expected_topoheight)
+                let order = blockdag::find_verification_order(&*storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
+                (base_topoheight, order)
             } else {
-                (stable_topoheight, current_topoheight, current_topoheight)
+                let order = VerificationOrder::new(&*storage, &block, &base, current_topoheight, current_topoheight).await?;
+                (stable_topoheight, order)
             };
 
-            (Some(base), base_height, base_topoheight, nearest_base_topoheight, expected_topoheight)
+            (Some(base), base_height, base_topoheight, order)
         };
 
+        let nearest_base_topoheight = order.nearest_base_topoheight;
         debug!("base height: {}, base topoheight: {}, nearest base topoheight: {}", base_height, base_topoheight, nearest_base_topoheight);
 
         // Transaction verification
@@ -2141,12 +2141,12 @@ impl<S: Storage> Blockchain<S> {
                     // it will be multi-threaded by N threads
                     stream::iter(batches.map(Ok))
                         .try_for_each_concurrent(self.txs_verification_threads_count, async |txs| {
-                            let mut chain_state = ChainState::new(storage, environments, base_topoheight, nearest_base_topoheight, expected_topoheight, version, base_fee, base_height);
+                            let mut chain_state = ChainState::new_for_block(storage, environments, base_topoheight, &order, version, base_fee, base_height);
                             Transaction::verify_batch(txs.map(|(hash, tx)| (tx, hash.as_ref())), &mut chain_state, cache).await
                         }).await
                 } else {
                     // Verify all valid transactions in one batch
-                    let mut chain_state = ChainState::new(&*storage, &self.environments, base_topoheight, nearest_base_topoheight, expected_topoheight, version, base_fee, base_height);
+                    let mut chain_state = ChainState::new_for_block(&*storage, &self.environments, base_topoheight, &order, version, base_fee, base_height);
                     let iter = txs_grouped.values()
                         .flatten()
                         .map(|(hash, tx)| (tx, hash.as_ref()));

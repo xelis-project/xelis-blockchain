@@ -59,11 +59,6 @@ impl<'a, S: Storage> ReferenceProvider for MempoolProvider<'a, S> {
 #[async_trait]
 impl<'a, S: Storage> TxVerificationProvider for MempoolProvider<'a, S> {
     #[inline(always)]
-    async fn has_block_with_hash(&self, hash: &Hash) -> Result<bool, BlockchainError> {
-        self.storage.has_block_with_hash(hash).await
-    }
-
-    #[inline(always)]
     async fn get_height_for_block_hash(&self, hash: &Hash) -> Result<u64, BlockchainError> {
         self.storage.get_height_for_block_hash(hash).await
     }

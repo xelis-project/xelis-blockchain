@@ -54,7 +54,7 @@ use xelis_daemon::core::{
         BroadcastOption,
         PreVerifyBlock,
     },
-    blockdag,
+    blockdag::{self, VerificationOrder},
     config::StorageBackend,
     hard_fork::{
         get_block_time_target_for_version,
@@ -511,10 +511,12 @@ async fn verify_chain<S: Storage>(manager: &CommandManager, mut args: ArgumentMa
             let (required_base_fee, _) = blockchain.get_required_base_fee(&*storage, header.get_tips().iter()).await
                 .context("Error while calculating required base fee")?;
 
-            let base_height = blockdag::find_common_base_height(&*storage, header.get_tips(), header.get_version()).await
+            let (base, base_height) = blockdag::find_common_base(&*storage, header.get_tips(), header.get_version()).await
                 .context("Error while finding common base for tx verification")?;
 
-            let mut state = ChainState::new(&*storage, blockchain.get_contract_environments(), 0, topo.saturating_sub(1), topo, header.get_version(), required_base_fee, base_height);
+            let order = VerificationOrder::new(&*storage, &header, &base, topo.saturating_sub(1), topo).await
+                .context("Error while retrieving block ancestors")?;
+            let mut state = ChainState::new_for_block(&*storage, blockchain.get_contract_environments(), 0, &order, header.get_version(), required_base_fee, base_height);
             Transaction::verify_batch(txs.iter().map(|(tx, hash)| (tx, *hash)), &mut state, &NoZKPCache::default()).await
                 .context("Error while verifying txs")?;
 

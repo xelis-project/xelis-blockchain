@@ -8,6 +8,7 @@ use std::{
     collections::{hash_map::Entry, HashMap}
 };
 use async_trait::async_trait;
+use indexmap::IndexSet;
 use log::{debug, trace};
 use xelis_common::{
     account::{
@@ -37,6 +38,7 @@ use xelis_common::{
 use silex_environment::Environment;
 use xelis_vm::Module;
 use crate::core::{
+    blockdag::VerificationOrder,
     error::BlockchainError,
     blockchain::ContractEnvironments,
 };
@@ -125,6 +127,9 @@ pub struct ChainState<'s, 'b, P: ChainStateProvider> {
     topoheight: TopoHeight,
     // Expected topoheight of the block being verified
     expected_topoheight: TopoHeight,
+    // Block verification shares the same ancestry across all sender batches.
+    // The mempool and state application use the current ordered snapshot.
+    block_ancestors: Option<&'s IndexSet<Hash>>,
     tx_base_fee: u64,
     // All contracts updated
     contracts: HashMap<Cow<'b, Hash>, Option<(VersionedState, Option<Cow<'b, ContractModule>>)>>,
@@ -146,6 +151,7 @@ impl<'s, 'b, P: ChainStateProvider> Clone for ChainState<'s, 'b, P> {
             stable_topoheight: self.stable_topoheight,
             topoheight: self.topoheight,
             expected_topoheight: self.expected_topoheight,
+            block_ancestors: self.block_ancestors,
             tx_base_fee: self.tx_base_fee,
             contracts: self.contracts.clone(),
             block_version: self.block_version,
@@ -156,6 +162,23 @@ impl<'s, 'b, P: ChainStateProvider> Clone for ChainState<'s, 'b, P> {
 }
 
 impl<'s, 'b, P: ChainStateProvider> ChainState<'s, 'b, P> {
+    /// Verify a block or mining template against its own tips.
+    pub fn new_for_block(
+        provider: &'s P,
+        environments: &'s ContractEnvironments,
+        stable_topoheight: TopoHeight,
+        order: &'s VerificationOrder,
+        block_version: BlockVersion,
+        tx_base_fee: u64,
+        base_height: u64,
+    ) -> Self {
+        let mut state = Self::new(provider, environments, stable_topoheight, order.nearest_base_topoheight,
+            order.expected_topoheight, block_version, tx_base_fee, base_height);
+        state.block_ancestors = Some(&order.ancestors);
+        state
+    }
+
+    /// Create a state for the current ordered snapshot.
     pub fn new(
         provider: &'s P,
         environments: &'s ContractEnvironments,
@@ -174,6 +197,7 @@ impl<'s, 'b, P: ChainStateProvider> ChainState<'s, 'b, P> {
             stable_topoheight,
             topoheight,
             expected_topoheight,
+            block_ancestors: None,
             tx_base_fee,
             contracts: HashMap::new(),
             block_version,
@@ -333,7 +357,7 @@ impl<'s, 'b, P: ChainStateProvider> BlockchainVerificationState<'b, BlockchainEr
         &'c mut self,
         tx: &Transaction,
     ) -> Result<(), BlockchainError> {
-        super::pre_verify_tx(self.provider, tx, self.base_height, self.topoheight, self.expected_topoheight, self.block_version).await
+        super::pre_verify_tx(self.provider, tx, self.base_height, self.topoheight, self.expected_topoheight, self.block_version, self.block_ancestors).await
     }
 
     /// Get the balance ciphertext for a receiver account

@@ -1,6 +1,9 @@
 mod chain_state;
 mod fee;
 
+#[cfg(test)]
+mod tests;
+
 pub use chain_state::{
     ChainState,
     ApplicableChainState,
@@ -11,6 +14,7 @@ pub use chain_state::{
     BalanceSelectorProvider,
 };
 
+use indexmap::IndexSet;
 use log::{trace, debug};
 use xelis_common::{
     account::VersionedBalance,
@@ -118,9 +122,16 @@ async fn is_referencing_previous_output<S: TxVerificationProvider>(storage: &S, 
     Ok(false)
 }
 
-// Verify a transaction before adding it to mempool/chain state
-// This is the dynamic part that may vary based on the DAG order
-pub(super) async fn pre_verify_tx<S: TxVerificationProvider>(storage: &S, tx: &Transaction, base_height: u64, topoheight: TopoHeight, expected_topoheight: TopoHeight, block_version: BlockVersion) -> Result<(), BlockchainError> {
+// Verify the dynamic rules for the given block or mempool snapshot.
+pub(super) async fn pre_verify_tx<S: TxVerificationProvider>(
+    storage: &S,
+    tx: &Transaction,
+    base_height: u64,
+    topoheight: TopoHeight,
+    expected_topoheight: TopoHeight,
+    block_version: BlockVersion,
+    block_ancestors: Option<&IndexSet<Hash>>,
+) -> Result<(), BlockchainError> {
     debug!("Pre-verify TX at topoheight {}", topoheight);
     if !hard_fork::is_tx_version_allowed_in_block_version(tx.get_version(), block_version) {
         debug!("Invalid version {} in block {}", tx.get_version(), block_version);
@@ -142,54 +153,44 @@ pub(super) async fn pre_verify_tx<S: TxVerificationProvider>(storage: &S, tx: &T
     }
 
     if block_version >= BlockVersion::V4 {
-        let reference = tx.get_reference();
-        if storage.has_block_with_hash(&reference.hash).await? {
+        // A node can store unrelated blocks. Only the candidate's parents and
+        // their ancestors can make this reference subject to the miner rule.
+        // Without a candidate (mempool), use the current ordered snapshot.
+        let in_past = match block_ancestors {
+            Some(ancestors) => ancestors.contains(&reference.hash),
+            None => storage.is_block_topological_ordered(&reference.hash).await?
+                && storage.get_topo_height_for_hash(&reference.hash).await? <= topoheight,
+        };
+        if in_past {
             let block_height = storage.get_height_for_block_hash(&reference.hash).await?;
             if base_height < block_height
-                && !is_referencing_previous_output(storage, tx, &reference, topoheight).await?
+                && !is_referencing_previous_output(storage, tx, reference, topoheight).await?
                 && is_miner_until_base_height(storage, tx.get_source(), base_height, &reference.hash).await?
             {
-                // We are in the unstable height, we must ensure that we are not referencing an unstable block
                 debug!("Invalid reference: block height {} is higher than stable height {}", block_height, base_height);
                 return Err(BlockchainError::InvalidReferenceBlockHeight(block_height, base_height));
             }
-        } else {
-            // if we don't have the requested block, thats fine because that means its not in our current unstable height
-            // We only prune blocks below stable height
-            debug!("block reference hash {} not found for transaction", reference.hash);
         }
     }
 
     Ok(())
 }
 
+// Historical proofs can reference an exact ordered balance beyond the common
+// prefix of the candidate's parents. The prefix still bounds the output search.
 async fn select_best_topoheight_for_reference<P: ReferenceProvider>(storage: &P, reference: &Reference, current_topoheight: TopoHeight) -> Result<TopoHeight, BlockchainError> {
     let pruned_topoheight = storage.get_pruned_topoheight().await?;
-
-    let reference_block_topo = if storage.is_block_topological_ordered(&reference.hash).await? {
+    if storage.is_block_topological_ordered(&reference.hash).await? {
         let topo = storage.get_topo_height_for_hash(&reference.hash).await?;
         if topo == reference.topoheight {
-            trace!("reference topoheight {} is equal to block topoheight {}", reference.topoheight, topo);
-            topo
-        } else if reference.topoheight < current_topoheight {
-            trace!("reference topoheight {} is lower than current topoheight {}, using current topoheight", reference.topoheight, current_topoheight);
-            reference.topoheight
-        } else {
-            trace!("reference topoheight {} is higher than current topoheight {}, using current topoheight", reference.topoheight, current_topoheight);
-            current_topoheight
+            trace!("Reference {} matches the ordered block at topoheight {}", reference.hash, topo);
+            return Ok(topo)
         }
-    } else if pruned_topoheight.filter(|v| *v > reference.topoheight).is_some() {
-        trace!("reference topoheight {} is below pruned point, using the reference topoheight", reference.topoheight);
-        reference.topoheight
-    } else if reference.topoheight < current_topoheight {
-        trace!("reference topoheight {} is below current topoheight {}, using reference topoheight", reference.topoheight, current_topoheight);
-        reference.topoheight
-    } else {
-        trace!("using current topoheight {} as reference", current_topoheight);
-        current_topoheight
-    };
+    } else if pruned_topoheight.is_some_and(|pruned| reference.topoheight < pruned) {
+        return Ok(reference.topoheight)
+    }
 
-    Ok(reference_block_topo)
+    Ok(reference.topoheight.min(current_topoheight))
 }
 
 // Create a sender echange
@@ -224,52 +225,29 @@ pub (super) async fn search_versioned_balance_for_reference<S: ReferenceProvider
     // We sent another TX C at topo 1004
     // We must use the output balance if available
 
-    // Retrieve the block topoheight based on reference hash
     let reference_block_topo = select_best_topoheight_for_reference(storage, reference, current_topoheight).await?;
-
-    let mut use_output_balance = false;
-    let version;
-    // We must verify the last "output" balance for the asset
-    // Search the last output balance
     let min_topo = reference.topoheight
         .min(reference_block_topo)
         .min(current_topoheight);
 
     debug!("Search output balance in range {} to {}", min_topo, current_topoheight);
     let last_output = storage.get_output_balance_in_range(key, asset, min_topo, current_topoheight).await?;
-    debug!("output balance found: {}", last_output.is_some());
-
-    // We have a output balance
-    if let Some((topo, v)) = last_output {
-        trace!("Found output balance at topoheight {}", topo);
-        // Verify if the output balance topo is higher than our reference
+    let mut use_output_balance = false;
+    let version = if let Some((topo, v)) = last_output {
         if reference.topoheight < topo || reference_block_topo < topo {
-            debug!("Scenario C");
-            // We must use the output balance if possible because this TX may be built after a previous TX at same reference
-            // see Scenario C
+            // A more recent spend takes precedence over the referenced balance.
             use_output_balance = true;
-            version = Some(v);
+            Some(v)
         } else if topo < reference.topoheight || topo < reference_block_topo {
-            trace!("Reference is above last output balance");
-            debug!("Scenario B: topo {} < reference {} or reference block topo {}", topo, reference.topoheight, reference_block_topo);
-
-            version = storage.get_balance_at_maximum_topoheight(key, asset, topo.max(reference_block_topo)).await?
-                .map(|(topo, v)| {
-                    trace!("Found balance at topoheight {}", topo);
-                    v
-                });
+            storage.get_balance_at_maximum_topoheight(key, asset, topo.max(reference_block_topo)).await?
+                .map(|(_, v)| v)
         } else {
-            debug!("Scenario A (bis)");
-            version = Some(v);
+            Some(v)
         }
     } else {
-        trace!("No output balance found (Scenario B), looking with topo {}", reference_block_topo);
-        version = storage.get_balance_at_maximum_topoheight(key, asset, reference_block_topo).await?
-            .map(|(topo, v)| {
-                trace!("Found balance at topoheight {}", topo);
-                v
-            });
-    }
+        storage.get_balance_at_maximum_topoheight(key, asset, reference_block_topo).await?
+            .map(|(_, v)| v)
+    };
 
     let (new_version, version) = if let Some(version) = version {
         trace!("Balance: {}", version);

@@ -38,11 +38,6 @@ impl<S: Storage> ReferenceProvider for S {
 #[async_trait]
 impl<S: Storage> TxVerificationProvider for S {
     #[inline(always)]
-    async fn has_block_with_hash(&self, hash: &Hash) -> Result<bool, BlockchainError> {
-        self.has_block_with_hash(hash).await
-    }
-
-    #[inline(always)]
     async fn get_height_for_block_hash(&self, hash: &Hash) -> Result<u64, BlockchainError> {
         self.get_height_for_block_hash(hash).await
     }
