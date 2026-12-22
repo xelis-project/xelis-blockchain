@@ -250,15 +250,21 @@ impl<'a> FinalizedChainState<'a> {
         for (key, assets) in self.contract_manager.tracker.aggregated_transfers.iter() {
             for (asset, amount) in assets {
                 trace!("Transfering {} {} to {} at topoheight {}", amount, asset, key.as_address(storage.is_mainnet()), self.topoheight);
-                let receiver_balance = match self.receiver_balances.entry(Cow::Borrowed(&key)).or_insert_with(HashMap::new).entry(Cow::Borrowed(asset)) {
+                let version = match self.receiver_balances.entry(Cow::Borrowed(key)).or_default().entry(Cow::Borrowed(asset)) {
                     Entry::Occupied(o) => o.into_mut(),
                     Entry::Vacant(e) => {
-                        let (version, _) = storage.get_new_versioned_balance(&key, &asset, self.topoheight).await?;
+                        let (version, _) = storage.get_new_versioned_balance(key, asset, self.topoheight).await?;
                         e.insert(version)
                     }
-                }.get_mut_balance().computable()?;
+                };
 
-                *receiver_balance += *amount;
+                // Preserve the post-spend balance for queued transactions before the first input.
+                if version.get_balance_type() == BalanceType::Output {
+                    version.set_output_balance(Some(version.get_balance().clone()));
+                    version.set_balance_type(BalanceType::Both);
+                }
+
+                version.add_plaintext_to_balance(*amount)?;
             }
         }
 

@@ -1,16 +1,18 @@
 use std::{iter, sync::Arc};
 use indexmap::IndexSet;
+use log::Level;
 use xelis_common::{
     account::{BalanceType, VersionedBalance, VersionedNonce},
-    block::{BlockHeader, BlockVersion, EXTRA_NONCE_SIZE},
+    block::{Block, BlockHeader, BlockVersion, EXTRA_NONCE_SIZE},
     config::{COIN_VALUE, FEE_PER_KB, XELIS_ASSET},
     crypto::{Hash, Hashable, PublicKey},
     difficulty::Difficulty,
     immutable::Immutable,
     network::Network,
     transaction::{
-        mock::{create_transfer_tx_for_account, TrackedAccount},
-        verify::{BlockchainVerificationState, NoZKPCache},
+        builder::{FeeBuilder, TransactionBuilder, TransactionTypeBuilder, TransferBuilder},
+        mock::{create_transfer_tx_for_account, TrackedAccount, TrackedAccountState},
+        verify::{BlockchainContractState, BlockchainVerificationState, NoZKPCache},
         Reference, Transaction, TxVersion,
     },
     varuint::VarUint,
@@ -21,15 +23,11 @@ use crate::core::{
     error::BlockchainError,
     storage::{BalanceProvider, BlockProvider, DagOrderProvider, MemoryStorage, NonceProvider},
 };
-use super::{ChainState, MempoolProvider, search_versioned_balance_for_reference};
+use super::{ApplicableChainState, ChainState, MempoolProvider, search_versioned_balance_for_reference};
 
 async fn add_header(storage: &mut MemoryStorage, hash: &Hash, height: u64, tips: &[Hash], miner: &PublicKey) {
-    add_header_with_version(storage, hash, height, tips, miner, BlockVersion::V7).await;
-}
-
-async fn add_header_with_version(storage: &mut MemoryStorage, hash: &Hash, height: u64, tips: &[Hash], miner: &PublicKey, version: BlockVersion) {
     let header = BlockHeader::new(
-        version, height, height, tips.iter().cloned().collect::<IndexSet<_>>(),
+        BlockVersion::V7, height, height, tips.iter().cloned().collect::<IndexSet<_>>(),
         [0; EXTRA_NONCE_SIZE], miner.clone(), IndexSet::new(),
     );
     storage.save_block(
@@ -87,6 +85,69 @@ async fn block_verification_ignores_unrelated_references_even_if_locally_ordered
             result.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn same_block_contract_credit_preserves_queued_transfer() {
+    let environments = ContractEnvironments::new();
+    let mut storage = MemoryStorage::new(Network::Devnet, 1);
+    let mut sender = TrackedAccount::new();
+    let key = sender.get_public_key();
+    let receiver = TrackedAccount::new();
+    let asset = Hash::new([1; 32]);
+
+    // The first balance is newer than the reference, so the sender uses a fresh
+    // version. Only XELIS receives a fee refund, leaving the token output-only.
+    storage.set_last_nonce_to(&key, 1, &VersionedNonce::new(0, None)).await.unwrap();
+    for id in [&XELIS_ASSET, &asset] {
+        sender.set_balance(id.clone(), 100 * COIN_VALUE);
+        let balance = VersionedBalance::new(sender.balances[id].ciphertext.clone(), None);
+        storage.set_last_balance_to(&key, id, 1, &balance).await.unwrap();
+    }
+
+    let mut wallet = TrackedAccountState {
+        balances: sender.balances,
+        nonce: sender.nonce,
+        reference: Reference { hash: Hash::zero(), topoheight: 0 },
+    };
+    let builder = TransactionBuilder::new(
+        TxVersion::V3, key.clone(), None,
+        TransactionTypeBuilder::Transfers(vec![TransferBuilder {
+            amount: COIN_VALUE, destination: receiver.address(), asset: asset.clone(),
+            extra_data: None, encrypt_extra_data: true,
+        }]), FeeBuilder::default(),
+    );
+    let first = Arc::new(builder.clone().build(&mut wallet, &sender.keypair).unwrap());
+    let output = wallet.balances[&asset].ciphertext.clone();
+    let queued = Arc::new(builder.build(&mut wallet, &sender.keypair).unwrap());
+
+    let first_hash = first.hash();
+    let header = BlockHeader::new(
+        BlockVersion::V7, 2, 2, IndexSet::new(), [0; EXTRA_NONCE_SIZE],
+        receiver.get_public_key(), IndexSet::from([first_hash.clone()]),
+    );
+    let block = Block::new(header, vec![first.clone()]);
+    let block_hash = block.hash();
+    let mut state = ApplicableChainState::new(
+        &storage, &environments, 0, 2, BlockVersion::V7, &block_hash, &block,
+        false, FEE_PER_KB, 0, Level::Info,
+    );
+    first.verify(&first_hash, &mut state, &NoZKPCache::default()).await.unwrap();
+    let contract = Hash::new([2; 32]);
+    for id in [&asset, &XELIS_ASSET] {
+        state.get_contract_tracker_mut().track_transfer(block_hash.clone(), &contract, &key, id, 1).unwrap();
+    }
+    state.finalize(0, 0).await.unwrap().apply_changes(&mut storage).await.unwrap();
+
+    let mut next = ChainState::new(&storage, &environments, 0, 2, 3, BlockVersion::V7, FEE_PER_KB, 0);
+    queued.verify(&queued.hash(), &mut next, &NoZKPCache::default()).await.unwrap();
+
+    let saved = storage.get_balance_at_exact_topoheight(&key, &asset, 2).await.unwrap();
+    assert_eq!(saved.get_balance_type(), BalanceType::Both);
+    let mut credited = output.clone();
+    *credited.computable().unwrap() += 1u64;
+    assert_eq!(saved.get_balance(), &credited);
+    assert_eq!(saved.take_output_balance(), Some(output));
 }
 
 #[tokio::test]
