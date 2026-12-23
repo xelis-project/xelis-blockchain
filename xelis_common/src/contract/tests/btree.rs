@@ -302,6 +302,32 @@ async fn test_btree_different_namespaces() {
 
 }
 
+#[tokio::test]
+async fn empty_key_is_only_valid_as_a_seek_bound() {
+    let code = r#"
+        entry insert_empty() {
+            let store = BTreeStore::new(b"ns");
+            store.insert(b"", 1u64);
+            return 0
+        }
+
+        entry seek_first() {
+            let store = BTreeStore::new(b"ns");
+            store.insert(b"b", 2u64);
+            store.insert(b"a", 1u64);
+            let (_, first) = store.seek(b"", BTreeSeekBias::GreaterOrEqual, true);
+            assert(first.unwrap().key == b"a");
+            return 0
+        }
+    "#;
+    let mut state = MockChainState::with(BlockVersion::V6);
+    let contract = create_contract(&mut state, code, ContractVersion::V1).unwrap();
+    let insert = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![]).await.unwrap();
+    assert!(matches!(&insert.exit_value, ExitValue::Error(ExitError::RuntimeError(msg)) if msg == "key cannot be empty"), "{:?}", insert);
+    let seek = invoke_contract(&mut state, &contract, InvokeContract::Entry(1), vec![]).await.unwrap();
+    assert!(seek.is_success(), "{:?}", seek);
+}
+
 /// Test BTree cursor operations (seek)
 #[tokio::test]
 async fn test_btree_cursor_seek() {

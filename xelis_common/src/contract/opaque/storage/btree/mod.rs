@@ -492,7 +492,7 @@ pub async fn btree_store_insert<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     let value = export_contract_value(params.remove(1), heap)?;
     ensure_value_constraints(&value)?;
 
-    let key = read_seek_key_bytes(heap.export(params.remove(0))?)?;
+    let key = read_key_bytes(heap.export(params.remove(0))?)?;
 
     with_store_ctx(instance, metadata, context, |_store, ctx: &mut TreeContext<'_, 'ty, P>, _contract, _heap| Box::pin(async move {
         insert_key(ctx, key, value).await?;
@@ -532,7 +532,7 @@ pub async fn btree_store_seek<'a, 'ty, 'r, P: ContractProvider<'ty>>(
     let ascending = params.remove(2)
         .as_bool(heap)?;
     let bias = read_bias(&heap.export(params.remove(1))?)?;
-    let key = read_key_bytes(heap.export(params.remove(0))?)?;
+    let key = read_seek_key_bytes(heap.export(params.remove(0))?)?;
 
     with_store_ctx(instance, metadata, context, |store, ctx: &mut TreeContext<'_, 'ty, P>, contract, heap| Box::pin(async move {
         let node = seek_node(ctx, &key, bias).await?;
