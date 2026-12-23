@@ -589,6 +589,22 @@ impl Transaction {
         }
     }
 
+    // Check the nonce of the transaction against the current state
+    async fn check_nonce<'a, E, B: BlockchainVerificationState<'a, E>>(
+        &'a self,
+        tx_hash: &'a Hash,
+        state: &mut B,
+    ) -> Result<(), VerificationStateError<E>> {
+        let account_nonce = state.get_account_nonce(&self.source).await
+            .map_err(VerificationStateError::State)?;
+
+        if account_nonce != self.nonce {
+            return Err(VerificationError::InvalidNonce(tx_hash.clone(), self.nonce, account_nonce).into());
+        }
+
+        Ok(())
+    }
+
     // Verify the dynamic parts of the transaction, that are linked to the state of the blockchain
     // This includes:
     // - Verify the source commitments proofs based on the current balance
@@ -615,12 +631,7 @@ impl Transaction {
             .map_err(VerificationStateError::State)?;
 
         // First, check the nonce
-        let account_nonce = state.get_account_nonce(&self.source).await
-            .map_err(VerificationStateError::State)?;
-
-        if account_nonce != self.nonce {
-            return Err(VerificationError::InvalidNonce(tx_hash.clone(), self.nonce, account_nonce).into());
-        }
+        self.check_nonce(tx_hash, state).await?;
 
         // Nonce is valid, update it for next transactions if any
         let next_nonce = self.nonce.checked_add(1)
@@ -1382,6 +1393,8 @@ impl Transaction {
         state: &mut B
     ) -> Result<(), VerificationStateError<E>> {
         trace!("apply with partial verify");
+        self.check_nonce(tx_hash, state).await?;
+
         self.verify_multisig(state).await?;
         let mut sigma_batch_collector = BatchCollector::default();
 
