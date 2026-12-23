@@ -162,6 +162,8 @@ impl BlockProvider for SledStorage {
 
         // Delete P
         Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.difficulty_covariance, hash.as_bytes())?;
+        Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.block_size_ema, hash.as_bytes())?;
+        Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.mergeset, hash.as_bytes())?;
 
         self.remove_block_hash_at_height(&hash, header.get_height()).await?;
 

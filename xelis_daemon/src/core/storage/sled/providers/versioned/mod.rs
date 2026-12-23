@@ -157,10 +157,11 @@ impl SledStorage {
                 }
             }
         } else {
-            for el in Self::iter_keys::<TopoHeight>(cloned.as_ref(), tree_versioned) {
-                let topo = el?;
-                if topo < topoheight {
-                    Self::remove_from_disk_without_reading(snapshot.as_mut(), tree_versioned, &topo.to_be_bytes())?;
+            for el in Self::iter_raw(cloned.as_ref(), tree_versioned) {
+                let (key, _) = el?;
+                // Only the prefix is the topoheight. Deletion needs the entire key.
+                if TopoHeight::from_bytes_non_strict(&key)? < topoheight {
+                    Self::remove_from_disk_without_reading(snapshot.as_mut(), tree_versioned, &key)?;
                 }
             }
         }

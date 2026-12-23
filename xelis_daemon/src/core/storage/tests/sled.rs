@@ -1,6 +1,11 @@
 use anyhow::Result;
 use tempfile::TempDir;
-use xelis_common::network::Network;
+use std::sync::Arc;
+use xelis_common::{
+    account::VersionedNonce,
+    difficulty::Difficulty,
+    network::Network,
+};
 use super::{
     common::*,
     super::*,
@@ -16,6 +21,66 @@ fn new_sled_storage(network: Network, path: &str) -> Result<SledStorage> {
         config.internal_db_mode,
         1
     )?)
+}
+
+#[tokio::test]
+async fn test_sled_prune_full_versioned_keys() -> Result<()> {
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let mut storage = new_sled_storage(Network::Devnet, temp_dir.path().join("db-").to_str().unwrap())?;
+    let keys = [
+        TestData::new()?.public_key_pair.get_public_key().compress(),
+        TestData::new()?.public_key_pair.get_public_key().compress(),
+    ];
+    for key in &keys {
+        for topo in 1..=3 {
+            storage.set_last_nonce_to(key, topo, &VersionedNonce::new(topo, None)).await?;
+        }
+    }
+
+    storage.delete_versioned_nonces_below_topoheight(2, false).await?;
+    for key in &keys {
+        assert!(!storage.has_nonce_at_exact_topoheight(key, 1).await?);
+        assert!(storage.has_nonce_at_exact_topoheight(key, 2).await?);
+    }
+
+    storage.start_snapshot().await?;
+    storage.set_last_nonce_to(&keys[0], 1, &VersionedNonce::new(1, None)).await?;
+    storage.set_last_nonce_to(&keys[0], 3, &VersionedNonce::new(3, None)).await?;
+    storage.delete_versioned_nonces_below_topoheight(3, false).await?;
+    storage.end_snapshot(true).await?;
+    for key in &keys {
+        assert!(!storage.has_nonce_at_exact_topoheight(key, 1).await?);
+        assert!(!storage.has_nonce_at_exact_topoheight(key, 2).await?);
+        assert!(storage.has_nonce_at_exact_topoheight(key, 3).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sled_delete_block_metadata() -> Result<()> {
+    let data = TestData::new()?;
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let mut storage = new_sled_storage(data.network, temp_dir.path().join("db-").to_str().unwrap())?;
+    let hash = data.block_hash;
+    storage.save_block(
+        Arc::new(data.block_header), &[], MergeSet::default(), Difficulty::zero(),
+        0u64.into(), 0u32.into(), 42, Immutable::Owned(hash.clone())
+    ).await?;
+    assert_eq!(storage.get_block_size_ema(&hash).await?, 42);
+    storage.get_mergeset(&hash).await?;
+
+    storage.start_snapshot().await?;
+    storage.delete_block_by_hash(&hash).await?;
+    assert!(!storage.contains_data(&storage.block_size_ema, hash.as_bytes())?);
+    assert!(!storage.contains_data(&storage.mergeset, hash.as_bytes())?);
+    storage.end_snapshot(false).await?;
+    assert_eq!(storage.get_block_size_ema(&hash).await?, 42);
+    storage.get_mergeset(&hash).await?;
+
+    storage.delete_block_by_hash(&hash).await?;
+    assert!(!storage.block_size_ema.contains_key(hash.as_bytes())?);
+    assert!(!storage.mergeset.contains_key(hash.as_bytes())?);
+    Ok(())
 }
 
 #[tokio::test]
