@@ -2516,6 +2516,12 @@ impl<S: Storage> Blockchain<S> {
                             debug!("Executing tx {} in block {} with nonce {}", tx_hash, hash, tx.get_nonce());
                             if let Err(e) = tx.apply_with_partial_verify(tx_hash, &mut chain_state).await {
                                 error!("Error while executing TX {} with current DAG org: {}", tx_hash, e);
+                                // Authorization failed before any spend. A later authorized TX
+                                // in DAG order can still use this nonce.
+                                if block.get_version() >= BlockVersion::V7 {
+                                    nonce_checker.undo_nonce(tx.get_source(), tx.get_nonce());
+                                }
+
                                 // TX may be orphaned if not added again in good order in next blocks
                                 orphaned_transactions.insert(tx_hash.clone());
                                 continue;
