@@ -687,7 +687,7 @@ async fn get_info<S: Storage>(context: &Context<'_, '_>) -> Result<GetInfoResult
         let emitted_supply = storage.get_emitted_supply_at_topo_height(topoheight).await
             .context("Error while retrieving supply at topo height")?;
         let circulating_supply = storage.get_circulating_supply_for_asset_at_maximum_topoheight(&XELIS_ASSET, topoheight).await
-            .context("Error while retrieving burned supply at topoheight")?
+            .context("Error while retrieving circulating supply at topoheight")?
             .map(|(_, v)| v.take())
             .unwrap_or(0);
         let pruned_topoheight = storage.get_pruned_topoheight().await.context("Error while retrieving pruned topoheight")?;
@@ -712,7 +712,8 @@ async fn get_info<S: Storage>(context: &Context<'_, '_>) -> Result<GetInfoResult
         pruned_topoheight,
         top_block_hash,
         circulating_supply,
-        burned_supply: emitted_supply - circulating_supply,
+        burned_supply: emitted_supply.checked_sub(circulating_supply)
+            .context("Circulating supply exceeds emitted supply")?,
         emitted_supply,
         maximum_supply: MAXIMUM_SUPPLY,
         difficulty,
@@ -2464,6 +2465,10 @@ async fn get_p2p_block_propagation<S: Storage>(context: &Context<'_, '_>, params
 
     let hash = params.hash.into_owned();
     for peer in p2p.get_peer_list().get_cloned_peers().await {
+        if !peer.shareable() {
+            continue;
+        }
+
         let entry = {
             let blocks_propagation = peer.get_blocks_propagation().read().await;
             blocks_propagation.peek(&hash).copied()
