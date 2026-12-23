@@ -24,13 +24,13 @@ use tokio::{
         mpsc,
         Mutex
     },
-    task::JoinHandle,
     time::Instant
 };
 #[cfg(feature = "api_stats")]
 use tokio::{
     io::AsyncWriteExt,
-    net::TcpListener
+    net::TcpListener,
+    time::sleep
 };
 use tokio_tungstenite::{
     connect_async,
@@ -211,19 +211,8 @@ async fn main() -> Result<()> {
     // start communication task
     let task = spawn_task("communication", communication_task(config.daemon_address, sender.clone(), block_receiver, address, config.worker));
     
-    let stats_task: Option<JoinHandle<Result<()>>>;
     #[cfg(feature = "api_stats")]
-    {
-        // start stats task
-        stats_task = match config.api_bind_address {
-            Some(addr) => Some(spawn_task("broadcast", broadcast_stats_task(addr))),
-            None => None,
-        };
-    }
-    #[cfg(not(feature = "api_stats"))]
-    {
-        stats_task = None;
-    }
+    let stats_task = config.api_bind_address.map(|addr| spawn_task("broadcast", broadcast_stats_task(addr)));
 
     if let Err(e) = run_prompt(prompt).await {
         error!("Error on running prompt: {}", e);
@@ -238,6 +227,7 @@ async fn main() -> Result<()> {
     task.abort();
 
     // stop the stats broadcast task
+    #[cfg(feature = "api_stats")]
     if let Some(stats_handle) = stats_task {
         stats_handle.abort()
     }
@@ -258,44 +248,57 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-// This Tokio task will runs indefinitely until the user stops the miner himself.
-// It maintains a http listener and sends stats on connection in json.
 #[cfg(feature = "api_stats")]
-async fn broadcast_stats_task(broadcast_address: String) -> Result<()> {
-    info!("Starting broadcast task");
+async fn broadcast_stats_task(broadcast_address: String) {
+    let listener = loop {
+        match TcpListener::bind(&broadcast_address).await {
+            Ok(listener) => break listener,
+            Err(e) => {
+                warn!("Failed to bind miner stats API at {broadcast_address}: {e}");
+                sleep(Duration::from_secs(5)).await;
+            }
+        }
+    };
+
+    info!("Miner stats API listening at {broadcast_address}");
     loop {
-        // Start TCP listener
-        let listener = TcpListener::bind(broadcast_address).await?;
-        loop {
-            let (mut socket, _) = listener.accept().await?;
+        let (mut socket, _) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(e) => {
+                warn!("Failed to accept miner stats connection: {e}");
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
 
-            let blocks_found = BLOCKS_FOUND.load(Ordering::SeqCst);
-            let blocks_rejected = BLOCKS_REJECTED.load(Ordering::SeqCst);
-            let hashrate = HASHRATE.load(Ordering::SeqCst);
+        let blocks_found = BLOCKS_FOUND.load(Ordering::SeqCst);
+        let blocks_rejected = BLOCKS_REJECTED.load(Ordering::SeqCst);
+        let hashrate = HASHRATE.load(Ordering::SeqCst);
 
-            // Build JSON data
-            let data = serde_json::json!({
-                "accepted": blocks_found,
-                "rejected": blocks_rejected,
-                "hashrate": hashrate,
-                "hashrate_formatted": format_hashrate(hashrate as f64),
-            });
+        // Build JSON data
+        let data = serde_json::json!({
+            "accepted": blocks_found,
+            "rejected": blocks_rejected,
+            "hashrate": hashrate,
+            "hashrate_formatted": format_hashrate(hashrate as f64),
+        });
 
-            // Build HTTP response
-            let status_line = "HTTP/1.1 200 OK\r\n";
-            let content_type = "Content-Type: application/json\r\n";
-            let contents = data.to_string();
-            let length = contents.len();
-            let response = format!("{status_line}{content_type}Content-Length: {length}\r\n\r\n{contents}");
+        // Build HTTP response
+        let status_line = "HTTP/1.1 200 OK\r\n";
+        let content_type = "Content-Type: application/json\r\n";
+        let contents = data.to_string();
+        let length = contents.len();
+        let response = format!("{status_line}{content_type}Content-Length: {length}\r\n\r\n{contents}");
 
-            // Send HTTP repsonse and close socket
-            AsyncWriteExt::write_all(&mut socket, response.as_bytes())
-                .await?;
-            socket.shutdown().await?;
+        if let Err(e) = socket.write_all(response.as_bytes()).await {
+            debug!("Failed to send miner stats: {e}");
+            continue;
+        }
+        if let Err(e) = socket.shutdown().await {
+            debug!("Failed to close miner stats connection: {e}");
         }
     }
 }
-
 
 // Benchmark the miner with the specified number of threads and iterations
 // It will output the total time, total iterations, time per PoW and hashrate for each number of threads
