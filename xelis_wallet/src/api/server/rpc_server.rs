@@ -13,6 +13,7 @@ use xelis_common::{
     },
     api::wallet::NotifyEvent,
     config,
+    crypto::{hash, Hash},
     rpc::{
         server::{
             json_rpc,
@@ -48,13 +49,44 @@ pub struct AuthConfig {
     pub password: String
 }
 
+struct AuthDigests {
+    username: Hash,
+    password: Hash,
+}
+
+impl AuthDigests {
+    fn new(config: AuthConfig) -> Self {
+        Self {
+            username: hash(config.username.as_bytes()),
+            password: hash(config.password.as_bytes()),
+        }
+    }
+
+    fn constant_time_eq_32(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != 32 || b.len() != 32 {
+            return false;
+        }
+        let mut result = 0u8;
+        for i in 0..32 {
+            result |= a[i] ^ b[i];
+        }
+        result == 0
+    }
+
+    fn matches(&self, user: &str, password: &str) -> bool {
+        let username_ok = Self::constant_time_eq_32(self.username.as_bytes(), hash(user.as_bytes()).as_bytes());
+        let password_ok = Self::constant_time_eq_32(self.password.as_bytes(), hash(password.as_bytes()).as_bytes());
+        username_ok & password_ok
+    }
+}
+
 pub struct WalletRpcServer<W>
 where
     W: ShareableTid<'static>,
 {
     handle: Mutex<Option<ServerHandle>>,
     websocket: WebSocketServerShared<EventWebSocketHandler<W, NotifyEvent>>,
-    auth_config: Option<AuthConfig>
+    auth_config: Option<AuthDigests>
 }
 
 impl<W> WalletRpcServer<W>
@@ -65,7 +97,7 @@ where
         let server = Arc::new(Self {
             handle: Mutex::new(None),
             websocket: WebSocketServer::new(EventWebSocketHandler::new(rpc_handler, notify_events_concurrency)),
-            auth_config
+            auth_config: auth_config.map(AuthDigests::new)
         });
 
         {
@@ -104,7 +136,7 @@ where
             let user = credentials.user_id();
             let password = credentials.password().ok_or(ErrorBadRequest("Missing password"))?;
 
-            if *config.username != *user || *config.password != *password {
+            if !config.matches(user, password) {
                 return Err(ErrorUnauthorized("Username/password are invalid"))
             }
         }
@@ -159,4 +191,18 @@ where
 #[get("/")]
 async fn index() -> impl Responder {
     HttpResponse::Ok().body(format!("Hello, world!\nRunning on: {}", config::VERSION))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_auth_requires_both_credentials() {
+        let auth = AuthDigests::new(AuthConfig { username: "alice".into(), password: "example".into() });
+        assert!(auth.matches("alice", "example"));
+        assert!(!auth.matches("alice", "exampl"));
+        assert!(!auth.matches("bob", "example"));
+        assert!(!auth.matches("", ""));
+    }
 }
