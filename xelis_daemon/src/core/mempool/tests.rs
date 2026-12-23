@@ -19,7 +19,7 @@ use xelis_common::{
 use crate::core::{
     blockchain::ContractEnvironments,
     error::BlockchainError,
-    storage::{MemoryStorage, BalanceProvider, MultiSigProvider, NonceProvider, AccountProvider},
+    storage::{MemoryStorage, BalanceProvider, MultiSigProvider, NonceProvider, AccountProvider, TransactionProvider},
 };
 use super::*;
 use xelis_common::time::get_current_time_in_seconds;
@@ -506,6 +506,112 @@ async fn cleanup_mempool(
 ) -> Result<Vec<(Arc<Hash>, SortedTx)>, BlockchainError> {
     let environments = ContractEnvironments::default();
     mempool.clean_up(storage, &environments, 0, 0, BlockVersion::V6, FEE_PER_KB, 0, false).await
+}
+
+#[tokio::test]
+async fn partial_cleanup_rebuilds_only_pending_sender_balances() {
+    let mut storage = MemoryStorage::new(Network::Devnet, 1);
+    let mut pool = MempoolBackend::new(Network::Devnet, false, 0, u64::MAX);
+    let mut alice = TrackedAccount::new();
+    let bob = TrackedAccount::new();
+    let key = alice.get_public_key();
+    let token = Hash::new([1; 32]);
+    alice.set_balance(XELIS_ASSET, 100 * COIN_VALUE);
+    alice.set_balance(token.clone(), 100 * COIN_VALUE);
+    setup_account(&mut storage, &alice).await;
+
+    let mut wallet = TrackedAccountState {
+        balances: alice.balances, nonce: 0, reference: make_reference(),
+    };
+    for asset in [token.clone(), XELIS_ASSET, XELIS_ASSET] {
+        let tx = TransactionBuilder::new(
+            TxVersion::V2, key.clone(), None,
+            TransactionTypeBuilder::Transfers(vec![TransferBuilder {
+                amount: COIN_VALUE, destination: bob.address(), asset,
+                extra_data: None, encrypt_extra_data: true,
+            }]), FeeBuilder::default(),
+        ).build(&mut wallet, &alice.keypair).unwrap();
+        add_tx_to_mempool(&mut pool, &storage, Arc::new(tx)).await.unwrap();
+        if wallet.nonce == 1 {
+            for (id, balance) in &wallet.balances {
+                let version = VersionedBalance::new(balance.ciphertext.clone(), None);
+                storage.set_last_balance_to(&key, id, 0, &version).await.unwrap();
+            }
+            storage.set_last_nonce_to(&key, 0, &VersionedNonce::new(1, None)).await.unwrap();
+        }
+    }
+
+    assert_eq!(cleanup_mempool(&mut pool, &storage).await.unwrap().len(), 1);
+    let cache = pool.get_cache_for(&key).unwrap();
+    assert_eq!((cache.get_min(), cache.get_max()), (1, 2));
+    assert!(!cache.get_balances().contains_key(&token));
+    let mut expected = wallet.balances[&XELIS_ASSET].ciphertext.clone();
+    assert_eq!(cache.get_balances()[&XELIS_ASSET], *expected.computable().unwrap());
+}
+
+#[tokio::test]
+async fn full_cleanup_restores_pending_multisig_and_balances() {
+    let mut storage = MemoryStorage::new(Network::Devnet, 1);
+    let mut pool = MempoolBackend::new(Network::Devnet, false, 0, u64::MAX);
+    let mut alice = TrackedAccount::new();
+    let bob = TrackedAccount::new();
+    let key = alice.get_public_key();
+    alice.set_balance(XELIS_ASSET, 100 * COIN_VALUE);
+    setup_account(&mut storage, &alice).await;
+    let tx = create_multisig_setup_tx(&mut alice, vec![bob.address()], 1, &[]);
+    let hash = tx.hash();
+    add_tx_to_mempool(&mut pool, &storage, Arc::new(tx)).await.unwrap();
+
+    // Simulate stale derived state without changing the pending transaction.
+    let cache = pool.caches.get_mut(&key).unwrap();
+    cache.balances.clear();
+    cache.set_multisig(None);
+    pool.txs.get_mut(&hash).unwrap().first_seen = 42;
+    let removed = pool.clean_up(
+        &storage, &ContractEnvironments::new(), 0, 0, BlockVersion::V6, FEE_PER_KB, 0, true,
+    ).await.unwrap();
+    assert!(removed.is_empty());
+    let cache = pool.get_cache_for(&key).unwrap();
+    let multisig = cache.get_multisig().as_ref().unwrap();
+    assert_eq!(multisig.threshold, 1);
+    assert!(multisig.participants.contains(&bob.get_public_key()));
+    let mut expected = alice.balances[&XELIS_ASSET].ciphertext.clone();
+    assert_eq!(cache.get_balances()[&XELIS_ASSET], *expected.computable().unwrap());
+    assert_eq!(pool.get_sorted_tx(&hash).unwrap().get_first_seen(), 42);
+}
+
+#[tokio::test]
+async fn reorg_restores_nonce_order_across_orphaned_and_pending_txs() {
+    let mut storage = MemoryStorage::new(Network::Devnet, 1);
+    let mut pool = MempoolBackend::new(Network::Devnet, false, 0, u64::MAX);
+    let mut alice = TrackedAccount::new();
+    let bob = TrackedAccount::new();
+    alice.set_balance(XELIS_ASSET, 100 * COIN_VALUE);
+    setup_account(&mut storage, &alice).await;
+    let mut hashes = Vec::new();
+    let mut size = 0;
+    for nonce in 0..3 {
+        let tx = create_transfer_tx_for_account(
+            &mut alice, bob.address(), COIN_VALUE, None, TxVersion::V2, make_reference(),
+        ).unwrap();
+        hashes.push(tx.hash());
+        size += tx.size();
+        if nonce == 0 {
+            add_tx_to_mempool(&mut pool, &storage, Arc::new(tx)).await.unwrap();
+        } else {
+            storage.add_transaction(&tx.hash(), &tx).await.unwrap();
+        }
+    }
+
+    let rejected = pool.try_add_back_txs(
+        &storage, hashes[1..].iter().rev().cloned(), &ContractEnvironments::new(),
+        0, 0, BlockVersion::V6, FEE_PER_KB, 0,
+    ).await.unwrap();
+    assert!(rejected.is_empty());
+    let cache = pool.get_cache_for(&alice.get_public_key()).unwrap();
+    assert!(cache.get_txs().iter().map(Arc::as_ref).eq(hashes.iter()));
+    assert_eq!(pool.memory_usage(), size);
+    assert_eq!(pool.ordered_by_fee.len(), 3);
 }
 
 #[tokio::test]

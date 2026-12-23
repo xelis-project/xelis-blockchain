@@ -5,7 +5,7 @@ use crate::core::{
     TxCache,
     blockchain::{ContractEnvironments, estimate_tx_fee_per_kb},
 };
-use std::{collections::{BTreeSet, HashMap}, sync::{Arc, Weak, Mutex, atomic::Ordering as AtomicOrdering}, mem};
+use std::{collections::{BTreeSet, HashMap}, sync::{Arc, Weak, Mutex, atomic::Ordering as AtomicOrdering}};
 use linked_hash_table::{LinkedHashMap, LinkedHashSet};
 use indexmap::IndexSet;
 use log::{debug, trace, warn};
@@ -447,6 +447,8 @@ impl MempoolBackend {
                 }
             }
 
+            // Merge both sources before sorting. Keep the original priority for nonce ties.
+            txs.sort_by_key(|(_, _, tx)| tx.get_nonce());
             for (hash, size, transaction) in txs {
                 if self.contains_tx(&hash) {
                     continue;
@@ -463,7 +465,7 @@ impl MempoolBackend {
     }
 
     /// Reconcile every sender sequence with the current chain nonce and state.
-    /// Check the first remaining transaction when a sequence changes or `full` is
+    /// Rebuild the remaining sender state when a sequence changes or `full` is
     /// set, remove incompatible or expired sequences, then enforce the memory limit.
     /// Return all removed transaction hashes and metadata under exclusive lifecycle access.
     pub(super) async fn clean_up<S: Storage>(
@@ -482,154 +484,75 @@ impl MempoolBackend {
         // All deleted sorted txs with their hashes
         let mut deleted_transactions: Vec<(Arc<Hash>, SortedTx)> = Vec::new();
 
-        let mut caches = HashMap::new();
-        // Swap the nonces_cache with cache, so we iterate over cache and reinject it in nonces_cache
-        std::mem::swap(&mut caches, &mut self.caches);
+        // Keep caches in place across fallible reads and verification. Only commit
+        // changes for a sender once its remaining sequence has been checked.
+        let senders: Vec<_> = self.caches.keys().cloned().collect();
+        for key in senders {
+            let cache = &self.caches[&key];
+            let nonce = storage.get_nonce_at_maximum_topoheight(&key, topoheight).await?
+                .map(|(_, version)| version.get_nonce());
 
-        for (key, mut cache) in caches {
-            debug!("cleaning up mempool for source {} at topoheight {}", key.as_address(self.mainnet), topoheight);
-            let nonce = match storage.get_nonce_at_maximum_topoheight(&key, topoheight).await? {
-                Some((_, version)) => version.get_nonce(),
-                None => {
-                    // We get an error while retrieving the last nonce for this key,
-                    // that means the key is not in storage anymore, so we can delete safely
-                    // we just have to skip this iteration so it's not getting re-injected
-                    warn!("No nonce found for source {} at topoheight {}, deleting whole cache (commit point: {})", key.as_address(self.mainnet), topoheight, storage.has_snapshot().await?);
-
-                    // Delete all txs from this cache
-                    for tx in cache.txs {
-                        let sorted_tx = self.txs.remove(&tx)
-                            .ok_or_else(|| BlockchainError::TxNotFound(tx.as_ref().clone()))?;
-                        self.memory_usage -= sorted_tx.size;
-                        self.ordered_by_fee.remove(&TxFeeEntry { fee_per_kb: sorted_tx.fee_per_kb, hash: Arc::clone(&tx) });
-                        deleted_transactions.push((tx, sorted_tx));
-                    }
-
-                    continue;
-                }
+            // Sender hashes are contiguous and ordered by nonce. A gap before
+            // the first pending nonce invalidates the entire sequence.
+            let mut remove = match nonce {
+                Some(n) if (cache.min..=cache.max).contains(&n) => (n - cache.min) as usize,
+                _ => cache.txs.len(),
             };
-            debug!("source {} has nonce {} and cache [{}-{}]", key.as_address(self.mainnet), nonce, cache.get_min(), cache.get_max());
 
-            let mut delete_cache = false;
-            // Check if the account nonce is below cache lowest nonce, that means
-            // all TXs will be orphaned as its suite got broken
-            // or, check and delete txs if the nonce is lower than the new nonce
-            // otherwise the cache is still up to date
-            if nonce < cache.get_min() {
-                warn!("All TXs for {} are orphaned, deleting them because cache min is {} and last nonce is {}", key.as_address(self.mainnet), cache.get_min(), nonce);
-
-                // Don't let ghost TXs in mempool
-                for tx in cache.txs.drain() {
-                    let sorted_tx = self.txs.remove(&tx)
-                        .ok_or_else(|| BlockchainError::TxNotFound(tx.as_ref().clone()))?;
-                    self.memory_usage -= sorted_tx.size;
-                    self.ordered_by_fee.remove(&TxFeeEntry { fee_per_kb: sorted_tx.fee_per_kb, hash: Arc::clone(&tx) });
-                    deleted_transactions.push((tx, sorted_tx));
+            // Expiration applies to the first transaction still pending.
+            if self.tx_expiration_time > 0 && remove < cache.txs.len() {
+                if let Some(hash) = cache.txs.iter().nth(remove) {
+                    let first = self.get_sorted_tx(hash)
+                        .ok_or_else(|| BlockchainError::TxNotFound(hash.as_ref().clone()))?;
+                    if get_current_time_in_seconds().saturating_sub(first.first_seen) >= self.tx_expiration_time {
+                        remove = cache.txs.len();
+                    }
                 }
+            }
 
-                delete_cache = true;
+            if remove == 0 && !full {
+                continue;
+            }
+
+            let mut rebuilt = None;
+            if remove < cache.txs.len() {
+                // Start from chain state, without the old pending balances or multisig.
+                // A single verification state carries each spend into the next TX.
+                let pending = cache.txs.iter().skip(remove)
+                    .map(|hash| self.view_tx(hash).map(|tx| (tx, hash.as_ref())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let provider = MempoolProvider { cache: None, storage };
+                let mut state = ChainState::new(&provider, environments, stable_topoheight, topoheight, topoheight, block_version, tx_base_fee, base_height);
+                let tx_cache = TxCache::new(storage, &*self, self.disable_zkp_cache);
+                match Transaction::verify_batch(pending.into_iter(), &mut state, &tx_cache).await {
+                    Ok(()) => {
+                        rebuilt = Some(state.get_sender_cache(&key)
+                            .ok_or_else(|| BlockchainError::AccountNotFound(key.as_address(self.mainnet)))?);
+                    },
+                    Err(e) => {
+                        warn!("Error while verifying TXs for source {}: {}", key.as_address(self.mainnet), e);
+                        remove = cache.txs.len();
+                    }
+                }
+            }
+
+            let cache = self.caches.get_mut(&key)
+                .ok_or_else(|| BlockchainError::AccountNotFound(key.as_address(self.mainnet)))?;
+            for _ in 0..remove {
+                let hash = cache.txs.pop_front().ok_or(BlockchainError::CorruptedData)?;
+                let sorted_tx = self.txs.remove(&hash)
+                    .ok_or_else(|| BlockchainError::TxNotFound(hash.as_ref().clone()))?;
+                self.memory_usage -= sorted_tx.size;
+                self.ordered_by_fee.remove(&TxFeeEntry { fee_per_kb: sorted_tx.fee_per_kb, hash: Arc::clone(&hash) });
+                deleted_transactions.push((hash, sorted_tx));
+            }
+
+            if let Some((balances, multisig)) = rebuilt {
+                cache.min += remove as u64;
+                cache.balances = balances;
+                cache.multisig = multisig;
             } else {
-                debug!("Verifying TXs for source {}", key.as_address(self.mainnet));
-                
-                // Account nonce is above our min, which means some TXs are processed
-                // We must check the next ones
-
-                // txs hashes to delete
-                let mut deleted_txs_hashes = IndexSet::with_capacity(cache.txs.len());
-                if nonce > cache.get_min() {
-                    delete_cache = cache.clean_cache(&self.txs, nonce, &mut deleted_txs_hashes);
-                }
-
-                // Cache is not empty yet, but we deleted some TXs from it, balances may be out-dated, verify TXs left
-                // We must have deleted a TX from its list to trigger a new re-check
-                if !delete_cache && (!deleted_txs_hashes.is_empty() || full) {
-                    // Instead of checking ALL the TXs
-                    // We can do the following optimization:
-                    // As we know that each TXs added in mempool are validated
-                    // and compatible with previous, we can simply check the next (first) TX
-                    // to ensure its still valid without verifying all the others TXs
-                    // as we already ensured that the order and ZKPs are valid.
-
-                    // If we have deleted a TX from this cache, we need to verify the rest of them
-                    // If we don't have to delete the cache, and we didn't have any nonce collision
-                    // We don't have to reverify each TXs. They must be valid
-                    let first_tx =  cache.txs.front()
-                        .and_then(|hash| self.txs.get(hash)
-                            .map(|tx| (tx, hash))
-                        );
-
-                    let tx_cache = TxCache::new(storage, &*self, self.disable_zkp_cache);
-                    if let Some((next_tx, tx_hash)) = first_tx {
-                        let provider = MempoolProvider {
-                            cache: None,
-                            storage
-                        };
-                        let mut state = ChainState::new(&provider, environments, stable_topoheight, topoheight, topoheight, block_version, tx_base_fee, base_height);
-                        if let Err(e) = Transaction::verify(next_tx.get_tx(), &tx_hash, &mut state, &tx_cache).await {
-                            warn!("Error while verifying TXs for source {}: {}", key.as_address(self.mainnet), e);
-
-                            // We may have only one TX invalid, but because they are all linked to each others we delete the whole cache
-                            delete_cache = true;
-                        }
-                    } else {
-                        debug!("no next TX for {}, deleting cache", key.as_address(self.mainnet));
-                        delete_cache = true;
-                    }
-                } else {
-                    debug!("{} hasn't partially changed, delete cache: {}", key.as_address(self.mainnet), delete_cache);
-                }
-
-                if delete_cache {
-                    // We empty the cache, so we can delete all txs
-                    let mut local_cache = LinkedHashSet::new();
-                    mem::swap(&mut local_cache, &mut cache.txs);
-
-                    deleted_txs_hashes.extend(local_cache);
-                }
-
-                // now delete all necessary txs
-                for tx in deleted_txs_hashes {
-                    let sorted_tx = self.txs.remove(&tx)
-                        .ok_or_else(|| BlockchainError::TxNotFound(tx.as_ref().clone()))?;
-
-                    self.memory_usage -= sorted_tx.size;
-                    self.ordered_by_fee.remove(&TxFeeEntry { fee_per_kb: sorted_tx.fee_per_kb, hash: Arc::clone(&tx) });
-
-                    debug!("Deleted TX {} for source {} with nonce {}, txs left: {}", tx, key.as_address(self.mainnet), sorted_tx.get_tx().get_nonce(), cache.txs.len());
-
-                    deleted_transactions.push((tx, sorted_tx));
-                }
-
-                // Delete the cache if its empty
-                delete_cache |= cache.txs.is_empty();
-            }
-
-            // Check for TX expiration: if the oldest TX (lowest nonce) in this account
-            // has exceeded the expiration time, evict all TXs for this account.
-            // The first TX in the cache is always the oldest since TXs are added in nonce order.
-            if !delete_cache && self.tx_expiration_time > 0 {
-                let now = get_current_time_in_seconds();
-                if let Some(first_hash) = cache.txs.front() {
-                    if let Some(first_tx) = self.txs.get(first_hash) {
-                        let age = now.saturating_sub(first_tx.first_seen);
-                        if age >= self.tx_expiration_time {
-                            debug!("evicting expired TXs for {} (oldest TX age: {}s >= expiration: {}s)", key.as_address(self.mainnet), age, self.tx_expiration_time);
-                            for hash in cache.txs.drain() {
-                                if let Some(sorted_tx) = self.txs.remove(&hash) {
-                                    self.memory_usage -= sorted_tx.size;
-                                    self.ordered_by_fee.remove(&TxFeeEntry { fee_per_kb: sorted_tx.fee_per_kb, hash: Arc::clone(&hash) });
-                                    deleted_transactions.push((hash, sorted_tx));
-                                }
-                            }
-                            delete_cache = true;
-                        }
-                    }
-                }
-            }
-
-            if !delete_cache {
-                debug!("Re-injecting nonce cache for owner {}", key.as_address(self.mainnet));
-                self.caches.insert(key, cache);
+                self.caches.remove(&key);
             }
         }
 

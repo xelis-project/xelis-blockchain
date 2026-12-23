@@ -119,6 +119,7 @@ async fn same_block_contract_credit_preserves_queued_transfer() {
     );
     let first = Arc::new(builder.clone().build(&mut wallet, &sender.keypair).unwrap());
     let output = wallet.balances[&asset].ciphertext.clone();
+    let xelis_output = wallet.balances[&XELIS_ASSET].ciphertext.clone();
     let queued = Arc::new(builder.build(&mut wallet, &sender.keypair).unwrap());
 
     let first_hash = first.hash();
@@ -139,15 +140,26 @@ async fn same_block_contract_credit_preserves_queued_transfer() {
     }
     state.finalize(0, 0).await.unwrap().apply_changes(&mut storage).await.unwrap();
 
-    let mut next = ChainState::new(&storage, &environments, 0, 2, 3, BlockVersion::V7, FEE_PER_KB, 0);
-    queued.verify(&queued.hash(), &mut next, &NoZKPCache::default()).await.unwrap();
-
     let saved = storage.get_balance_at_exact_topoheight(&key, &asset, 2).await.unwrap();
     assert_eq!(saved.get_balance_type(), BalanceType::Both);
     let mut credited = output.clone();
     *credited.computable().unwrap() += 1u64;
     assert_eq!(saved.get_balance(), &credited);
     assert_eq!(saved.take_output_balance(), Some(output));
+
+    // The contract credit must not replace the output saved before the fee refund.
+    let xelis = storage.get_balance_at_exact_topoheight(&key, &XELIS_ASSET, 2).await.unwrap();
+    assert_eq!(xelis.get_balance_type(), BalanceType::Both);
+    assert_eq!(xelis.take_output_balance(), Some(xelis_output));
+
+    // Revalidate from storage after the first transaction leaves the mempool.
+    let queued_hash = queued.hash();
+    let provider = MempoolProvider { storage: &storage, cache: None };
+    let mut mempool = ChainState::new(&provider, &environments, 0, 2, 2, BlockVersion::V7, FEE_PER_KB, 0);
+    queued.verify(&queued_hash, &mut mempool, &NoZKPCache::default()).await.unwrap();
+
+    let mut next = ChainState::new(&storage, &environments, 0, 2, 3, BlockVersion::V7, FEE_PER_KB, 0);
+    queued.verify(&queued_hash, &mut next, &NoZKPCache::default()).await.unwrap();
 }
 
 #[tokio::test]

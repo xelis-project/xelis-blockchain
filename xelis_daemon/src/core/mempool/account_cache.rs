@@ -1,15 +1,13 @@
 use std::{collections::HashMap, sync::Arc};
-use linked_hash_table::{LinkedHashMap, LinkedHashSet};
-use indexmap::IndexSet;
+use linked_hash_table::LinkedHashSet;
 use schemars::JsonSchema;
 use serde::{Serialize, Deserialize};
-use log::{debug, trace};
+use log::trace;
 use xelis_common::{
     account::Nonce,
     crypto::{elgamal::Ciphertext, Hash},
     transaction::MultiSigPayload,
 };
-use super::SortedTx;
 
 /// Expected sender state after its pending transaction sequence.
 /// Hashes are kept in contiguous nonce order, allowing positions to be inferred
@@ -117,53 +115,4 @@ impl AccountCache {
             None
         }
     }
-
-    /// Drop missing transactions and nonces below the current chain nonce.
-    /// Record removed hashes for backend deletion and recompute the remaining
-    /// bounds. Return `true` when no entries remain; balances are not recomputed.
-    pub(super) fn clean_cache(&mut self, txs: &LinkedHashMap<Arc<Hash>, SortedTx>, new_nonce: Nonce, deleted_txs_hashes: &mut IndexSet<Arc<Hash>>) -> bool {
-        // filter all txs hashes which are not found
-        // or where its nonce is smaller than the new nonce
-        // TODO when drain_filter is stable, use it (allow to get all hashes deleted)
-        let mut max: Option<u64> = None;
-        let mut min: Option<u64> = None;
-
-        self.txs.retain(|hash| {
-            // Delete by default
-            let mut delete = true;
-            if let Some(tx) = txs.get(hash) {
-                let tx_nonce = tx.get_tx().get_nonce();
-                // If TX is still compatible with new nonce, update bounds
-                if tx_nonce >= new_nonce {
-                    // Update cache highest bounds
-                    if max.is_none_or(|v| v < tx_nonce) {
-                        max = Some(tx_nonce);
-                    }
-
-                    if min.is_none_or(|v| v > tx_nonce) {
-                        min = Some(tx_nonce);
-                    }
-                    delete = false;
-                }
-            }
-
-            // Add hash in list if we delete it
-            if delete {
-                deleted_txs_hashes.insert(Arc::clone(hash));
-            }
-            !delete
-        });
-
-        // Update cache bounds
-        if let (Some(min), Some(max)) = (min, max) {
-            debug!("Update cache bounds: [{}-{}]", min, max);
-            self.min = min;
-            self.max = max;
-            false
-        } else {
-            debug!("no min/max found, deleting cache");
-            true
-        }
-    }
 }
-
