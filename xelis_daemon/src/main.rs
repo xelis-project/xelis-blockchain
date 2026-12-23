@@ -1881,7 +1881,7 @@ async fn status<S: Storage>(manager: &CommandManager, _: ArgumentManager) -> Res
     let emitted_supply = storage.get_emitted_supply_at_topo_height(topoheight).await
         .context("Error while retrieving supply")?;
     let circulating_supply = storage.get_circulating_supply_for_asset_at_maximum_topoheight(&XELIS_ASSET, topoheight).await
-        .context("Error while retrieving burned supply")?
+        .context("Error while retrieving circulating supply")?
         .map(|(_, v)| v.take())
         .unwrap_or(0);
     let accounts_count = storage.count_accounts().await
@@ -1903,7 +1903,8 @@ async fn status<S: Storage>(manager: &CommandManager, _: ArgumentManager) -> Res
     let size_on_disk = storage.get_size_on_disk().await
         .context("Error while retrieving size on disk")?;
 
-    let burned_supply = emitted_supply - circulating_supply;
+    let burned_supply = emitted_supply.checked_sub(circulating_supply)
+        .context("Circulating supply exceeds emitted supply")?;
 
     manager.message(format!("Height: {}", height));
     manager.message(format!("Stable Height: {}", stableheight));
