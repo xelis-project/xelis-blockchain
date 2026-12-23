@@ -352,29 +352,36 @@ where
             continue 'main;
         }
 
+        // Every parent must be followed: finding a base through one of them
+        // doesn't prevent the others from having forked below it
         for tip_hash in tips.iter() {
-            if pruned_topoheight > 0 && provider.is_block_topological_ordered(&tip_hash).await? {
-                let topoheight = provider.get_topo_height_for_hash(&tip_hash).await?;
-                // Node is pruned, we only prune chain to stable height / sync block so we can return the hash
-                if topoheight <= pruned_topoheight {
-                    let block_height = provider.get_height_for_block_hash(&tip_hash).await?;
-                    debug!("Node is pruned, returns tip {} at {} as stable tip base", tip_hash, block_height);
-                    bases.insert(tip_hash.clone(), block_height);
-                    continue 'main;
+            if pruned_topoheight > 0 {
+                if provider.is_block_topological_ordered(&tip_hash).await? {
+                    let topoheight = provider.get_topo_height_for_hash(&tip_hash).await?;
+                    // Node is pruned, we only prune chain to stable height / sync block so we can return the hash
+                    if topoheight <= pruned_topoheight {
+                        let block_height = provider.get_height_for_block_hash(&tip_hash).await?;
+                        debug!("Node is pruned, returns tip {} at {} as stable tip base", tip_hash, block_height);
+                        bases.insert(tip_hash.clone(), block_height);
+                        continue;
+                    }
+                } else if provider.is_block_topological_ordered(&current_hash).await? {
+                    // All the parents of an ordered block are ordered too, so this one was deleted by the pruning.
+                    // The pruned block is the lowest base still available
+                    let pruned_hash = provider.get_hash_at_topo_height(pruned_topoheight).await?;
+                    let block_height = provider.get_height_for_block_hash(&pruned_hash).await?;
+                    debug!("Tip {} is pruned, returns {} at {} as stable tip base", tip_hash, pruned_hash, block_height);
+                    bases.insert(pruned_hash, block_height);
+                    continue;
                 }
             }
 
             // if block is sync, it is a tip base
+            // It can't be cached yet: another parent may give a lower one
             if is_sync_block_at_height(provider, &tip_hash, best_height, block_version).await? {
                 let block_height = provider.get_height_for_block_hash(&tip_hash).await?;
-                // save in cache
-                {
-                    let mut cache = chain_cache.tip_base_cache.lock().await;
-                    cache.put((hash.clone(), best_height), (tip_hash.clone(), block_height));
-                }
-
                 bases.insert(tip_hash.clone(), block_height);
-                continue 'main;
+                continue;
             }
 
             if !processed.contains(tip_hash) {
