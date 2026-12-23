@@ -581,14 +581,13 @@ impl<'a, 'ty> BlockchainContractState<'a, 'ty, MockStorageProvider, anyhow::Erro
         &'b mut self,
         contract: &'b Hash,
     ) -> Result<&'b mut (VersionedState, u64), anyhow::Error> {
-        self.contract_caches
+        Ok(self.contract_caches
             .entry(contract.clone())
             .or_insert_with(Default::default)
             .balances
             .entry(XELIS_ASSET)
-            .or_insert(Some((VersionedState::New, 0)))
-            .as_mut()
-            .context("Contract balance for gas not found")
+            .or_default()
+            .get_or_insert((VersionedState::New, 0)))
     }
 
     async fn remove_contract_module(&mut self, hash: &'a Hash) -> Result<(), anyhow::Error> {

@@ -418,9 +418,8 @@ impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainContractState<'b, '
         };
 
         Ok(match cache.balances.entry(XELIS_ASSET) {
-            Entry::Occupied(e) => e.into_mut()
-                .as_mut()
-                .ok_or_else(|| BlockchainError::NoContractBalance)?,
+            // A cached miss is equivalent to finding no balance in storage.
+            Entry::Occupied(e) => e.into_mut().get_or_insert((VersionedState::New, 0)),
             Entry::Vacant(e) => {
                 debug!("loading gas balance for contract {} at maximum topoheight {}", contract, self.inner.topoheight);
                 let (mut state, balance) = self.inner.provider.get_contract_balance_at_maximum_topoheight(contract, &XELIS_ASSET, self.inner.topoheight).await?
@@ -1462,6 +1461,12 @@ mod tests {
             )],
         );
 
+        // A prior balance query cached the absence of XELIS for this listener.
+        state.contract_manager.caches.entry(listener.clone())
+            .or_default()
+            .balances
+            .insert(XELIS_ASSET, None);
+
         let unfunded_caller = Hash::new([4u8; 32]);
         state.execute_callback_events(&unfunded_caller)
             .await
@@ -1472,9 +1477,10 @@ mod tests {
         );
 
         {
-            let (_, balance) = state.get_contract_balance_for_gas(&listener)
+            let (version, balance) = state.get_contract_balance_for_gas(&listener)
                 .await
                 .expect("listener balance");
+            assert_eq!((*version, *balance), (VersionedState::New, 0));
             *balance = 1_000;
         }
 
@@ -1604,6 +1610,11 @@ mod tests {
             ].into(),
         ).unwrap();
 
+        // Refunds must also work when the source has a cached missing balance.
+        state.contract_manager.caches.entry(contract.clone())
+            .or_default()
+            .balances
+            .insert(XELIS_ASSET, None);
         assert!(
             !state.prepare_scheduled_execution_for_v7(&legacy_execution)
                 .await

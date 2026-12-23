@@ -2925,6 +2925,26 @@ async fn test_refund_gas_sources_rejects_contract_balance_overflow_without_outpu
 }
 
 #[tokio::test]
+async fn test_refund_gas_sources_cached_and_uncached_missing_balances() {
+    let mut state = MockChainState::new();
+    let cached = Hash::new([1u8; 32]);
+    let uncached = Hash::new([2u8; 32]);
+    state.contract_caches.entry(cached.clone()).or_default()
+        .balances.insert(XELIS_ASSET, None);
+
+    let sources = IndexMap::from([
+        (Source::Contract(cached.clone()), 50),
+        (Source::Contract(uncached.clone()), 50),
+    ]);
+    refund_gas_sources(&mut state, sources, 0, &mut Vec::new(), &Hash::zero()).await.unwrap();
+
+    for contract in [&cached, &uncached] {
+        let balance = state.get_contract_balance_for_gas(contract).await.unwrap();
+        assert_eq!(*balance, (VersionedState::New, 50));
+    }
+}
+
+#[tokio::test]
 async fn test_refund_gas_sources_late_contract_overflow_does_not_partially_refund() {
     let mut state = MockChainState::new();
     let first = Hash::zero();
