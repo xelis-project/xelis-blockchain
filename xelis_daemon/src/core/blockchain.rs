@@ -2872,7 +2872,7 @@ impl<S: Storage> Blockchain<S> {
 
                 let start = Instant::now();
                 let orphaned = mempool.try_add_back_txs(&*storage, orphaned_transactions.into_iter(), &self.environments, base_topo_height, highest_topo, version, self.min_fee_per_kb, base_height).await?;
-                if !orphan_event_tracked {
+                if orphan_event_tracked {
                     for (tx_hash, tx) in orphaned {
                         // We couldn't add it back to mempool, let's notify this event
                         let data = RPCTransaction::from_tx(&tx, Cow::Borrowed(&tx_hash), tx.size(), None, storage.is_mainnet());
