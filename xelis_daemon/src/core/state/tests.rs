@@ -11,9 +11,9 @@ use xelis_common::{
     network::Network,
     transaction::{
         builder::{FeeBuilder, TransactionBuilder, TransactionTypeBuilder, TransferBuilder},
-        mock::{create_transfer_tx_for_account, TrackedAccount, TrackedAccountState},
-        verify::{BlockchainContractState, BlockchainVerificationState, NoZKPCache},
-        Reference, Transaction, TxVersion,
+        mock::{create_multisig_transfer_tx, create_transfer_tx_for_account, TrackedAccount, TrackedAccountState},
+        verify::{BlockchainContractState, BlockchainVerificationState, NoZKPCache, VerificationError, VerificationStateError},
+        MultiSigPayload, Reference, Transaction, TxVersion,
     },
     varuint::VarUint,
 };
@@ -85,6 +85,53 @@ async fn block_verification_ignores_unrelated_references_even_if_locally_ordered
             result.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn partial_execution_uses_current_multisig_state() {
+    let environments = ContractEnvironments::new();
+    let mut storage = MemoryStorage::new(Network::Devnet, 1);
+    let mut sender = TrackedAccount::new();
+    let receiver = TrackedAccount::new();
+    let signer = TrackedAccount::new();
+    sender.set_balance(XELIS_ASSET, 100 * COIN_VALUE);
+    let key = sender.get_public_key();
+    let balance = VersionedBalance::new(sender.balances[&XELIS_ASSET].ciphertext.clone(), None);
+    storage.set_last_balance_to(&key, &XELIS_ASSET, 0, &balance).await.unwrap();
+    storage.set_last_nonce_to(&key, 0, &VersionedNonce::new(0, None)).await.unwrap();
+
+    let reference = Reference { hash: Hash::zero(), topoheight: 0 };
+    let plain = Arc::new(create_transfer_tx_for_account(
+        &mut sender.clone(), receiver.address(), COIN_VALUE, None, TxVersion::V3, reference.clone(),
+    ).unwrap());
+    let signed = Arc::new(create_multisig_transfer_tx(
+        &mut sender, receiver.address(), COIN_VALUE, &[(0, &signer)], TxVersion::V3, reference,
+    ));
+    let plain_hash = plain.hash();
+    let signed_hash = signed.hash();
+    let header = BlockHeader::new(
+        BlockVersion::V7, 1, 1, IndexSet::new(), [0; EXTRA_NONCE_SIZE],
+        receiver.get_public_key(), IndexSet::from([plain_hash.clone()]),
+    );
+    let block = Block::new(header, vec![plain.clone()]);
+    let block_hash = block.hash();
+    let mut state = ApplicableChainState::new(
+        &storage, &environments, 0, 1, BlockVersion::V7, &block_hash, &block,
+        false, FEE_PER_KB, 0, Level::Info,
+    );
+
+    // The in-progress order already changed the policy, while storage still has none.
+    state.set_multisig_state(&key, &MultiSigPayload {
+        participants: IndexSet::from([signer.get_public_key()]), threshold: 1,
+    }).await.unwrap();
+    assert!(matches!(
+        plain.apply_with_partial_verify(&plain_hash, &mut state).await,
+        Err(VerificationStateError::VerificationError(VerificationError::MultiSigNotFound))
+    ));
+    assert_eq!(state.get_total_fees(), 0);
+    assert_eq!(state.get_account_nonce(&key).await.unwrap(), 0);
+    signed.apply_with_partial_verify(&signed_hash, &mut state).await.unwrap();
+    assert_eq!(state.get_account_nonce(&key).await.unwrap(), 1);
 }
 
 #[tokio::test]
