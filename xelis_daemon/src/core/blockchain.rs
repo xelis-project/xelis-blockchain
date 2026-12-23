@@ -3247,11 +3247,8 @@ impl<S: Storage> Blockchain<S> {
         Ok((new_topoheight, txs))
     }
 
-    // Calculate the average block time on the last 50 blocks
-    // It will return the target block time if we don't have enough blocks
-    // We calculate it by taking the timestamp of the block at topoheight - 50 and the timestamp of the block at topoheight
-    // It is the same as computing the average time between the last 50 blocks but much faster
-    // Genesis block timestamp isn't take in count for this calculation
+    // Average ordered block intervals, excluding genesis. Use the version's
+    // target when there is no interval or the timestamps run backwards.
     pub async fn get_average_block_time<P>(&self, provider: &P) -> Result<TimestampMillis, BlockchainError>
     where
         P: DifficultyProvider + PrunedTopoheightProvider + DagOrderProvider + CacheProvider
@@ -3269,33 +3266,23 @@ impl<S: Storage> Blockchain<S> {
         let topoheight = chain_cache.topoheight;
         let height = chain_cache.height;
 
-        // we need to get the block hash at topoheight - 50 to compare
-        // if topoheight is 0, returns the target as we don't have any block
-        // otherwise returns topoheight
-        let mut count = if topoheight > count {
-            count
-        } else if topoheight <= 1 {
-            let version = get_version_at_height(self.get_network(), height);
-            return Ok(get_block_time_target_for_version(version));
-        } else {
-            topoheight - 1
-        };
-
-        // check that we are not under the pruned topoheight
-        if let Some(pruned_topoheight) = provider.get_pruned_topoheight().await? {
-            if topoheight - count < pruned_topoheight {
-                count = topoheight - pruned_topoheight;
-            }
+        let target = || get_block_time_target_for_version(get_version_at_height(self.get_network(), height));
+        if count == 0 || topoheight <= 1 {
+            return Ok(target());
         }
+
+        let first = provider.get_pruned_topoheight().await?.unwrap_or(0).max(1);
+        let Some((start, count)) = block_sample_window(topoheight, count, first) else {
+            return Ok(target());
+        };
 
         let now_hash = provider.get_hash_at_topo_height(topoheight).await?;
         let now_timestamp = provider.get_timestamp_for_block_hash(&now_hash).await?;
 
-        let count_hash = provider.get_hash_at_topo_height(topoheight - count).await?;
-        let count_timestamp = provider.get_timestamp_for_block_hash(&count_hash).await?;
+        let start_hash = provider.get_hash_at_topo_height(start).await?;
+        let start_timestamp = provider.get_timestamp_for_block_hash(&start_hash).await?;
 
-        let diff = now_timestamp - count_timestamp;
-        Ok(diff / count)
+        Ok(average_interval(start_timestamp, now_timestamp, count).unwrap_or_else(target))
     }
 
     // Get the average block size over the last N ordered blocks
@@ -3307,26 +3294,17 @@ impl<S: Storage> Blockchain<S> {
         let chain_cache = provider.chain_cache().await;
         let topoheight = chain_cache.topoheight;
 
-        let mut count = if topoheight >= CHAIN_AVERAGE_BLOCK_TIME_N {
-            CHAIN_AVERAGE_BLOCK_TIME_N
-        } else {
-            topoheight
+        if topoheight == 0 {
+            return Ok(0);
+        }
+
+        let first = provider.get_pruned_topoheight().await?.unwrap_or(0);
+        let Some((start, count)) = block_sample_window(topoheight, CHAIN_AVERAGE_BLOCK_TIME_N, first) else {
+            return Ok(0);
         };
 
-        // prevent division by zero
-        if count == 0 {
-            return Ok(0)
-        }
-
-        // check that we are not under the pruned topoheight
-        if let Some(pruned_topoheight) = provider.get_pruned_topoheight().await? {
-            if topoheight - count < pruned_topoheight {
-                count = topoheight - pruned_topoheight;
-            }
-        }
-
         let mut total = 0;
-        for topoheight in topoheight-count..topoheight {
+        for topoheight in start..topoheight {
             let block_hash = provider.get_hash_at_topo_height(topoheight).await?;
             let block_size = provider.get_block_size(&block_hash).await?;
 
@@ -3584,6 +3562,16 @@ pub fn get_block_dev_fee(height: u64) -> u64 {
     percentage
 }
 
+// Return the first sampled topoheight and the number of intervals to the tip.
+fn block_sample_window(tip: TopoHeight, requested: u64, first: TopoHeight) -> Option<(TopoHeight, u64)> {
+    let start = tip.saturating_sub(requested).max(first);
+    (start < tip).then(|| (start, tip - start))
+}
+
+fn average_interval(start: TimestampMillis, end: TimestampMillis, count: u64) -> Option<TimestampMillis> {
+    end.checked_sub(start)?.checked_div(count)
+}
+
 // Schedule the heaviest sender groups first onto the least-loaded batch.
 // Output count estimates proof work; the per-TX cost also accounts for groups
 // with few outputs. This affects scheduling only, not transaction ordering
@@ -3649,6 +3637,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_time_sample_window() {
+        assert_eq!(block_sample_window(100, 50, 1), Some((50, 50)));
+        assert_eq!(block_sample_window(10, u64::MAX, 1), Some((1, 9)));
+        assert_eq!(block_sample_window(100, 50, 98), Some((98, 2)));
+        assert_eq!(block_sample_window(100, 0, 1), None);
+        assert_eq!(block_sample_window(1, 50, 1), None);
+        assert_eq!(block_sample_window(100, 50, 100), None);
+        assert_eq!(block_sample_window(100, 50, 101), None);
+        assert_eq!(block_sample_window(1, 50, 0), Some((0, 1)));
+    }
+
+    #[test]
+    fn block_time_interval_arithmetic() {
+        assert_eq!(average_interval(10, 31, 2), Some(10));
+        assert_eq!(average_interval(10, 10, 2), Some(0));
+        assert_eq!(average_interval(31, 10, 2), None);
+        assert_eq!(average_interval(10, 31, 0), None);
+    }
 
     // These fixtures exercise scheduling only, without cryptographic proofs.
     // Each group belongs to one sender, with transactions in nonce order.
