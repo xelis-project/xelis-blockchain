@@ -36,7 +36,8 @@ use xelis_common::{
     },
     serializer::Serializer,
     transaction::{
-        builder::TransactionBuilder,
+        MultiSigPayload,
+        builder::{TransactionBuilder, UnsignedTransaction},
         extra_data::{ExtraData, PlaintextExtraData},
         multisig::{MultiSig, SignatureId}
     }
@@ -543,75 +544,85 @@ async fn get_pending_transactions(context: &Context<'_, '_>) -> Result<Vec<Trans
 async fn build_unsigned_transaction(context: &Context<'_, '_>, params: BuildUnsignedTransactionParams) -> Result<UnsignedTransactionResponse, InternalRpcError> {
     let wallet = wallet_from_context(context)?;
 
-    // create the TX
-    // The lock is kept until the TX is applied to the storage
-    // So even if we have few requests building a TX, they wait for the previous one to be applied
-    let mut storage = wallet.get_storage().write().await;
+    let storage = wallet.get_storage().read().await;
     let mut state = wallet.create_transaction_state_with_storage(&storage, &params.tx_type, params.fee, params.base_fee, params.nonce, params.fee_limit).await?;
 
-    let version = storage.get_tx_version().await?;
+    let version = match params.tx_version {
+        Some(version) => version,
+        None => storage.get_tx_version().await?,
+    };
     let threshold = storage.get_multisig_state().await?
         .map(|state| state.payload.threshold);
+    let unsigned = wallet.create_unsigned_transaction(&mut state, threshold, params.tx_type, params.fee, version)?;
+    let hash = unsigned.get_hash_for_multisig()?;
+    let tx_as_hex = if params.tx_as_hex {
+        Some(unsigned.to_hex()?)
+    } else {
+        None
+    };
 
-    // Generate the TX
-    let builder = TransactionBuilder::new(version, wallet.get_public_key().clone(), threshold, params.tx_type, params.fee);
-    let unsigned = builder.build_unsigned(&mut state, wallet.get_keypair())
-        .context("Error while building unsigned transaction")?;
+    Ok(UnsignedTransactionResponse { tx_as_hex, hash, inner: unsigned, threshold })
+}
 
-    state.apply_changes(&mut storage, wallet, None).await
-        .context("Error while applying state changes")?;
+// The unsigned transaction may already carry some or all of its cosignatures.
+fn prepare_unsigned_transaction(
+    unsigned: &mut UnsignedTransaction,
+    signatures: Vec<SignatureId>,
+    config: Option<&MultiSigPayload>,
+) -> Result<(), InternalRpcError> {
+    if let Some(config) = config {
+        let hash = unsigned.get_hash_for_multisig()?;
+        let mut multisig = unsigned.multisig()
+            .cloned()
+            .unwrap_or_else(MultiSig::new);
 
-    // returns the created TX and its hash
-    Ok(UnsignedTransactionResponse {
-        tx_as_hex: if params.tx_as_hex {
-            Some(hex::encode(unsigned.to_bytes()?))
-        } else {
-            None
-        },
-        hash: unsigned.get_hash_for_multisig()?,
-        inner: unsigned,
-        threshold
-    })
+        for signature in signatures {
+            if !multisig.add_signature(signature) {
+                return Err(InternalRpcError::InvalidParams("Duplicate signer".into()));
+            }
+        }
+
+        if multisig.len() != config.threshold as usize {
+            return Err(InternalRpcError::InvalidParams("Invalid signature count".into()));
+        }
+
+        for signature in multisig.get_signatures() {
+            let key = config.participants.get_index(signature.id as usize)
+                .ok_or(InternalRpcError::InvalidParams("Invalid signer ID".into()))?;
+
+            if !signature.signature.verify(hash.as_bytes(), &key.decompress().context("Invalid signer key")?) {
+                return Err(WalletError::InvalidSignature.into());
+            }
+        }
+
+        unsigned.set_multisig(multisig);
+    } else if unsigned.multisig().is_some() || !signatures.is_empty() {
+        return Err(InternalRpcError::InvalidParams("Account has no multisig configuration".into()));
+    }
+    Ok(())
 }
 
 // Finalize an unsigned transaction by signing it
-// Add the signatures to the transaction if a multisig is set
 async fn finalize_unsigned_transaction(context: &Context<'_, '_>, params: FinalizeUnsignedTransactionParams) -> Result<TransactionResponse<'static>, InternalRpcError> {
     let wallet = wallet_from_context(context)?;
-
-    let mut unsigned = params.unsigned;
-    if params.signatures.is_empty() == unsigned.multisig().is_some() {
-        return Err(InternalRpcError::InvalidParams("Invalid signatures".into()))
-    }
-
+    let mut unsigned = params.unsigned.0;
     if unsigned.source() != wallet.get_public_key() {
         return Err(InternalRpcError::InvalidParams("Invalid source".into()))
     }
 
-    let keypair = wallet.get_keypair();
+    let mut storage = wallet.get_storage().write().await;
+    let config = storage.get_multisig_state().await?.map(|state| &state.payload);
+    prepare_unsigned_transaction(&mut unsigned, params.signatures, config)?;
 
-    if !params.signatures.is_empty() {
-        let mut multisig = MultiSig::new();
-        for signature in params.signatures {
-            multisig.add_signature(signature);
-        }
-
-        unsigned.set_multisig(multisig);
+    let tx = unsigned.finalize(wallet.get_keypair())?;
+    if tx.get_nonce() < storage.get_unconfirmed_nonce()? {
+        return Err(InternalRpcError::InvalidParams("Transaction nonce already used".into()));
     }
 
-    let tx = unsigned.0.finalize(keypair)?;
-
-    let mut storage = wallet.get_storage().write().await;
-    let mut state = TransactionBuilderState::from_tx(&storage, &tx, wallet.get_network().is_mainnet()).await?;
+    let mut state = TransactionBuilderState::from_tx(&storage, &tx, wallet).await?;
 
     if params.broadcast {
-        if let Err(e) = wallet.submit_transaction(&tx).await {
-            warn!("Clearing Tx cache & unconfirmed balances because of broadcasting error: {}", e);
-            debug!("TX HEX: {}", tx.to_hex()?);
-            storage.clear_tx_cache().await;
-            storage.delete_unconfirmed_balances().await;
-            return Err(e.into());
-        }
+        wallet.submit_transaction(&tx).await?;
     }
 
     state.apply_changes(&mut storage, wallet, &tx).await
@@ -985,5 +996,63 @@ async fn verify_human_readable_proof(context: &Context<'_, '_>, params: VerifyHu
         } else {
             Err(WalletError::Unsupported.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xelis_common::{
+        config::COIN_VALUE,
+        transaction::{
+            Reference, TxVersion,
+            builder::{TransactionTypeBuilder, TransferBuilder},
+            mock::{TrackedAccount, TrackedAccountState},
+        },
+    };
+
+    fn draft(threshold: Option<u8>) -> UnsignedTransaction {
+        let mut sender = TrackedAccount::new();
+        sender.set_balance(XELIS_ASSET, 10 * COIN_VALUE);
+        let builder = TransactionBuilder::new(
+            TxVersion::V2, sender.get_public_key(), threshold,
+            TransactionTypeBuilder::Transfers(vec![TransferBuilder {
+                asset: XELIS_ASSET, amount: COIN_VALUE, destination: TrackedAccount::new().address(),
+                extra_data: None, encrypt_extra_data: true,
+            }]), Default::default(),
+        );
+        let mut state = TrackedAccountState {
+            balances: sender.balances, nonce: 0,
+            reference: Reference { topoheight: 0, hash: Hash::zero() },
+        };
+        builder.build_unsigned(&mut state, &sender.keypair).unwrap()
+    }
+
+    #[test]
+    fn ordinary_draft_needs_no_cosignatures() {
+        let mut unsigned = draft(None);
+        let hash = unsigned.get_hash_for_multisig().unwrap();
+        prepare_unsigned_transaction(&mut unsigned, vec![], None).unwrap();
+        assert_eq!(unsigned.get_hash_for_multisig().unwrap(), hash);
+        assert!(unsigned.multisig().is_none());
+    }
+
+    #[test]
+    fn merge_embedded_and_supplied_cosignatures() {
+        let mut unsigned = draft(Some(2));
+        let first = TrackedAccount::new();
+        let second = TrackedAccount::new();
+        let config = MultiSigPayload {
+            threshold: 2,
+            participants: [first.get_public_key(), second.get_public_key()].into_iter().collect(),
+        };
+        let hash = unsigned.get_hash_for_multisig().unwrap();
+        unsigned.sign_multisig(&first.keypair, 0).unwrap();
+        assert!(prepare_unsigned_transaction(&mut unsigned, vec![], Some(&config)).is_err());
+        let signature = SignatureId { id: 1, signature: second.keypair.sign(hash.as_bytes()) };
+        prepare_unsigned_transaction(&mut unsigned, vec![signature.clone()], Some(&config)).unwrap();
+        prepare_unsigned_transaction(&mut unsigned, vec![], Some(&config)).unwrap();
+        assert_eq!(unsigned.get_hash_for_multisig().unwrap(), hash);
+        assert!(prepare_unsigned_transaction(&mut unsigned, vec![signature], Some(&config)).is_err());
     }
 }
