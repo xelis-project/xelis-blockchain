@@ -14,6 +14,7 @@ pub use chain_state::{
     BalanceSelectorProvider,
 };
 
+use std::collections::HashSet;
 use indexmap::IndexSet;
 use log::{trace, debug};
 use xelis_common::{
@@ -75,6 +76,10 @@ async fn is_miner_until_base_height<S: TxVerificationProvider>(storage: &S, mine
     let mut stack = Vec::new();
     stack.push(reference.clone());
 
+    // Blocks of the same height share their parents: without tracking them,
+    // the number of paths to walk grows exponentially with the DAG height
+    let mut processed = HashSet::new();
+
     while let Some(current_hash) = stack.pop() {
         let block_height = storage.get_height_for_block_hash(&current_hash).await?;
         if block_height <= stable_height {
@@ -89,9 +94,11 @@ async fn is_miner_until_base_height<S: TxVerificationProvider>(storage: &S, mine
             return Ok(true);
         }
 
-        // Add parents to stack
+        // Add parents to stack (but check that we didn't already added it)
         for parent in block.get_tips() {
-            stack.push(parent.clone());
+            if processed.insert(parent.clone()) {
+                stack.push(parent.clone());
+            }
         }
     }
 
