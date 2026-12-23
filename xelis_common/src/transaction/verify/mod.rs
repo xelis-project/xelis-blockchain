@@ -536,23 +536,15 @@ impl Transaction {
         Ok(())
     }
 
-    // Verify the dynamic parts of the transaction, that are linked to the state of the blockchain
-    // This includes:
-    // - Verify the source commitments proofs based on the current balance
-    // - Verify the contract deposits if any
-    // This is considered as dynamic because source commitment proof is linked to the balance which can change
-    async fn verify_dynamic_parts<'a: 'b, 'b, E, B: BlockchainVerificationState<'a, E>>(
+    // The active signer set can change between admission and execution in DAG order.
+    // Return the serialized TX so full verification can reuse it for the source signature.
+    async fn verify_multisig<'a, E, B: BlockchainVerificationState<'a, E>>(
         &'a self,
-        tx_hash: &'a Hash,
         state: &mut B,
-        sigma_batch_collector: &mut BatchCollector,
-    ) -> Result<PreVerifyCache<'a>, VerificationStateError<E>> {
+    ) -> Result<Option<Vec<u8>>, VerificationStateError<E>> {
         if !self.has_valid_version_format() {
             return Err(VerificationError::InvalidFormat.into());
         }
-
-        // Keep the value cached to avoid re-serializing the transaction for signature verification
-        let mut serialized = None;
 
         // Verify multisig compatibility against the state
         if let Some(config) = state.get_multisig_state(&self.source).await.map_err(VerificationStateError::State)? {
@@ -571,7 +563,7 @@ impl Transaction {
             // We have overhead of 1 byte for the optional bool, and 1 byte for the count in u8
             // We also need to get rid of the final signature (64 bytes)
             let size = 1 + 1 + SIGNATURE_SIZE + multisig.len() * (SIGNATURE_SIZE + 1);
-            if  size >= bytes.len() {
+            if size >= bytes.len() {
                 return Err(VerificationError::InvalidFormat.into());
             }
 
@@ -589,10 +581,26 @@ impl Transaction {
                 }
             }
 
-            serialized = Some(bytes);
-        } else if self.get_multisig().is_some() {
-            return Err(VerificationError::MultiSigNotConfigured.into());
+            Ok(Some(bytes))
+        } else if self.get_multisig().is_some() || matches!(&self.data, TransactionType::MultiSig(payload) if payload.is_delete()) {
+            Err(VerificationError::MultiSigNotConfigured.into())
+        } else {
+            Ok(None)
         }
+    }
+
+    // Verify the dynamic parts of the transaction, that are linked to the state of the blockchain
+    // This includes:
+    // - Verify the source commitments proofs based on the current balance
+    // - Verify the contract deposits if any
+    // This is considered as dynamic because source commitment proof is linked to the balance which can change
+    async fn verify_dynamic_parts<'a: 'b, 'b, E, B: BlockchainVerificationState<'a, E>>(
+        &'a self,
+        tx_hash: &'a Hash,
+        state: &mut B,
+        sigma_batch_collector: &mut BatchCollector,
+    ) -> Result<PreVerifyCache<'a>, VerificationStateError<E>> {
+        let serialized = self.verify_multisig(state).await?;
 
         let mut transfers_decompressed = Vec::new();
         let mut deposits_decompressed = HashMap::new();
@@ -631,12 +639,6 @@ impl Transaction {
                 }
             },
             TransactionType::MultiSig(payload) => {
-                let is_reset = payload.threshold == 0 && payload.participants.is_empty();
-                // If the multisig is reset, we need to check if it was already configured
-                if is_reset && state.get_multisig_state(&self.source).await.map_err(VerificationStateError::State)?.is_none() {
-                    return Err(VerificationError::MultiSigNotConfigured.into());
-                }
-
                 // Setup the multisig
                 state.set_multisig_state(&self.source, payload).await
                     .map_err(VerificationStateError::State)?;
@@ -832,12 +834,6 @@ impl Transaction {
                 // You can't contains yourself in the participants
                 if payload.participants.contains(self.get_source()) {
                     return Err(VerificationError::MultiSigParticipants.into());
-                }
-
-                let is_reset = payload.threshold == 0 && payload.participants.is_empty();
-                // If the multisig is reset, we need to check if it was already configured
-                if is_reset && state.get_multisig_state(&self.source).await.map_err(VerificationStateError::State)?.is_none() {
-                    return Err(VerificationError::MultiSigNotConfigured.into());
                 }
             },
             TransactionType::InvokeContract(payload) => {
@@ -1378,15 +1374,15 @@ impl Transaction {
         self.apply(tx_hash, state, &deposits_decompressed).await
     }
 
-    /// Verify only that the final sender balance is the expected one for each commitment
-    /// Then apply ciphertexts to the state
-    /// Checks done are: commitment eq proofs only
+    /// Recheck current multisig authorization and sender balance proofs before applying
+    /// a transaction whose static checks already passed at admission.
     pub async fn apply_with_partial_verify<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: BlockchainApplyState<'a, 'ty, P, E>>(
         self: &'a Arc<Self>,
         tx_hash: &'a Hash,
         state: &mut B
     ) -> Result<(), VerificationStateError<E>> {
         trace!("apply with partial verify");
+        self.verify_multisig(state).await?;
         let mut sigma_batch_collector = BatchCollector::default();
 
         let mut transfers_decompressed = Vec::new();

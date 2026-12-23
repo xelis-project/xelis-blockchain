@@ -712,7 +712,37 @@ async fn test_multisig() {
     });
 
     let hash = tx.hash();
+    let mut execution = state.clone();
     tx.verify(&hash, &mut state, &NoZKPCache).await.unwrap();
+
+    // Ordering can change the active account policy after the TX was verified.
+    let source = tx.get_source();
+    let before = execution.accounts[source].clone();
+    let policy = execution.multisig.remove(source).unwrap();
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut execution).await,
+        Err(VerificationStateError::VerificationError(VerificationError::MultiSigNotConfigured))
+    ));
+    let mut changed = policy.clone();
+    changed.threshold = 1;
+    execution.multisig.insert(source.clone(), changed);
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut execution).await,
+        Err(VerificationStateError::VerificationError(VerificationError::MultiSigParticipants))
+    ));
+    let mut rotated = policy.clone();
+    rotated.participants.swap_indices(0, 1);
+    execution.multisig.insert(source.clone(), rotated);
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut execution).await,
+        Err(VerificationStateError::VerificationError(VerificationError::InvalidSignature))
+    ));
+    assert_eq!(execution.accounts[source].nonce, before.nonce);
+    assert_eq!(execution.accounts[source].balances, before.balances);
+
+    execution.multisig.insert(source.clone(), policy);
+    tx.apply_with_partial_verify(&hash, &mut execution).await.unwrap();
+    assert_eq!(execution.accounts[source].nonce, before.nonce + 1);
 }
 
 /// A TX whose nonce doesn't match what the chain state expects must be rejected.
@@ -944,6 +974,13 @@ async fn test_multisig_required_not_provided() {
         matches!(result, Err(VerificationStateError::VerificationError(VerificationError::MultiSigNotFound))),
         "expected MultiSigNotFound, got: {:?}", result
     );
+    let before = state.accounts[tx.get_source()].clone();
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut state).await,
+        Err(VerificationStateError::VerificationError(VerificationError::MultiSigNotFound))
+    ));
+    assert_eq!(state.accounts[tx.get_source()].nonce, before.nonce);
+    assert_eq!(state.accounts[tx.get_source()].balances, before.balances);
 }
 
 /// Multisig signatures from a key that is not a registered participant must be
