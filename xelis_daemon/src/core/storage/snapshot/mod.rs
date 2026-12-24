@@ -161,9 +161,9 @@ impl<C: Hash + Eq> Snapshot<C> {
         batch.contains(key)
     }
 
-    /// Check if a key is present in our snapshot, defaulting to false
-    pub fn contains_key<K: AsRef<[u8]>>(&self, column: C, key: K) -> bool {
-        self.contains(column, key).unwrap_or(false)
+    /// Check if a key was written or deleted in our snapshot
+    pub fn is_overwritten<K: AsRef<[u8]>>(&self, column: C, key: K) -> bool {
+        self.contains(column, key).is_some()
     }
 
     // Lazy interator over raw keys and values as BytesView

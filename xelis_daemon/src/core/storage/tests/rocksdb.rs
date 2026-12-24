@@ -510,6 +510,14 @@ async fn test_rocksdb_nested_snapshot_wrapper() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_rocksdb_snapshot_replaced_blocks() -> Result<()> {
+    let data = TestData::new()?;
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let storage = new_rocksdb_storage(data.network, temp_dir.path().to_str().unwrap())?;
+    test_snapshot_replaced_blocks(storage, &data).await
+}
+
+#[tokio::test]
 async fn test_rocksdb_rw_snapshot_wrapper() -> Result<()> {
     let data = TestData::new()?;
     let temp_dir = TempDir::with_prefix("storage_test")?;
@@ -522,4 +530,12 @@ async fn test_rocksdb_snapshot_event_listeners() -> Result<()> {
     let temp_dir = TempDir::with_prefix("storage_test")?;
     let storage = new_rocksdb_storage(Network::Devnet, temp_dir.path().to_str().unwrap())?;
     test_snapshot_event_listeners(storage).await
+}
+
+#[tokio::test]
+async fn test_rocksdb_snapshot_reloaded_caches() -> Result<()> {
+    let data = TestData::new()?;
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let storage = new_rocksdb_storage(data.network, temp_dir.path().to_str().unwrap())?;
+    test_snapshot_reloaded_caches(storage, &data).await
 }

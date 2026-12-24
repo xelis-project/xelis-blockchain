@@ -382,3 +382,10 @@ async fn test_memory_snapshot_event_listeners() -> Result<()> {
     let storage = MemoryStorage::new(Network::Devnet, 1);
     test_snapshot_event_listeners(storage).await
 }
+
+#[tokio::test]
+async fn test_memory_snapshot_reloaded_caches() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_snapshot_reloaded_caches(storage, &data).await
+}

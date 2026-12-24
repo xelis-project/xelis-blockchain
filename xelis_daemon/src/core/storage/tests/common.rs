@@ -2860,6 +2860,48 @@ pub async fn test_nested_snapshot_wrapper<S: Storage>(mut storage: S, data: &Tes
     Ok(())
 }
 
+// The blocks cached before the snapshot must not be served once deleted or replaced in it
+pub async fn test_snapshot_replaced_blocks<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+    let second = add_ordered_block(&mut storage, data, 2, 2).await?;
+
+    for apply in [false, true] {
+        assert_ordered_blocks(&storage, &[&first, &second], &[]).await?;
+        assert!(storage.get_block_header_by_hash(&second).await.is_ok());
+
+        storage.start_snapshot().await?;
+
+        // Reorder without deleting first, like a DAG reorg
+        let replacement = add_ordered_block(&mut storage, data, 3, 2).await?;
+        assert_ordered_blocks(&storage, &[&first, &replacement], &[&second]).await?;
+
+        // It must delete the current block, not the one replaced
+        let (deleted, _) = storage.delete_block_at_topoheight(2).await?;
+        assert_eq!(deleted, replacement);
+        assert!(!storage.has_block_with_hash(&replacement).await?);
+        assert!(storage.has_block_with_hash(&second).await?);
+
+        storage.delete_block_by_hash(&second).await?;
+        let replacement = add_ordered_block(&mut storage, data, 4, 2).await?;
+        storage.delete_dag_order_above_topoheight(1).await?;
+        assert!(!storage.has_hash_at_topoheight(2).await?);
+        assert!(storage.get_hash_at_topo_height(2).await.is_err());
+        storage.set_topo_height_for_block(&replacement, 2).await?;
+        assert_ordered_blocks(&storage, &[&first, &replacement], &[&second]).await?;
+        assert!(!storage.has_block_with_hash(&second).await?);
+        assert!(storage.get_block_header_by_hash(&second).await.is_err());
+
+        storage.end_snapshot(apply).await?;
+        if apply {
+            assert_ordered_blocks(&storage, &[&first, &replacement], &[&second]).await?;
+            assert!(!storage.has_block_with_hash(&second).await?);
+            assert!(storage.get_block_header_by_hash(&second).await.is_err());
+        }
+    }
+
+    Ok(())
+}
+
 // Used by the chain sync: the storage is released between each block
 pub async fn test_rw_snapshot_wrapper<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
     let first = add_ordered_block(&mut storage, data, 1, 1).await?;
@@ -2925,6 +2967,24 @@ pub async fn test_snapshot_event_listeners<S: Storage>(mut storage: S) -> Result
         assert_eq!((event_id, &found), (7, listener));
         assert!(stream.next().await.is_none());
     }
+
+    Ok(())
+}
+
+// Reloading the caches in a snapshot must not change those of the storage
+pub async fn test_snapshot_reloaded_caches<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    add_ordered_block(&mut storage, data, 1, 1).await?;
+
+    storage.start_snapshot().await?;
+    add_ordered_block(&mut storage, data, 2, 2).await?;
+    storage.set_pruned_topoheight(Some(1)).await?;
+    storage.clear_objects_cache().await?;
+    assert_eq!(storage.count_blocks().await?, 2);
+    assert_eq!(storage.get_pruned_topoheight().await?, Some(1));
+
+    storage.end_snapshot(false).await?;
+    assert_eq!(storage.count_blocks().await?, 1);
+    assert_eq!(storage.get_pruned_topoheight().await?, None);
 
     Ok(())
 }

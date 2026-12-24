@@ -31,7 +31,7 @@ use log::{debug, trace, info, error};
 use xelis_vm::tid;
 
 use super::{
-    cache::StorageCache,
+    cache::{ObjectsCache, StorageCache},
     providers::*,
     Storage,
     snapshot::{
@@ -77,6 +77,9 @@ impl std::cmp::Eq for TreeWrapper {}
 
 
 pub type Snapshot = InternalSnapshot<TreeWrapper>;
+
+// Select which cache to use for the data
+pub(super) type CacheSelector<K, V> = fn(&mut ObjectsCache) -> &mut Mutex<LruCache<K, V>>;
 
 // Constant keys used for extra Tree
 pub(super) const TIPS: &[u8; 4] = b"TIPS";
@@ -342,48 +345,49 @@ impl SledStorage {
         }
     }
 
-    // Load all the needed cache and counters in memory from disk 
+    // Load all the needed cache and counters in memory from disk
+    // If we have a snapshot, only its own cache is updated
     pub fn load_cache_from_disk(&mut self) -> Result<(), BlockchainError> {
         // Load the pruned topoheight from disk if available
         if let Some(pruned_topoheight) = self.load_optional_from_disk::<u64, _>(&self.extra, PRUNED_TOPOHEIGHT)? {
             debug!("Found pruned topoheight: {}", pruned_topoheight);
-            self.cache.chain.pruned_topoheight = Some(pruned_topoheight);
+            self.cache_mut().chain.pruned_topoheight = Some(pruned_topoheight);
         }
 
         // Load the assets count from disk if available
         if let Some(assets_count) = self.load_optional_from_disk::<u64, _>(&self.extra, ASSETS_COUNT)? {
             debug!("Found assets count: {}", assets_count);
-            self.cache.assets_count = assets_count;
+            self.cache_mut().assets_count = assets_count;
         }
 
         // Load the txs count from disk if available
         if let Some(txs_count) = self.load_optional_from_disk::<u64, _>(&self.extra, TXS_COUNT)? {
             debug!("Found txs count: {}", txs_count);
-            self.cache.transactions_count = txs_count;
+            self.cache_mut().transactions_count = txs_count;
         }
 
         // Load the blocks count from disk if available
         if let Some(blocks_count) = self.load_optional_from_disk::<u64, _>(&self.extra, BLOCKS_COUNT)? {
             debug!("Found blocks count: {}", blocks_count);
-            self.cache.blocks_count = blocks_count;
+            self.cache_mut().blocks_count = blocks_count;
         }
 
         // Load the accounts count from disk if available
         if let Some(accounts_count) = self.load_optional_from_disk::<u64, _>(&self.extra, ACCOUNTS_COUNT)? {
             debug!("Found accounts count: {}", accounts_count);
-            self.cache.accounts_count = accounts_count;
+            self.cache_mut().accounts_count = accounts_count;
         }
 
         // Load the blocks execution count from disk if available
         if let Some(blocks_execution_count) = self.load_optional_from_disk::<u64, _>(&self.extra, BLOCKS_EXECUTION_ORDER_COUNT)? {
             debug!("Found blocks execution count: {}", blocks_execution_count);
-            self.cache.blocks_execution_count = blocks_execution_count;
+            self.cache_mut().blocks_execution_count = blocks_execution_count;
         }
 
         // Load the contracts count from disk if available
         if let Some(contracts_count) = self.load_optional_from_disk::<u64, _>(&self.extra, CONTRACTS_COUNT)? {
             debug!("Found contracts count: {}", contracts_count);
-            self.cache.contracts_count = contracts_count;
+            self.cache_mut().contracts_count = contracts_count;
         }
 
         Ok(())
@@ -592,14 +596,14 @@ impl SledStorage {
 
     // Load from disk and cache the value
     // Or load it from cache if available
-    // Note that the Snapshot has no cache and is priority over the cache
-    // This mean, cache is never used if a snapshot is available
+    // Note that the cache must be the one from the current view (see `cache()`)
+    // and that its never used for the data written or deleted in the snapshot
     pub(super) async fn get_cacheable_arc_data<K: Eq + StdHash + Serializer + Clone, V: Serializer>(&self, tree: &Tree, cache: Option<&Mutex<LruCache<K, Arc<V>>>>, key: &K, context: DiskContext) -> Result<Immutable<V>, BlockchainError> {
         trace!("get cacheable arc data {:?}", context);
         let key_bytes = key.to_bytes()?;
         let value = if let Some(cache) = cache.as_ref()
             .filter(|_| self.snapshot.as_ref()
-                .map(|s| !s.contains_key(tree.into(), &key_bytes))
+                .map(|s| !s.is_overwritten(tree.into(), &key_bytes))
                 .unwrap_or(true)
             )
         {
@@ -629,7 +633,7 @@ impl SledStorage {
         let key_bytes = key.to_bytes()?;
         let value = if let Some(cache) = cache.as_ref()
             .filter(|_| self.snapshot.as_ref()
-                .map_or(true, |s| !s.contains_key(tree.into(), &key_bytes))
+                .map_or(true, |s| !s.is_overwritten(tree.into(), &key_bytes))
             )
         {
             trace!("load optional from cache");
@@ -663,12 +667,25 @@ impl SledStorage {
             .ok_or_else(|| BlockchainError::NotFoundOnDisk(DiskContext::LoadData))
     }
 
-    pub(super) async fn delete_cacheable_data<K: Eq + StdHash + Serializer + Clone, V: Serializer>(snapshot: Option<&mut Snapshot>, tree: &Tree, cache: Option<&mut Mutex<LruCache<K, V>>>, key: &K) -> Result<V, BlockchainError> {
+    // Retrieve the cache of the current view: the snapshot has its own copy
+    fn select_cache<'a, K: Eq + StdHash, V>(snapshot: Option<&'a mut Snapshot>, cache: &'a mut StorageCache, selector: Option<CacheSelector<K, V>>) -> Option<&'a mut LruCache<K, V>> {
+        let cache = match snapshot {
+            Some(snapshot) => &mut snapshot.cache,
+            None => cache
+        };
+
+        cache.objects.as_mut()
+            .zip(selector)
+            .map(|(objects, selector)| selector(objects).get_mut())
+    }
+
+    // Delete a cacheable data from disk and from the cache of the current view
+    pub(super) async fn delete_cacheable_data<K: Eq + StdHash + Serializer + Clone, V: Serializer>(mut snapshot: Option<&mut Snapshot>, cache: &mut StorageCache, tree: &Tree, selector: Option<CacheSelector<K, V>>, key: &K) -> Result<V, BlockchainError> {
         trace!("delete cacheable data");
 
         let k = key.to_bytes()?;
-        if let Some(cache) = cache {
-            if let Some(v) = cache.get_mut().pop(key) {
+        if let Some(cache) = Self::select_cache(snapshot.as_deref_mut(), cache, selector) {
+            if let Some(v) = cache.pop(key) {
                 trace!("data has been deleted from cache");
 
                 Self::remove_from_disk_without_reading(snapshot, tree, &k)?;
@@ -686,15 +703,15 @@ impl SledStorage {
     }
 
     // Delete a cacheable data from disk and cache behind a Arc
-    pub(super) async fn delete_arc_cacheable_data<K: Eq + StdHash + Serializer + Clone, V: Serializer>(snapshot: Option<&mut Snapshot>, tree: &Tree, cache: Option<&mut Mutex<LruCache<K, Arc<V>>>>, key: &K) -> Result<Immutable<V>, BlockchainError> {
+    pub(super) async fn delete_arc_cacheable_data<K: Eq + StdHash + Serializer + Clone, V: Serializer>(mut snapshot: Option<&mut Snapshot>, cache: &mut StorageCache, tree: &Tree, selector: Option<CacheSelector<K, Arc<V>>>, key: &K) -> Result<Immutable<V>, BlockchainError> {
         trace!("delete arc cacheable data");
-        let value = match Self::remove_from_disk::<V, _>(snapshot, tree, &key.to_bytes()?)? {
+        let value = match Self::remove_from_disk::<V, _>(snapshot.as_deref_mut(), tree, &key.to_bytes()?)? {
             Some(data) => data,
             None => return Err(BlockchainError::NotFoundOnDisk(DiskContext::DeleteData))
         };
 
-        if let Some(cache) = cache {
-            if let Some(v) = cache.get_mut().pop(key) {
+        if let Some(cache) = Self::select_cache(snapshot, cache, selector) {
+            if let Some(v) = cache.pop(key) {
                 trace!("data has been deleted from arc cache");
                 return Ok(Immutable::Arc(v))
             }
@@ -757,21 +774,21 @@ impl Storage for SledStorage {
         trace!("Delete block at topoheight {topoheight}");
 
         // delete topoheight<->hash pointers
-        let hash = Self::delete_cacheable_data(self.snapshot.as_mut(), &self.hash_at_topo, self.cache.objects.as_mut().map(|o| &mut o.hash_at_topo_cache), &topoheight).await?;
+        let hash = Self::delete_cacheable_data(self.snapshot.as_mut(), &mut self.cache, &self.hash_at_topo, Some(|o| &mut o.hash_at_topo_cache), &topoheight).await?;
 
         trace!("Deleting block execution order");
         Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.blocks_execution_order, hash.as_bytes())?;
 
         trace!("Hash is {hash} at topo {topoheight}");
 
-        Self::delete_cacheable_data::<Hash, u64>(self.snapshot.as_mut(), &self.topo_by_hash, self.cache.objects.as_mut().map(|o| &mut o.topo_by_hash_cache), &hash).await?;
+        Self::delete_cacheable_data::<Hash, u64>(self.snapshot.as_mut(), &mut self.cache, &self.topo_by_hash, Some(|o| &mut o.topo_by_hash_cache), &hash).await?;
 
         trace!("deleting block header {}", hash);
         let block = self.delete_block_by_hash(&hash).await?;
         trace!("block header deleted successfully");
 
         trace!("Deleting topoheight metadata");
-        let _: () = Self::delete_cacheable_data(self.snapshot.as_mut(), &self.topoheight_metadata, None, &topoheight).await?;
+        let _: () = Self::delete_cacheable_data(self.snapshot.as_mut(), &mut self.cache, &self.topoheight_metadata, None, &topoheight).await?;
 
         for tx_hash in block.get_transactions() {
             if self.is_tx_executed_in_block(tx_hash, &hash).await? {
@@ -783,7 +800,7 @@ impl Storage for SledStorage {
             // Because the TX is not linked to any other block, we can safely delete that block
             if !self.is_tx_linked_to_blocks(&tx_hash).await? {
                 trace!("Deleting TX {} in block {}", tx_hash, hash);
-                let _: Immutable<Transaction> = Self::delete_arc_cacheable_data(self.snapshot.as_mut(), &self.transactions, self.cache.objects.as_mut().map(|o| &mut o.transactions_cache), tx_hash).await?;
+                let _: Immutable<Transaction> = Self::delete_arc_cacheable_data(self.snapshot.as_mut(), &mut self.cache, &self.transactions, Some(|o| &mut o.transactions_cache), tx_hash).await?;
             }
         }
 
