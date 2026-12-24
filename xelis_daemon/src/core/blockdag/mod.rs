@@ -381,7 +381,7 @@ where
             if is_sync_block_at_height(provider, &tip_hash, best_height, block_version).await? {
                 let block_height = provider.get_height_for_block_hash(&tip_hash).await?;
                 bases.insert(tip_hash.clone(), block_height);
-                continue;
+                continue 'main;
             }
 
             if !processed.contains(tip_hash) {
