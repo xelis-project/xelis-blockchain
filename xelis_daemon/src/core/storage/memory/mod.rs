@@ -98,9 +98,10 @@ pub(crate) struct BlockMetadata {
 pub struct MemoryStorage {
     network: Network,
     concurrency: usize,
+    // Current state, it includes the changes of the snapshot if there is one
     state: MemoryStorageState,
-    // Snapshot support: active snapshot marker (for RwSnapshotWrapper swap semantics)
-    snapshot: Option<MemoryStorageState>,
+    // State without the snapshot, only set while a snapshot is active
+    base: Option<MemoryStorageState>,
 }
 
 // A full clone of MemoryStorage's mutable data fields, used for snapshot/rollback.
@@ -180,7 +181,7 @@ impl MemoryStorage {
                 contract_logs: HashMap::new(),
                 scheduled_executions_per_topoheight: BTreeMap::new(),
             },
-            snapshot: None,
+            base: None,
         }
     }
 }

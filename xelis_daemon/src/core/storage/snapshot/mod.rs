@@ -7,12 +7,13 @@ use std::{
     collections::HashMap,
     error::Error as StdError,
     hash::Hash,
+    iter,
     ops::Bound
 };
 
 use anyhow::Context;
 use bytes::Bytes;
-use itertools::Either;
+use itertools::{Either, Itertools};
 use xelis_common::serializer::Serializer;
 use crate::core::{
     error::BlockchainError,
@@ -168,6 +169,7 @@ impl<C: Hash + Eq> Snapshot<C> {
     // Lazy interator over raw keys and values as BytesView
     /// Note that this iterator is not allocating or copying any data from it!
     /// The disk iterator must already respect the mode; the mode only filters snapshot writes.
+    /// Both are merged to keep the keys sorted in the direction of the mode.
     pub fn lazy_iter_raw<'a, I: AsRef<[u8]> + Into<BytesView<'a>> + 'a, E: StdError + Send + Sync + 'static>(
         &'a self,
         column: C,
@@ -176,6 +178,14 @@ impl<C: Hash + Eq> Snapshot<C> {
     ) -> impl Iterator<Item = Result<(BytesView<'a>, BytesView<'a>), BlockchainError>> + 'a {
         match self.trees.get(&column) {
             Some(tree) => {
+                let is_reverse = match mode {
+                    IteratorMode::Start => false,
+                    IteratorMode::End => true,
+                    IteratorMode::From(_, direction)
+                    | IteratorMode::WithPrefix(_, direction)
+                    | IteratorMode::Range { direction, .. } => matches!(direction, Direction::Reverse),
+                };
+
                 let disk_iter = iterator
                     .map(|res| {
                         let (key, value) = res.context("Internal error in snapshot iterator")?;
@@ -231,6 +241,10 @@ impl<C: Hash + Eq> Snapshot<C> {
                             .filter_map(|(k, v)| v.as_ref().map(|v| (k.into(), v.into())))
                         )
                     },
+                    // Not a valid range for the BTreeMap, while its an empty one on disk
+                    IteratorMode::Range { lower_bound: Some(lower), upper_bound: Some(upper), .. } if lower >= upper => {
+                        Box::new(iter::empty())
+                    },
                     IteratorMode::Range { lower_bound, upper_bound, direction } => {
                         let lower = lower_bound.map(|b| Bytes::from(b.to_vec()));
                         let upper = upper_bound.map(|b| Bytes::from(b.to_vec()));
@@ -255,7 +269,12 @@ impl<C: Hash + Eq> Snapshot<C> {
                 let mem_iter = mem_iter.into_iter()
                     .map(|(k, v)| Ok((k.into(), v.into())));
 
-                Either::Left(disk_iter.chain(mem_iter))
+                // A key can't be in both: those overwritten in our snapshot are skipped from the disk
+                Either::Left(disk_iter.merge_by(mem_iter, move |disk, mem| match (disk, mem) {
+                    (Ok((disk, _)), Ok((mem, _))) => (disk.as_ref() < mem.as_ref()) != is_reverse,
+                    // Report the errors as soon as possible
+                    (disk, _) => disk.is_err(),
+                }))
             },
             None => {
                 let disk_iter = iterator
@@ -321,7 +340,7 @@ impl<C: Hash + Eq> Snapshot<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{collections::BTreeMap, convert::Infallible};
     use super::*;
 
     fn disk_entries(keys: &[u8]) -> impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), Infallible>> + '_ {
@@ -396,5 +415,89 @@ mod tests {
         let error = snapshot.count_entries(0, failing_entries()).unwrap_err();
         assert_eq!(error.to_string(), "iterator failure");
         assert!(!snapshot.is_empty(0, failing_entries()).unwrap());
+    }
+
+    type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    // Iterate over the entries like the disk would do
+    fn select_entries(entries: &Entries, mode: IteratorMode) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let (reverse, filter): (bool, Box<dyn Fn(&[u8]) -> bool>) = match mode {
+            IteratorMode::Start => (false, Box::new(|_| true)),
+            IteratorMode::End => (true, Box::new(|_| true)),
+            IteratorMode::From(start, Direction::Forward) => (false, Box::new(move |k| k >= start)),
+            IteratorMode::From(start, Direction::Reverse) => (true, Box::new(move |k| k <= start)),
+            IteratorMode::WithPrefix(prefix, direction) => (matches!(direction, Direction::Reverse), Box::new(move |k| k.starts_with(prefix))),
+            IteratorMode::Range { lower_bound, upper_bound, direction } => (
+                matches!(direction, Direction::Reverse),
+                Box::new(move |k| lower_bound.is_none_or(|b| k >= b) && upper_bound.is_none_or(|b| k < b))
+            ),
+        };
+
+        let mut selected: Vec<_> = entries.iter()
+            .filter(|(k, _)| filter(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if reverse {
+            selected.reverse();
+        }
+
+        selected
+    }
+
+    #[test]
+    fn snapshot_iterator_is_the_same_as_once_written_on_disk() {
+        const KEYS: [[u8; 2]; 4] = [[1, 0], [1, 1], [2, 0], [2, 1]];
+
+        let mut modes = vec![IteratorMode::Start, IteratorMode::End];
+        for direction in [Direction::Forward, Direction::Reverse] {
+            modes.extend([
+                IteratorMode::From(&[1, 1], direction),
+                IteratorMode::From(&[1, 9], direction),
+                IteratorMode::WithPrefix(&[2], direction),
+            ]);
+            // The last one is an invalid range
+            for (lower_bound, upper_bound) in [(None, None), (Some(&[1, 1][..]), None), (None, Some(&[2, 1][..])), (Some(&[1, 1][..]), Some(&[2, 1][..])), (Some(&[2, 0][..]), Some(&[1, 0][..]))] {
+                modes.push(IteratorMode::Range { lower_bound, upper_bound, direction });
+            }
+        }
+
+        // Each key can be on disk or not, and is either untouched, written or deleted by the snapshot
+        for state in 0..6usize.pow(KEYS.len() as u32) {
+            let mut disk = Entries::new();
+            let mut expected = Entries::new();
+            let mut snapshot = Snapshot::new(StorageCache::default());
+            for (i, key) in KEYS.iter().enumerate() {
+                let state = state / 6usize.pow(i as u32) % 6;
+                if state >= 3 {
+                    disk.insert(key.to_vec(), vec![0]);
+                    expected.insert(key.to_vec(), vec![0]);
+                }
+
+                match state % 3 {
+                    1 => {
+                        snapshot.put(0u8, key.to_vec(), vec![1]);
+                        expected.insert(key.to_vec(), vec![1]);
+                    },
+                    2 => {
+                        snapshot.delete(0u8, key.to_vec());
+                        expected.remove(&key[..]);
+                    },
+                    _ => {}
+                }
+            }
+
+            for mode in &modes {
+                let iterator = select_entries(&disk, *mode).into_iter().map(Ok::<_, Infallible>);
+                let entries = snapshot.lazy_iter_raw(0, *mode, iterator)
+                    .map(|res| res.map(|(k, v)| (k.to_vec(), v.to_vec())))
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(entries, select_entries(&expected, *mode), "mode: {:?}, disk: {:?}", mode, disk);
+            }
+
+            let iterator = || select_entries(&disk, IteratorMode::Start).into_iter().map(Ok::<_, Infallible>);
+            assert_eq!(snapshot.count_entries(0, iterator()).unwrap(), expected.len());
+            assert_eq!(snapshot.is_empty(0, iterator()).unwrap(), expected.is_empty());
+        }
     }
 }

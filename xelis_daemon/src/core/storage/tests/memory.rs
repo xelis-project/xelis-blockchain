@@ -355,3 +355,30 @@ async fn test_memory_multisig_delete_versioned_below_topoheight() -> Result<()> 
     let storage = MemoryStorage::new(Network::Devnet, 1);
     test_multisig_delete_versioned_below_topoheight(storage).await
 }
+
+#[tokio::test]
+async fn test_memory_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_memory_nested_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_nested_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_memory_rw_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_rw_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_memory_snapshot_event_listeners() -> Result<()> {
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_snapshot_event_listeners(storage).await
+}

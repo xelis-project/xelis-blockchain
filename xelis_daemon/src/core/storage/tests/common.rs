@@ -6,13 +6,14 @@ use indexmap::IndexSet;
 use xelis_common::{
     account::{BalanceType, VersionedBalance, VersionedNonce},
     asset::{AssetData, AssetOwner, MaxSupplyMode, VersionedAssetData},
-    block::{BlockHeader, BlockVersion, EXTRA_NONCE_SIZE},
+    block::{BlockHeader, BlockVersion, TopoHeight, EXTRA_NONCE_SIZE},
     config::XELIS_ASSET,
     contract::{ContractLog, ContractLogs, ContractModule, EventCallbackRegistration, ScheduledExecution, ScheduledExecutionKind, Source},
     crypto::{Hash, KeyPair, PublicKey},
     difficulty::Difficulty,
     immutable::Immutable,
     network::Network,
+    tokio::sync::RwLock,
     transaction::MultiSigPayload,
     varuint::VarUint,
     versioned::Versioned
@@ -23,7 +24,11 @@ use xelis_vm::{
     Primitive,
     OwnedValue
 };
-use crate::core::storage::Storage;
+use crate::core::storage::{
+    snapshot::{RwSnapshotWrapper, SnapshotWrapper},
+    types::TopoHeightMetadata,
+    Storage
+};
 
 pub struct TestData {
     pub network: Network,
@@ -2759,6 +2764,167 @@ pub async fn test_scheduled_execution_prune_keeps_future_execution<S: Storage>(m
         }
     }
     assert!(found, "future execution must remain indexed by execution topoheight");
+
+    Ok(())
+}
+
+// Add an ordered block and move the chain cache on it
+async fn add_ordered_block<S: Storage>(storage: &mut S, data: &TestData, id: u8, topoheight: TopoHeight) -> Result<Hash> {
+    let hash = Hash::new([id; 32]);
+    let mut header = data.block_header.clone();
+    header.height = topoheight;
+    storage.save_block(
+        Arc::new(header), &[], Default::default(), Difficulty::zero(),
+        0u64.into(), VarUint::from(0u32), 0, Immutable::Owned(hash.clone())
+    ).await?;
+    storage.set_topo_height_for_block(&hash, topoheight).await?;
+    storage.set_metadata_at_topoheight(topoheight, TopoHeightMetadata {
+        block_reward: 0,
+        emitted_supply: 0,
+        total_fees: 0,
+        total_fees_burned: 0,
+        is_side_block: false,
+    }).await?;
+    storage.chain_cache_mut().await?.topoheight = topoheight;
+
+    Ok(hash)
+}
+
+// Verify that the chain is exactly made of these blocks, starting at topoheight 1
+async fn assert_ordered_blocks<S: Storage>(storage: &S, expected: &[&Hash], missing: &[&Hash]) -> Result<()> {
+    for (i, hash) in expected.iter().enumerate() {
+        let topoheight = i as u64 + 1;
+        assert_eq!(storage.get_hash_at_topo_height(topoheight).await?, **hash);
+        assert_eq!(storage.get_topo_height_for_hash(hash).await?, topoheight);
+        assert!(storage.is_block_topological_ordered(hash).await?);
+    }
+
+    for hash in missing {
+        assert!(!storage.is_block_topological_ordered(hash).await?, "block {} must not be ordered", hash);
+    }
+
+    assert!(!storage.has_hash_at_topoheight(expected.len() as u64 + 1).await?);
+    assert_eq!(storage.chain_cache().await.topoheight, expected.len() as u64);
+    Ok(())
+}
+
+pub async fn test_snapshot_wrapper<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+
+    // Not applied: everything is discarded
+    let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+    let second = add_ordered_block(&mut *wrapper, data, 2, 2).await?;
+    assert_ordered_blocks(&*wrapper, &[&first, &second], &[]).await?;
+    drop(wrapper);
+    assert!(!storage.has_snapshot().await?);
+    assert_ordered_blocks(&storage, &[&first], &[&second]).await?;
+
+    let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+    let second = add_ordered_block(&mut *wrapper, data, 2, 2).await?;
+    wrapper.apply().await?;
+    assert!(!storage.has_snapshot().await?);
+    assert_ordered_blocks(&storage, &[&first, &second], &[]).await
+}
+
+pub async fn test_nested_snapshot_wrapper<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+
+    for apply in [false, true] {
+        storage.start_snapshot().await?;
+        let second = add_ordered_block(&mut storage, data, 2, 2).await?;
+
+        // Not applied: only the changes of the outer snapshot stay
+        let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+        let third = add_ordered_block(&mut *wrapper, data, 3, 3).await?;
+        assert_ordered_blocks(&*wrapper, &[&first, &second, &third], &[]).await?;
+        drop(wrapper);
+        assert!(storage.has_snapshot().await?);
+        assert_ordered_blocks(&storage, &[&first, &second], &[&third]).await?;
+
+        // Applied: the outer snapshot has all the changes
+        let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+        let third = add_ordered_block(&mut *wrapper, data, 3, 3).await?;
+        wrapper.apply().await?;
+        assert!(storage.has_snapshot().await?);
+        assert_ordered_blocks(&storage, &[&first, &second, &third], &[]).await?;
+
+        // But only the outer snapshot can write them
+        storage.end_snapshot(apply).await?;
+        if apply {
+            assert_ordered_blocks(&storage, &[&first, &second, &third], &[]).await?;
+        } else {
+            assert_ordered_blocks(&storage, &[&first], &[&second, &third]).await?;
+        }
+    }
+
+    Ok(())
+}
+
+// Used by the chain sync: the storage is released between each block
+pub async fn test_rw_snapshot_wrapper<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+    let storage = RwLock::new(storage);
+
+    for (has_outer, apply) in [(false, false), (true, false), (true, true), (false, true)] {
+        if has_outer {
+            storage.write().await.start_snapshot().await?;
+        }
+
+        let wrapper = RwSnapshotWrapper::new(&storage);
+        let second = add_ordered_block(&mut *wrapper.lock().await?, data, 2, 2).await?;
+        assert_ordered_blocks(&*storage.read().await, &[&first], &[&second]).await?;
+
+        let third = {
+            let mut guard = wrapper.lock().await?;
+            let mut nested = SnapshotWrapper::new(&mut *guard, true).await?;
+            let third = add_ordered_block(&mut *nested, data, 3, 3).await?;
+            nested.apply().await?;
+            assert_ordered_blocks(&*guard, &[&first, &second, &third], &[]).await?;
+            third
+        };
+        assert_ordered_blocks(&*storage.read().await, &[&first], &[&second, &third]).await?;
+
+        wrapper.end(apply).await?;
+
+        let mut storage = storage.write().await;
+        if apply {
+            assert_ordered_blocks(&*storage, &[&first, &second, &third], &[]).await?;
+        } else {
+            assert_ordered_blocks(&*storage, &[&first], &[&second, &third]).await?;
+        }
+
+        // Nothing has been written if there is another snapshot
+        assert_eq!(storage.has_snapshot().await?, has_outer);
+        if has_outer {
+            storage.end_snapshot(false).await?;
+            assert_ordered_blocks(&*storage, &[&first], &[&second, &third]).await?;
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn test_snapshot_event_listeners<S: Storage>(mut storage: S) -> Result<()> {
+    let contracts = [Hash::new([1; 32]), Hash::new([2; 32])];
+    for contract in &contracts {
+        register_contract(&mut storage, contract, 0).await?;
+    }
+
+    // The next contract has a listener on disk, while the first one has it in the snapshot
+    let [first, second] = &contracts;
+    let callback = EventCallbackRegistration::new(0, 1000, Source::Contract(first.clone()));
+    storage.set_last_contract_event_callback(second, 7, first, Versioned::new(Some(callback.clone()), None), 1).await?;
+    storage.start_snapshot().await?;
+    storage.set_last_contract_event_callback(first, 7, second, Versioned::new(Some(callback), None), 2).await?;
+
+    for (contract, listener) in [(first, second), (second, first)] {
+        let stream = storage.get_listeners_for_contract_events(contract, 0, 10).await?;
+        pin_mut!(stream);
+        let (event_id, found, _) = stream.next().await
+            .context("listener not found")??;
+        assert_eq!((event_id, &found), (7, listener));
+        assert!(stream.next().await.is_none());
+    }
 
     Ok(())
 }

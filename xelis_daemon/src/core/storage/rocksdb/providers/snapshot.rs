@@ -21,13 +21,18 @@ impl SnapshotProvider for RocksStorage {
 
     async fn start_snapshot(&mut self) -> Result<Option<Snapshot>, BlockchainError> {
         trace!("start snapshot");
-        let previous_snapshot = self.snapshot.clone();
-
-        if previous_snapshot.is_none() {
-            trace!("Creating new snapshot");
-            let snapshot = Snapshot::new(self.cache.clone_mut());
-            self.snapshot = Some(snapshot);
-        }
+        let mut previous_snapshot = self.snapshot.take();
+        let snapshot = match previous_snapshot.as_mut() {
+            Some(previous) => {
+                trace!("Forking current snapshot");
+                previous.clone_mut()
+            },
+            None => {
+                trace!("Creating new snapshot");
+                Snapshot::new(self.cache.clone_mut())
+            }
+        };
+        self.snapshot = Some(snapshot);
 
         Ok(previous_snapshot)
     }

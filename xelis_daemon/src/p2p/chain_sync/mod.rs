@@ -683,11 +683,7 @@ impl<S: Storage> P2pServer<S> {
 
                     {
                         let _permit = self.blockchain.storage_semaphore().acquire().await?;
-                        debug!("locking storage write mode for commit point");
-                        let mut storage = storage.lock().await?;
-                        debug!("locked storage write mode for commit point");
-
-                        storage.end_snapshot(apply).await?;
+                        storage.end(apply).await?;
                         info!("Commit point ended for chain validator, apply: {}", apply);
                     }
 

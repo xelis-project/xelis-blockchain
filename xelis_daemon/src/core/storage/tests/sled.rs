@@ -494,3 +494,34 @@ async fn test_sled_multisig_delete_versioned_below_topoheight() -> Result<()> {
     let storage = new_sled_storage(Network::Devnet, temp_dir.path().to_str().unwrap())?;
     test_multisig_delete_versioned_below_topoheight(storage).await
 }
+
+#[tokio::test]
+async fn test_sled_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let storage = new_sled_storage(data.network, temp_dir.path().to_str().unwrap())?;
+    test_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_sled_nested_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let storage = new_sled_storage(data.network, temp_dir.path().to_str().unwrap())?;
+    test_nested_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_sled_rw_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let storage = new_sled_storage(data.network, temp_dir.path().to_str().unwrap())?;
+    test_rw_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_sled_snapshot_event_listeners() -> Result<()> {
+    let temp_dir = TempDir::with_prefix("storage_test")?;
+    let storage = new_sled_storage(Network::Devnet, temp_dir.path().to_str().unwrap())?;
+    test_snapshot_event_listeners(storage).await
+}
