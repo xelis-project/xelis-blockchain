@@ -39,7 +39,7 @@ pub fn transcript_new(_: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_
         .as_ref(heap)
         .as_bytes()?;
 
-    context.increase_gas_usage(label.len() as u64 * 16)?;
+    context.increase_gas_usage(label.len() as u64 * 2)?;
 
     let transcript = OpaqueTranscript(Transcript::new(&label));
     Ok(SysCallResult::Return(transcript.into()))
@@ -54,7 +54,7 @@ pub fn transcript_challenge_scalar(zelf: FnInstance, params: FnParams<'_>, _: &M
             .as_ref(heap)
             .as_bytes()?;
 
-        context.increase_gas_usage(label.len() as u64 * 16)?;
+        context.increase_gas_usage(label.len() as u64 * 2)?;
 
         let scalar = zelf.0.challenge_scalar(&label);
         Ok(SysCallResult::Return(OpaqueScalar(scalar).into()))
@@ -82,7 +82,8 @@ pub fn transcript_challenge_bytes(zelf: FnInstance, params: FnParams<'_>, _: &Mo
             return Err(EnvironmentError::Static("Bytes length must not exceed 256 bytes"));
         }
 
-        context.increase_gas_usage((label.len() as u64 + bytes_len as u64) * 16)?;
+        context.increase_gas_usage(label.len() as u64 * 2)?;
+        context.increase_gas_usage(bytes_len as u64 * 5)?;
 
         let mut buffer = vec![0u8; bytes_len as usize];
         zelf.0.challenge_bytes(&label, &mut buffer);
@@ -104,7 +105,7 @@ pub fn transcript_append_message(zelf: FnInstance, params: FnParams<'_>, _: &Mod
             .as_ref(heap)
             .as_bytes()?;
 
-        context.increase_gas_usage((label.len() + message.len()) as u64 * 16)?;
+        context.increase_gas_usage((label.len() + message.len()) as u64 * 2)?;
 
         zelf.0.append_message(&label, &message);
 
@@ -121,16 +122,13 @@ pub fn transcript_append_point(zelf: FnInstance, params: FnParams<'_>, _: &Modul
             .as_ref(heap)
             .as_bytes()?;
 
-        context.increase_gas_usage(label.len() as u64 * 16)?;
+        context.increase_gas_usage(label.len() as u64 * 2)?;
 
-        // clone for borrow checker, as we need to borrow the point mutably later
-        let label = label.clone();
+        let point: &OpaqueRistrettoPoint = params[1]
+            .as_ref(heap)
+            .as_opaque_type()?;
 
-        let point: &mut OpaqueRistrettoPoint = params[1]
-            .as_mut(heap)
-            .as_opaque_type_mut()?;
-
-        zelf.0.append_point(&label, point.compressed_mut(context)?);
+        zelf.0.append_point(&label, &point.compressed());
 
         Ok(SysCallResult::None)
     })

@@ -144,18 +144,7 @@ pub fn blake3_fn(_: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, co
         .as_ref(heap)
         .as_bytes()?;
 
-    // Full 4 KiB groups use the SIMD path; the tail uses scalar blocks.
-    let length = input.len() as u64;
-    let groups = length / 4_096;
-    let tail = length % 4_096;
-    let tail_blocks = tail.div_ceil(64).saturating_sub(1);
-    let scalar_work = tail_blocks.min(15) * 330 + tail_blocks.saturating_sub(15) * 220;
-    let gas = if groups == 0 {
-        scalar_work
-    } else {
-        2_100 + groups * 4_000 + if tail == 0 { 0 } else { 800 + scalar_work }
-    };
-    context.increase_gas_usage(gas)?;
+    context.increase_gas_usage(input.len() as u64)?;
 
     let hash = hash(&input);
     Ok(SysCallResult::Return(RuntimeValue::Opaque(hash.into()).into()))

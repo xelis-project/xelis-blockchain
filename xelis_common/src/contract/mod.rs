@@ -675,7 +675,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             hash_type.clone(),
             vec![("input", Type::Bytes)],
             unsafe { FunctionHandler::sync_unchecked(blake3_fn) },
-            850,
+            6_000,
             Some(hash_type.clone()),
             "Computes the BLAKE3 hash of the input bytes."
         );
@@ -1100,7 +1100,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             Some(ristretto_type.clone()),
             vec![],
             unsafe { FunctionHandler::sync_unchecked(ristretto_is_identity) },
-            750,
+            10,
             Some(Type::Bool),
             "Returns whether the point is the identity."
         );
@@ -1111,7 +1111,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             ristretto_type.clone(),
             vec![],
             unsafe { FunctionHandler::sync_unchecked(ristretto_identity) },
-            340,
+            100,
             Some(ristretto_type.clone()),
             "Returns the identity Ristretto point."
         );
@@ -1124,7 +1124,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("value", scalar_type.clone())
             ],
             unsafe { FunctionHandler::sync_unchecked(ristretto_add_scalar) },
-            150_000,
+            28_000,
             Some(ristretto_type.clone()),
             "Returns this point plus the scalar multiplied by the base point."
         );
@@ -1148,7 +1148,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("value", ristretto_type.clone())
             ],
             unsafe { FunctionHandler::sync_unchecked(ristretto_add) },
-            23_000,
+            10_000,
             Some(ristretto_type.clone()),
             "Returns the sum of this point and another point."
         );
@@ -1172,7 +1172,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("value", scalar_type.clone())
             ],
             unsafe { FunctionHandler::sync_unchecked(ristretto_mul_scalar) },
-            150_000,
+            40_000,
             Some(ristretto_type.clone()),
             "Returns this point multiplied by a scalar."
         );
@@ -1194,7 +1194,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             ristretto_type.clone(),
             vec![("bytes", Type::Bytes)],
             unsafe { FunctionHandler::sync_unchecked(ristretto_from_bytes) },
-            500,
+            3_000,
             Some(ristretto_type.clone()),
             "Deserializes a Ristretto point from bytes."
         );
@@ -1204,7 +1204,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             Some(ristretto_type.clone()),
             vec![],
             unsafe { FunctionHandler::sync_unchecked(ristretto_to_bytes) },
-            750,
+            3_000,
             Some(Type::Bytes),
             "Serializes the Ristretto point to bytes."
         );
@@ -1243,7 +1243,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             Some(scalar_type.clone()),
             vec![],
             unsafe { FunctionHandler::sync_unchecked(scalar_is_zero) },
-            760,
+            2,
             Some(Type::Bool),
             "Returns whether the scalar is zero."
         );
@@ -1312,7 +1312,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             scalar_type.clone(),
             vec![("bytes", Type::Bytes)],
             unsafe { FunctionHandler::sync_unchecked(scalar_from_bytes) },
-            1_140,
+            300,
             Some(Type::Optional(Box::new(scalar_type.clone()))),
             "Deserializes a scalar from bytes, if valid."
         );
@@ -1336,7 +1336,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             transcript_type.clone(),
             vec![("label", Type::Bytes)],
             unsafe { FunctionHandler::sync_unchecked(transcript_new) },
-            2_600,
+            1_000,
             Some(transcript_type.clone()),
             "Creates a transcript with the given label."
         );
@@ -1347,7 +1347,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             Some(transcript_type.clone()),
             vec![("label", Type::Bytes)],
             unsafe { FunctionHandler::sync_unchecked(transcript_challenge_scalar) },
-            3_900,
+            1_500,
             Some(scalar_type.clone()),
             "Derives a challenge scalar from the transcript with the given label."
         );
@@ -1361,7 +1361,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("n", Type::U32),
             ],
             unsafe { FunctionHandler::sync_unchecked(transcript_challenge_bytes) },
-            3_100,
+            1_400,
             Some(Type::Bytes),
             "Derives challenge bytes from the transcript with the given label and length."
         );
@@ -1389,7 +1389,7 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("point", ristretto_type.clone()),
             ],
             unsafe { FunctionHandler::sync_unchecked(transcript_append_point) },
-            1_350,
+            500,
             None,
             "Appends a labeled Ristretto point to the transcript."
         );

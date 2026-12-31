@@ -336,12 +336,12 @@ pub fn ristretto_from_bytes(_: FnInstance, params: FnParams<'_>, _: &ModuleMetad
     Ok(SysCallResult::Return(point.into()))
 }
 
-pub fn ristretto_to_bytes(zelf: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+pub fn ristretto_to_bytes(zelf: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let zelf = zelf?;
     heap.with_value(zelf, |zelf, _heap| {
-        let zelf: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
+        let zelf: &OpaqueRistrettoPoint = zelf.as_opaque_type()?;
 
-        let compressed = zelf.compressed_mut(context)?;
+        let compressed = zelf.compressed();
 
         let bytes = compressed.as_bytes().to_vec();
         Ok(SysCallResult::Return(RuntimeValue::Bytes(bytes).into()))
