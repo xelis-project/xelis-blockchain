@@ -10,7 +10,7 @@ use xelis_common::{
     config::{init, VERSION, XELIS_ASSET, FEE_PER_KB},
     context::Context,
     block::Block,
-    contract::vm::HOOK_CONSTRUCTOR_ID,
+    contract::{vm::HOOK_CONSTRUCTOR_ID, ContractLog, ScheduledExecutionKindLog},
     crypto::{
         Address,
         Hashable
@@ -54,7 +54,7 @@ use xelis_daemon::core::{
         BroadcastOption,
         PreVerifyBlock,
     },
-    blockdag,
+    blockdag::{self, VerificationOrder},
     config::StorageBackend,
     hard_fork::{
         get_block_time_target_for_version,
@@ -71,7 +71,7 @@ use xelis_daemon::core::storage::RocksStorage;
 use xelis_daemon::core::storage::SledStorage;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -251,6 +251,7 @@ async fn run_prompt<S: Storage>(prompt: ShareablePrompt, blockchain: Arc<Blockch
     command_manager.add_command(Command::new("request_peers_inventory", "Request peers inventory", CommandHandler::Async(async_handler!(request_peers_inventory::<S>))))?;
     command_manager.add_command(Command::new("snapshot_mode", "Force to be in snapshot mode (memory only)", CommandHandler::Async(async_handler!(snapshot_mode::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("inspect_contract", "Inspect a smart contract by its hash", vec![Arg::new("contract", ArgType::Hash), Arg::new("show-storage", ArgType::Bool)], CommandHandler::Async(async_handler!(inspect_contract::<S>))))?;
+    command_manager.add_command(Command::with_required_arguments("list_scheduled_executions", "List scheduled executions that ran at a topoheight and their logs", vec![Arg::new("topoheight", ArgType::Number)], CommandHandler::Async(async_handler!(list_scheduled_executions::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("show_mempool", "Show information about the mempool", vec![Arg::new("show_transactions", ArgType::Bool)], CommandHandler::Async(async_handler!(show_mempool::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("import_block", "Import a block in hexadecimal format", vec![Arg::new("hex", ArgType::String)], CommandHandler::Async(async_handler!(import_block::<S>))))?;
     command_manager.add_command(Command::with_optional_arguments("import_tx", "Import a TX in hexadecimal format", vec![Arg::new("hex", ArgType::String)], CommandHandler::Async(async_handler!(import_tx::<S>))))?;
@@ -510,10 +511,12 @@ async fn verify_chain<S: Storage>(manager: &CommandManager, mut args: ArgumentMa
             let (required_base_fee, _) = blockchain.get_required_base_fee(&*storage, header.get_tips().iter()).await
                 .context("Error while calculating required base fee")?;
 
-            let base_height = blockdag::find_common_base_height(&*storage, header.get_tips(), header.get_version()).await
+            let (base, base_height) = blockdag::find_common_base(&*storage, header.get_tips(), header.get_version()).await
                 .context("Error while finding common base for tx verification")?;
 
-            let mut state = ChainState::new(&*storage, blockchain.get_contract_environments(), 0, topo.saturating_sub(1), topo, header.get_version(), required_base_fee, base_height);
+            let order = VerificationOrder::new(&*storage, &header, &base, topo.saturating_sub(1), topo).await
+                .context("Error while retrieving block ancestors")?;
+            let mut state = ChainState::new_for_block(&*storage, blockchain.get_contract_environments(), 0, &order, header.get_version(), required_base_fee, base_height);
             Transaction::verify_batch(txs.iter().map(|(tx, hash)| (tx, *hash)), &mut state, &NoZKPCache::default()).await
                 .context("Error while verifying txs")?;
 
@@ -534,7 +537,7 @@ async fn show_emitted_supply_at_topoheight<S: Storage>(manager: &CommandManager,
     let topoheight: u64 = if args.has_argument("topoheight") {
         args.get_value("topoheight")?.to_number()?
     } else {
-        blockchain.get_topo_height().await
+        storage.chain_cache().await.topoheight
     };
 
     let supply = storage.get_emitted_supply_at_topo_height(topoheight).await
@@ -696,6 +699,7 @@ async fn show_mempool<S: Storage>(manager: &CommandManager, mut args: ArgumentMa
     let context = manager.get_context().lock()?;
     let blockchain: &Arc<Blockchain<S>> = context.get()?;
     let mempool = blockchain.get_mempool().read().await;
+    let mempool = mempool.read().await;
 
     manager.message("Mempool:");
     manager.message(format!("- Transactions: {}", mempool.get_txs().iter().len()));
@@ -794,6 +798,7 @@ async fn broadcast_txs<S: Storage>(manager: &CommandManager, _: ArgumentManager)
     // due to the broadcast_tx_hash locking storage for ping.
     let txs = {
         let mempool = blockchain.get_mempool().read().await;
+        let mempool = mempool.read().await;
         mempool.get_txs()
             .keys()
             .cloned()
@@ -1372,7 +1377,7 @@ async fn dump_tx<S: Storage>(manager: &CommandManager, mut arguments: ArgumentMa
     let storage = blockchain.get_storage().read().await;
     let hash = arguments.get_value("hash")?.to_hash()?;
     let tx = storage.get_transaction(&hash).await.context("Error while retrieving transaction")?;
-    let hex = tx.to_hex();
+    let hex = tx.to_hex()?;
     manager.message(format!("TX: {}", hex));
 
     Ok(())
@@ -1384,7 +1389,7 @@ async fn dump_block<S: Storage>(manager: &CommandManager, mut arguments: Argumen
     let storage = blockchain.get_storage().read().await;
     let hash = arguments.get_value("hash")?.to_hash()?;
     let block = storage.get_block_by_hash(&hash).await.context("Error while retrieving block")?;
-    let hex = block.to_hex();
+    let hex = block.to_hex()?;
     manager.message(format!("Block: {}", hex));
 
     Ok(())
@@ -1429,6 +1434,63 @@ async fn clear_mempool<S: Storage>(manager: &CommandManager, _: ArgumentManager)
     Ok(())
 }
 
+async fn list_scheduled_executions<S: Storage>(manager: &CommandManager, mut arguments: ArgumentManager) -> Result<(), CommandError> {
+    let topoheight = arguments.get_value("topoheight")?.to_number()?;
+    let context = manager.get_context().lock()?;
+    let blockchain: &Arc<Blockchain<S>> = context.get()?;
+    let storage = blockchain.get_storage().read().await;
+    let (block_hash, header) = storage.get_block_header_at_topoheight(topoheight).await
+        .context("Error while retrieving block header at topoheight")?;
+
+    let mut callers = VecDeque::new();
+    for entry in storage.get_contract_scheduled_executions_at_topoheight(topoheight).await
+        .context("Error while retrieving scheduled executions")?
+    {
+        let execution = entry.context("Error while reading scheduled execution")?;
+        callers.push_back((execution.hash.as_ref().clone(), Some((execution.contract, execution.chunk_id, "topoheight"))));
+    }
+
+    // Executed transactions can schedule block-end calls. Only show the calls themselves.
+    for hash in header.get_transactions() {
+        if storage.is_tx_executed_in_block(hash, &block_hash).await
+            .context("Error while checking transaction execution")?
+        {
+            callers.push_back((hash.clone(), None));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    while let Some((hash, execution)) = callers.pop_front() {
+        if !seen.insert(hash.clone()) || !storage.has_contract_logs_for_caller(&hash).await
+            .context("Error while checking for contract logs")?
+        {
+            continue;
+        }
+
+        let logs = storage.get_contract_logs_for_caller(&hash).await
+            .context("Error while retrieving contract logs")?;
+        if let Some((contract, chunk_id, kind)) = &execution {
+            count += 1;
+            manager.message(format!("Execution {} ({}), contract {}, chunk {}", hash, kind, contract, chunk_id));
+        }
+
+        for log in logs {
+            if execution.is_some() {
+                manager.message(format!("  - {:?}", log));
+            }
+
+            // Block-end executions can themselves trigger more callbacks.
+            if let ContractLog::ScheduledExecution { hash, contract, kind: ScheduledExecutionKindLog::BlockEnd { chunk_id, .. } } = log {
+                callers.push_back((hash, Some((contract, chunk_id, "block end"))));
+            }
+        }
+    }
+
+    manager.message(format!("{} scheduled executions at topoheight {}", count, topoheight));
+    Ok(())
+}
+
 async fn inspect_contract<S: Storage>(manager: &CommandManager, mut arguments: ArgumentManager) -> Result<(), CommandError> {
     let context = manager.get_context().lock()?;
     let blockchain: &Arc<Blockchain<S>> = context.get()?;
@@ -1456,7 +1518,7 @@ async fn inspect_contract<S: Storage>(manager: &CommandManager, mut arguments: A
     };
 
     manager.message(format!("Contract {} deployed at topoheight {}", contract, topo));
-    manager.message(format!("- Module: {}", module.module.to_hex()));
+    manager.message(format!("- Contract: {}", module.to_hex()?));
     manager.message(format!("- Bytecode size: {}", human_bytes(module.module.size() as f64)));
     manager.message(format!("- Version: {}", module.version));
     manager.message(format!("- Constructor: {}", module.module.hook_chunk_ids().contains_key(&HOOK_CONSTRUCTOR_ID)));
@@ -1819,7 +1881,7 @@ async fn status<S: Storage>(manager: &CommandManager, _: ArgumentManager) -> Res
     let emitted_supply = storage.get_emitted_supply_at_topo_height(topoheight).await
         .context("Error while retrieving supply")?;
     let circulating_supply = storage.get_circulating_supply_for_asset_at_maximum_topoheight(&XELIS_ASSET, topoheight).await
-        .context("Error while retrieving burned supply")?
+        .context("Error while retrieving circulating supply")?
         .map(|(_, v)| v.take())
         .unwrap_or(0);
     let accounts_count = storage.count_accounts().await
@@ -1841,7 +1903,8 @@ async fn status<S: Storage>(manager: &CommandManager, _: ArgumentManager) -> Res
     let size_on_disk = storage.get_size_on_disk().await
         .context("Error while retrieving size on disk")?;
 
-    let burned_supply = emitted_supply - circulating_supply;
+    let burned_supply = emitted_supply.checked_sub(circulating_supply)
+        .context("Circulating supply exceeds emitted supply")?;
 
     manager.message(format!("Height: {}", height));
     manager.message(format!("Stable Height: {}", stableheight));

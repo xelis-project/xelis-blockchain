@@ -510,6 +510,8 @@ pub enum NotifyEvent {
     // When a new transaction is added to wallet
     // Contains TransactionEntry struct as value
     NewTransaction,
+    /// A caller returned unused gas to this wallet.
+    GasRefund,
     // When a balance is changed
     // Contains a BalanceChanged as value
     BalanceChanged,
@@ -632,6 +634,11 @@ pub enum EntryType<'a> {
         nonce: u64,
         /// Constructor invocation.
         invoke: Option<Cow<'a, DeployInvoke>>
+    },
+    /// Gas refunded by a transaction or scheduled execution.
+    GasRefund {
+        /// Gas refunded in atomic XELIS units.
+        amount: u64,
     },
     IncomingContract {
         /// Transfers received from each contract, grouped by asset.

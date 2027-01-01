@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     marker::PhantomData,
     sync::Arc
 };
@@ -11,6 +11,7 @@ use curve25519_dalek::{ristretto::CompressedRistretto, traits::Identity};
 use indexmap::{IndexMap, IndexSet};
 use log::{Level, warn};
 use silex_builder::EnvironmentBuilder;
+use strum::VariantArray;
 use xelis_vm::{Environment, Module};
 
 use super::MockStorageProvider;
@@ -85,6 +86,8 @@ pub struct MockChainState {
     pub block: Block,
     pub contract_caches: HashMap<Hash, ContractCache>,
     pub executions: ExecutionsChanges,
+    // (contract, event id, listener) already triggered, at most once per VM call
+    pub events_fired: HashSet<(Hash, u64, Hash)>,
 }
 
 impl MockChainState {
@@ -100,8 +103,9 @@ impl MockChainState {
         );
 
         let env_builders: HashMap<ContractVersion, Arc<EnvironmentBuilder<ContractMetadata>>> =
-            ContractVersion::variants()
-                .into_iter()
+            ContractVersion::VARIANTS
+                .iter()
+                .copied()
                 .map(|version| {
                     let env = build_environment::<MockStorageProvider>(version);
                     (version, Arc::new(env))
@@ -131,6 +135,7 @@ impl MockChainState {
             block: Block::new(header, Vec::new()),
             contract_caches: HashMap::new(),
             executions: ExecutionsChanges::default(),
+            events_fired: HashSet::new(),
         }
     }
 
@@ -139,10 +144,25 @@ impl MockChainState {
     }
 
     pub async fn on_post_execution(&mut self, caller: &Hash) -> Result<(), anyhow::Error> {
+        self.events_fired.clear();
+
         while let Some(event) = self.events.pop_front() {
             let contract_key = (event.contract.clone(), event.event_id);
             if let Some(listeners) = self.events_listeners.remove(&contract_key) {
                 for (contract, callback) in listeners {
+                    // Same rules as the daemon: triggered at most once per VM call,
+                    // a later registration is kept for the next VM calls
+                    if !self.events_fired.insert((event.contract.clone(), event.event_id, contract.clone())) {
+                        self.events_listeners.entry(contract_key.clone())
+                            .or_insert_with(Vec::new)
+                            .push((contract, callback));
+                        continue;
+                    }
+
+                    self.contract_caches.entry(contract.clone())
+                        .or_default()
+                        .mark_event_listener_consumed(event.contract.clone(), event.event_id);
+
                     if !self.load_contract_module(Cow::Owned(contract.clone())).await? {
                         return Err(anyhow::anyhow!(
                             "contract module {} not found for event callback",
@@ -158,9 +178,8 @@ impl MockChainState {
                         self,
                         Cow::Owned(contract.clone()),
                         None,
-                        event.params.iter().map(|p| p.deep_clone()),
+                        event.params.iter().map(|p| p.clone()),
                         callback.gas_sources,
-                        callback.max_gas,
                         InvokeContract::Chunk(callback.chunk_id, false),
                         Cow::Owned(InterContractPermission::All),
                         false,
@@ -384,6 +403,10 @@ impl<'a> BlockchainVerificationState<'a, anyhow::Error> for MockChainState {
 
 #[async_trait]
 impl<'a, 'ty> BlockchainContractState<'a, 'ty, MockStorageProvider, anyhow::Error> for MockChainState {
+    fn get_contract_tracker_mut(&mut self) -> &mut ContractEventTracker {
+        &mut self.tracker
+    }
+
     async fn set_contract_logs(
         &mut self,
         caller: ContractCaller<'a>,
@@ -493,6 +516,19 @@ impl<'a, 'ty> BlockchainContractState<'a, 'ty, MockStorageProvider, anyhow::Erro
         Ok(())
     }
 
+    async fn merge_contract_storage(&mut self, caches: HashMap<Hash, ContractCache>) -> Result<(), anyhow::Error> {
+        for (contract, changes) in caches {
+            if let Some(cache) = self.contract_caches.get_mut(&contract) {
+                for (key, entry) in changes.storage {
+                    if let (Some((_, value)), Some(Some((_, current)))) = (entry, cache.storage.get_mut(&key)) {
+                        *current = value;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn merge_contract_changes(
         &mut self,
         changes: ChainStateChanges,
@@ -545,14 +581,13 @@ impl<'a, 'ty> BlockchainContractState<'a, 'ty, MockStorageProvider, anyhow::Erro
         &'b mut self,
         contract: &'b Hash,
     ) -> Result<&'b mut (VersionedState, u64), anyhow::Error> {
-        self.contract_caches
+        Ok(self.contract_caches
             .entry(contract.clone())
             .or_insert_with(Default::default)
             .balances
             .entry(XELIS_ASSET)
-            .or_insert(Some((VersionedState::New, 0)))
-            .as_mut()
-            .context("Contract balance for gas not found")
+            .or_default()
+            .get_or_insert((VersionedState::New, 0)))
     }
 
     async fn remove_contract_module(&mut self, hash: &'a Hash) -> Result<(), anyhow::Error> {

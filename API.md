@@ -336,7 +336,9 @@ Subscribe with `{"contract_invoke":{"contract":"<contract hash>"}}`.
 
 #### Contract Transfers
 
-When a contract has transfered any asset to the receiver address, it is aggregated.
+The daemon sends this event when an address receives a contract transfer or a gas refund. A refund can arrive without a transfer, in which case `executions` is empty.
+
+The optional `refunds` object maps each caller hash to the total gas refunded to the subscribed account in atomic XELIS units. The total includes unused execution gas and unused injected gas.
 
 ##### Name `contract_transfers`
 
@@ -352,6 +354,9 @@ Subscribe with `{"contract_transfers":{"address":"<address>"}}`.
             "contract_transfers": {
                 "address": "xel:qcd39a5u8cscztamjuyr7hdj6hh2wh9nrmhp86ljx2sz6t99ndjqqm7wxj8"
             }
+        },
+        "refunds": {
+            "4951a4d10b8921c8e08d3c380993305a1e4706cbba606e2e79ffdfc06c54eb5f": 1250
         },
         "executions": [
             {
@@ -3806,7 +3811,7 @@ Decrypt the extra data from a transaction.
 ```
 
 #### Get Contracts Outputs
-Retrieve contract transfers made to an address at a specific topoheight.
+Retrieve contract transfers and gas refunds credited to an address at a specific topoheight. The response uses the same `executions` and optional `refunds` fields as the `contract_transfers` event. Both paths report the same credits. Process each caller once per block.
 
 ##### Method `get_contracts_outputs`
 
@@ -3836,6 +3841,9 @@ Retrieve contract transfers made to an address at a specific topoheight.
     "id": 1,
     "jsonrpc": "2.0",
     "result": {
+        "refunds": {
+            "4951a4d10b8921c8e08d3c380993305a1e4706cbba606e2e79ffdfc06c54eb5f": 1250
+        },
         "executions": [
             {
                 "key": {
@@ -4069,6 +4077,8 @@ Retrieve all contract logs for a specific caller (transaction hash).
 
 Logs include information about gas refunds, transfers, asset minting/burning, scheduled executions, events, and more.
 
+For each gas injection, `gas_injection` reports the amount consumed and `gas_injection_refund` reports the unused amount returned to the source. A partial refund produces both logs. The refund includes `amount` and `source` in the same format as `refund_gas`. Zero amounts are omitted.
+
 ##### Method `get_contract_logs`
 
 ##### Parameters
@@ -4101,7 +4111,11 @@ Logs include information about gas refunds, transfers, asset minting/burning, sc
         {
             "type": "refund_gas",
             "value": {
-                "amount": 99593
+                "amount": 99593,
+                "source": {
+                    "type": "contract",
+                    "value": "8a354baac1d53d02249aadee92c5a3e0585b126439947cb4a3c3aa9baaea5f17"
+                }
             }
         }
     ]

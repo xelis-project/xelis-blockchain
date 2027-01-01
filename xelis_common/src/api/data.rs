@@ -4,8 +4,18 @@ use serde::{Serialize, Deserialize};
 use thiserror::Error;
 
 use crate::{
-    serializer::{Reader, ReaderError, Serializer, Writer},
-    crypto::Hash
+    config::MAX_VALUE_DEPTH,
+    crypto::Hash,
+    serializer::{
+        DecodeError,
+        Error as SerializationError,
+        Readable,
+        Reader,
+        ReaderError,
+        Serializer,
+        Writable,
+        Writer,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -60,33 +70,37 @@ impl ValueType {
 }
 
 impl Serializer for ValueType {
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        Ok(match reader.read_u8()? {
-            0 => Self::Bool,
-            1 => Self::String,
-            2 => Self::U8,
-            3 => Self::U16,
-            4 => Self::U32,
-            5 => Self::U64,
-            6 => Self::U128,
-            7 => Self::Hash,
-            8 => Self::Blob,
-            _ => return Err(ReaderError::InvalidValue)
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            Ok(match u8::read(reader)? {
+                0 => Self::Bool,
+                1 => Self::String,
+                2 => Self::U8,
+                3 => Self::U16,
+                4 => Self::U32,
+                5 => Self::U64,
+                6 => Self::U128,
+                7 => Self::Hash,
+                8 => Self::Blob,
+                tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown data value type tag {tag}")))
+            })
         })
     }
 
-    fn write(&self, writer: &mut Writer) {
-        writer.write_u8(match self {
-            Self::Bool => 0,
-            Self::String => 1,
-            Self::U8 => 2,
-            Self::U16 => 3,
-            Self::U32 => 4,
-            Self::U64 => 5,
-            Self::U128 => 6,
-            Self::Hash => 7,
-            Self::Blob => 8
-        });
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                Self::Bool => 0u8.write(writer),
+                Self::String => 1u8.write(writer),
+                Self::U8 => 2u8.write(writer),
+                Self::U16 => 3u8.write(writer),
+                Self::U32 => 4u8.write(writer),
+                Self::U64 => 5u8.write(writer),
+                Self::U128 => 6u8.write(writer),
+                Self::Hash => 7u8.write(writer),
+                Self::Blob => 8u8.write(writer)
+            }
+        })
     }
 
     fn size(&self) -> usize {
@@ -189,56 +203,98 @@ impl DataElement {
 } 
 
 impl Serializer for DataElement {
-    // Don't do any pre-allocation because of infinite depth
-    // Otherwise an attacker could generate big depth with high size until max limit
-    // which can create OOM on low devices
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        Ok(match reader.read_u8()? {
-            0 => Self::Value(DataValue::read(reader)?),
-            1 => {
-                let size = reader.read_u8()?;
-                let mut values = Vec::new();
-                for _ in 0..size {
-                    values.push(DataElement::read(reader)?)
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            enum Pending {
+                Array { remaining: u8, values: Vec<DataElement> },
+                Fields { remaining: u8, fields: IndexMap<DataValue, DataElement>, key: DataValue },
+            }
+
+            let mut stack = Vec::new();
+
+            'read: loop {
+                let mut value = match u8::read(reader)? {
+                    0 => Self::Value(DataValue::read(reader)?),
+                    tag @ (1 | 2) => {
+                        let remaining = u8::read(reader)?;
+                        if remaining == 0 {
+                            if tag == 1 {
+                                Self::Array(Vec::new())
+                            } else {
+                                Self::Fields(IndexMap::new())
+                            }
+                        } else {
+                            if stack.len() >= MAX_VALUE_DEPTH {
+                                return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("data element nesting exceeds the maximum depth of {MAX_VALUE_DEPTH}")));
+                            }
+
+                            let pending = if tag == 1 {
+                                Pending::Array { remaining, values: Vec::new() }
+                            } else {
+                                let key = DataValue::read(reader)?;
+                                Pending::Fields { remaining, fields: IndexMap::new(), key }
+                            };
+                            stack.push(pending);
+                            continue;
+                        }
+                    },
+                    tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown data element tag {tag}")))
+                };
+
+                // Attach the decoded value and propagate each completed container to its parent.
+                while let Some(pending) = stack.pop() {
+                    value = match pending {
+                        Pending::Array { remaining, mut values } => {
+                            values.push(value);
+                            if remaining > 1 {
+                                stack.push(Pending::Array { remaining: remaining - 1, values });
+                                continue 'read;
+                            }
+                            Self::Array(values)
+                        },
+                        Pending::Fields { remaining, mut fields, key } => {
+                            fields.insert(key, value);
+                            if remaining > 1 {
+                                let key = DataValue::read(reader)?;
+                                stack.push(Pending::Fields { remaining: remaining - 1, fields, key });
+                                continue 'read;
+                            }
+                            Self::Fields(fields)
+                        }
+                    };
                 }
-                Self::Array(values)
-            },
-            2 => {
-                let size = reader.read_u8()?;
-                let mut fields = IndexMap::new();
-                for _ in 0..size {
-                    let key = DataValue::read(reader)?;
-                    let value = DataElement::read(reader)?;
-                    fields.insert(key, value);
-                }
-                Self::Fields(fields)
-            },
-            _ => return Err(ReaderError::InvalidValue)
+
+                return Ok(value);
+            }
         })
     }
 
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            Self::Value(value) => {
-                writer.write_u8(0);
-                value.write(writer);
-            }
-            Self::Array(values) => {
-                writer.write_u8(1);
-                writer.write_u8(values.len() as u8); // we accept up to 255 values
-                for value in values {
-                    value.write(writer);    
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                Self::Value(value) => {
+                    0u8.write(writer)?;
+                    value.write(writer)
+                }
+                Self::Array(values) => {
+                    1u8.write(writer)?;
+                    (values.len() as u8).write(writer)?; // we accept up to 255 values
+                    for value in values {
+                        value.write(writer)?;    
+                    }
+                    Ok(())
+                }
+                Self::Fields(fields) => {
+                    2u8.write(writer)?;
+                    (fields.len() as u8).write(writer)?;
+                    for (key, value) in fields {
+                        key.write(writer)?;
+                        value.write(writer)?;
+                    }
+                    Ok(())
                 }
             }
-            Self::Fields(fields) => {
-                writer.write_u8(2);
-                writer.write_u8(fields.len() as u8);
-                for (key, value) in fields {
-                    key.write(writer);
-                    value.write(writer);
-                }
-            }
-        }
+        })
     }
 
     fn size(&self) -> usize {
@@ -427,50 +483,32 @@ impl DataValue {
         }
     }
 
-    fn read_with_type(reader: &mut Reader, value_type: ValueType) -> Result<Self, ReaderError> {
+    fn read_with_type<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>, value_type: ValueType) -> Result<Self, ReaderError> {
         Ok(match value_type {
-            ValueType::Bool => Self::Bool(reader.read_bool()?),
-            ValueType::String => Self::String(reader.read_string()?),
-            ValueType::U8 => Self::U8(reader.read_u8()?),
-            ValueType::U16 => Self::U16(reader.read_u16()?),
-            ValueType::U32 => Self::U32(reader.read_u32()?),
-            ValueType::U64 => Self::U64(reader.read_u64()?),
-            ValueType::U128 => Self::U128(reader.read_u128()?),
-            ValueType::Hash => Self::Hash(reader.read_hash()?),
+            ValueType::Bool => Self::Bool(bool::read(reader)?),
+            ValueType::String => Self::String(String::read(reader)?),
+            ValueType::U8 => Self::U8(u8::read(reader)?),
+            ValueType::U16 => Self::U16(u16::read(reader)?),
+            ValueType::U32 => Self::U32(u32::read(reader)?),
+            ValueType::U64 => Self::U64(u64::read(reader)?),
+            ValueType::U128 => Self::U128(u128::read(reader)?),
+            ValueType::Hash => Self::Hash(Hash::read(reader)?),
             ValueType::Blob => Self::Blob(Vec::read(reader)?)
         })
     }
 
-    fn write_no_type(&self, writer: &mut Writer) {
+    fn write_no_type<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
         match self {
-            Self::Bool(bool) => {
-                writer.write_bool(*bool);
-            },
-            Self::String(string) => {
-                string.write(writer);
-            },
-            Self::U8(value) => {
-                writer.write_u8(*value);
-            },
-            Self::U16(value) => {
-                writer.write_u16(*value);
-            },
-            Self::U32(value) => {
-                value.write(writer);
-            },
-            Self::U64(value) => {
-                value.write(writer);
-            },
-            Self::U128(value) => {
-                value.write(writer);
-            },
-            Self::Hash(hash) => {
-                writer.write_hash(hash);
-            },
-            Self::Blob(blob) => {
-                blob.write(writer);
-            }
-        };
+            Self::Bool(bool) => bool.write(writer),
+            Self::String(string) => string.write(writer),
+            Self::U8(value) => value.write(writer),
+            Self::U16(value) => value.write(writer),
+            Self::U32(value) => value.write(writer),
+            Self::U64(value) => value.write(writer),
+            Self::U128(value) => value.write(writer),
+            Self::Hash(hash) => hash.write(writer),
+            Self::Blob(blob) => blob.write(writer),
+        }
     }
 }
 
@@ -491,14 +529,18 @@ impl ToString for DataValue {
 }
 
 impl Serializer for DataValue {
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let value_type = ValueType::read(reader)?;
-        Self::read_with_type(reader, value_type)
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            let value_type = ValueType::read(reader)?;
+            Self::read_with_type(reader, value_type)
+        })
     }
 
-    fn write(&self, writer: &mut Writer) {
-        self.kind().write(writer);
-        self.write_no_type(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            self.kind().write(writer)?;
+            self.write_no_type(writer)
+        })
     }
 
     fn size(&self) -> usize {
@@ -634,7 +676,7 @@ mod tests {
     fn test_from_into() {
         let value = DataValue::U8(10);
         let element = DataElement::Value(value.clone());
-        assert_eq!(element.size(), element.to_bytes().len());
+        assert_eq!(element.size(), element.to_bytes().unwrap().len());
         let value2: u8 = element.try_into().unwrap();
         assert_eq!(value2, 10);
 
@@ -647,9 +689,9 @@ mod tests {
     fn test_serialize_vec_u64() {
         let val = vec![0u64; 5];
         let data: DataElement = val.clone().into();
-        let elem = DataElement::from_bytes(&data.to_bytes()).unwrap();
+        let elem = DataElement::from_bytes(&data.to_bytes().unwrap()).unwrap();
         assert_eq!(data, elem);
-        assert_eq!(data.size(), elem.to_bytes().len());
+        assert_eq!(data.size(), elem.to_bytes().unwrap().len());
 
         let val2: Vec<u64> = elem.try_into().unwrap();
         assert_eq!(val, val2);
@@ -686,7 +728,7 @@ mod tests {
         let element: DataElement = serde_json::from_str(json).unwrap();
         assert_eq!(element.kind(), ElementType::Fields);
 
-        let bytes = element.to_bytes();
+        let bytes = element.to_bytes().unwrap();
         let element2 = DataElement::from_bytes(&bytes).unwrap();
         assert_eq!(element, element2);
     }
@@ -697,9 +739,29 @@ mod tests {
         let element: DataElement = serde_json::from_str(json).unwrap();
         assert_eq!(element.kind(), ElementType::Fields);
 
-        let bytes = element.to_bytes();
+        let bytes = element.to_bytes().unwrap();
         let element2 = DataElement::from_bytes(&bytes).unwrap();
         assert_eq!(element, element2);
+    }
+
+    #[test]
+    fn test_binary_nesting_depth() {
+        let mut element = DataElement::Array(Vec::new());
+        for depth in 0..MAX_VALUE_DEPTH {
+            element = if depth % 2 == 0 {
+                DataElement::Array(vec![element])
+            } else {
+                DataElement::Fields(IndexMap::from([(DataValue::Bool(true), element)]))
+            };
+        }
+
+        let bytes = element.to_bytes().unwrap();
+        assert_eq!(DataElement::from_bytes(&bytes).unwrap(), element);
+
+        let array = DataElement::Array(vec![element.clone()]);
+        let map = DataElement::Fields(IndexMap::from([(DataValue::Bool(true), element)]));
+        assert!(DataElement::from_bytes(&array.to_bytes().unwrap()).is_err());
+        assert!(DataElement::from_bytes(&map.to_bytes().unwrap()).is_err());
     }
 
     #[test]
@@ -713,24 +775,28 @@ mod tests {
         }
 
         impl Serializer for Dummy {
-            fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-                let name = String::read(reader)?;
-                let age = u8::read(reader)?;
-                let is_active = bool::read(reader)?;
-                let friends = Vec::<u8>::read(reader)?;
-                Ok(Self {
-                    name,
-                    age,
-                    is_active,
-                    friends
+            fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+                reader.read_with_context(|reader| {
+                    let name = String::read(reader)?;
+                    let age = u8::read(reader)?;
+                    let is_active = bool::read(reader)?;
+                    let friends = Vec::<u8>::read(reader)?;
+                    Ok(Self {
+                        name,
+                        age,
+                        is_active,
+                        friends
+                    })
                 })
             }
 
-            fn write(&self, writer: &mut Writer) {
-                self.name.write(writer);
-                self.age.write(writer);
-                self.is_active.write(writer);
-                self.friends.write(writer);
+            fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+                writer.write_with_context::<Self>(|writer| {
+                    self.name.write(writer)?;
+                    self.age.write(writer)?;
+                    self.is_active.write(writer)?;
+                    self.friends.write(writer)
+                })
             }
 
             fn size(&self) -> usize {
@@ -745,7 +811,7 @@ mod tests {
             friends: vec![0, 1, 2, 3, 4]
         };
 
-        let value = DataValue::Blob(dummy.to_bytes());
+        let value = DataValue::Blob(dummy.to_bytes().unwrap());
         assert_eq!(value.kind(), ValueType::Blob);
 
         let dummy: Dummy = value.to_type().unwrap();

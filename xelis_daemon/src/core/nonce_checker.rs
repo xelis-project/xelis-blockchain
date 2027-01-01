@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use linked_hash_table::LinkedHashMap;
-use log::trace;
+use log::{trace, warn};
 use xelis_common::{
     account::Nonce,
     block::TopoHeight,
@@ -70,7 +70,7 @@ impl NonceChecker {
     }
 
     // Key may be cloned on first entry
-    // Returns false if nonce is already used
+    // Returns false if the sender is missing or the nonce is not the next expected one.
     pub async fn use_nonce<S: Storage>(&mut self, storage: &S, key: &PublicKey, nonce: Nonce, topoheight: TopoHeight) -> Result<bool, BlockchainError> {
         trace!("use_nonce {} for {} at topoheight {}", nonce, key.as_address(storage.is_mainnet()), topoheight);
 
@@ -81,8 +81,12 @@ impl NonceChecker {
                 }
             },
             None => {
-                // Nonce must follows in increasing order
-                let (_, version) = storage.get_nonce_at_maximum_topoheight(key, topoheight).await?.ok_or_else(|| BlockchainError::AccountNotFound(key.as_address(storage.is_mainnet())))?;
+                // Reordering can orphan the transfer that created the sender.
+                // Don't cache a miss, as a later block may create the account.
+                let Some((_, version)) = storage.get_nonce_at_maximum_topoheight(key, topoheight).await? else {
+                    warn!("use_nonce: sender {} not found at topoheight {}", key.as_address(storage.is_mainnet()), topoheight);
+                    return Ok(false);
+                };
                 let stored_nonce = version.get_nonce();
 
                 let mut entry = AccountEntry::new(stored_nonce);
@@ -105,5 +109,32 @@ impl NonceChecker {
     pub fn get_new_nonce(&self, key: &PublicKey, mainnet: bool) -> Result<u64, BlockchainError> {
         let entry = self.cache.get(key).ok_or_else(|| BlockchainError::AccountNotFound(key.as_address(mainnet)))?;
         Ok(entry.expected_nonce)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::storage::{MemoryStorage, NonceProvider};
+    use xelis_common::{account::VersionedNonce, crypto::KeyPair, network::Network};
+
+    #[tokio::test]
+    async fn missing_sender_does_not_consume_or_cache_a_nonce() -> Result<(), BlockchainError> {
+        let mut storage = MemoryStorage::new(Network::Devnet, 1);
+        let sender = KeyPair::new().get_public_key().compress();
+        let mut checker = NonceChecker::new();
+
+        assert!(!checker.use_nonce(&storage, &sender, 0, 1).await?);
+        assert!(!checker.use_nonce(&storage, &sender, 1, 1).await?);
+        assert!(!storage.has_nonce(&sender).await?);
+        assert!(!checker.cache.contains_key(&sender));
+
+        // A later block in the same pass creates the account.
+        storage.set_last_nonce_to(&sender, 3, &VersionedNonce::new(0, None)).await?;
+        assert!(!checker.use_nonce(&storage, &sender, 0, 2).await?);
+        assert!(checker.use_nonce(&storage, &sender, 0, 3).await?);
+        assert!(!checker.use_nonce(&storage, &sender, 0, 4).await?);
+        assert_eq!(checker.get_new_nonce(&sender, false)?, 1);
+        Ok(())
     }
 }

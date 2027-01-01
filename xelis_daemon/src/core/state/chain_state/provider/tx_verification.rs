@@ -14,9 +14,6 @@ use super::ReferenceProvider;
 /// Abstracts the block/DAG lookups required by transaction pre-verification.
 #[async_trait]
 pub trait TxVerificationProvider: FeeProvider + ReferenceProvider {
-    /// Check whether a block with the given hash is stored.
-    async fn has_block_with_hash(&self, hash: &Hash) -> Result<bool, BlockchainError>;
-
     /// Get the height of the block identified by `hash`.
     async fn get_height_for_block_hash(&self, hash: &Hash) -> Result<u64, BlockchainError>;
 

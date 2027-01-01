@@ -1,28 +1,20 @@
+use crate::serializer::{Error as SerializationError, *};
 use std::{fmt, str::FromStr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use strum::{AsRefStr, IntoStaticStr, VariantArray};
 
-use crate::serializer::*;
-
-
-#[derive(Default, Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, VariantArray, IntoStaticStr, AsRefStr)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum ContractVersion {
     #[default]
     V0,
     V1,
+    V2,
 }
 
-impl ContractVersion {
-    #[inline(always)]
-    pub const fn variants() -> [ContractVersion; 2] {
-        [
-            ContractVersion::V0,
-            ContractVersion::V1,
-        ]
-    }
-}
+runtime_context::tid! { impl<'a> TidAble<'a> for ContractVersion }
 
 impl FromStr for ContractVersion {
     type Err = &'static str;
@@ -31,32 +23,32 @@ impl FromStr for ContractVersion {
         match s {
             "v0" | "0" => Ok(ContractVersion::V0),
             "v1" | "1" => Ok(ContractVersion::V1),
+            "v2" | "2" => Ok(ContractVersion::V2),
             _ => Err("Invalid contract version"),
         }
     }
 }
 
-
 impl fmt::Display for ContractVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ContractVersion::V0 => write!(f, "v0"),
-            ContractVersion::V1 => write!(f, "v1"),
-        }
+        write!(f, "{}", self.as_ref())
     }
 }
 
 impl Serializer for ContractVersion {
-    fn write(&self, writer: &mut Writer) {
-        writer.write_u8(*self as u8);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| (*self as u8).write(writer))
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        match reader.read_u8()? {
-            0 => Ok(ContractVersion::V0),
-            1 => Ok(ContractVersion::V1),
-            _ => Err(ReaderError::InvalidValue),
-        }
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            match u8::read(reader)? {
+                0 => Ok(ContractVersion::V0),
+                1 => Ok(ContractVersion::V1),
+                2 => Ok(ContractVersion::V2),
+                tag => Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown contract version tag {tag}"))),
+            }
+        })
     }
 
     fn size(&self) -> usize {
@@ -71,5 +63,6 @@ mod tests {
     #[test]
     fn test_ordering() {
         assert!(ContractVersion::V0 < ContractVersion::V1);
+        assert!(ContractVersion::V1 < ContractVersion::V2);
     }
 }

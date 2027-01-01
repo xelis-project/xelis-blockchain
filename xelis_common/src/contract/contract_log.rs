@@ -1,11 +1,11 @@
 use std::ops::{Deref, DerefMut};
 
-use xelis_vm::ValueCell;
+use xelis_vm::OwnedValue;
 
 use crate::{
-    contract::{ExitError, ScheduledExecutionKindLog},
+    contract::{ExitError, ScheduledExecutionKindLog, Source},
     crypto::{Hash, PublicKey},
-    serializer::*
+    serializer::{Error as SerializationError, *},
 };
 
 /// Represents the kind of output that a contract can produce
@@ -14,7 +14,9 @@ pub enum ContractLog {
     // Not all the gas got used, refund the remaining gas
     RefundGas {
         /// The amount of gas that is refunded
-        amount: u64
+        amount: u64,
+        // The source of the gas that is refunded
+        source: Source,
     },
     // Transfer an asset to another account
     Transfer {
@@ -63,10 +65,15 @@ pub enum ContractLog {
     ExitCode(Option<u64>),
     // Inform that we refund the deposits
     RefundDeposits,
-    // Increase the gas limit by a contract
+    // Gas consumed from a contract injection
     GasInjection {
         contract: Hash,
         amount: u64,
+    },
+    // Unused injected gas returned to its source.
+    GasInjectionRefund {
+        amount: u64,
+        source: Source,
     },
     // Contract registered a scheduled execution
     ScheduledExecution {
@@ -78,7 +85,7 @@ pub enum ContractLog {
         kind: ScheduledExecutionKindLog,
     },
     // Payload returned on contract exit
-    ExitPayload(ValueCell),
+    ExitPayload(OwnedValue),
     // Transfer an asset to another account with payload
     TransferPayload {
         contract: Hash,
@@ -89,7 +96,7 @@ pub enum ContractLog {
         /// The destination of the transfer
         destination: PublicKey,
         /// The payload sent with the transfer
-        payload: ValueCell,
+        payload: OwnedValue,
     },
     // Exit error returned by the Contract
     ExitError(ExitError),
@@ -173,20 +180,25 @@ impl From<ContractLogs> for Vec<ContractLog> {
 }
 
 impl Serializer for ContractLogs {
-    fn write(&self, writer: &mut Writer) {
-        writer.write_u16(self.0.len() as u16);
-        for log in &self.0 {
-            log.write(writer);
-        }
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            (self.0.len() as u16).write(writer)?;
+            for log in &self.0 {
+                log.write(writer)?;
+            }
+            Ok(())
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let count = reader.read_u16()? as usize;
-        let mut logs = Vec::with_capacity(count);
-        for _ in 0..count {
-            logs.push(ContractLog::read(reader)?);
-        }
-        Ok(Self(logs))
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            let count = u16::read(reader)? as usize;
+            let mut logs = Vec::with_capacity(count);
+            for _ in 0..count {
+                logs.push(ContractLog::read(reader)?);
+            }
+            Ok(Self(logs))
+        })
     }
 
     fn size(&self) -> usize {
@@ -195,161 +207,175 @@ impl Serializer for ContractLogs {
 }
 
 impl Serializer for ContractLog {
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            ContractLog::RefundGas { amount } => {
-                writer.write_u8(0);
-                amount.write(writer);
-            },
-            ContractLog::Transfer { contract, amount, asset, destination } => {
-                writer.write_u8(1);
-                contract.write(writer);
-                amount.write(writer);
-                asset.write(writer);
-                destination.write(writer);
-            },
-            ContractLog::TransferContract { contract, amount, asset, destination } => {
-                writer.write_u8(2);
-                contract.write(writer);
-                amount.write(writer);
-                asset.write(writer);
-                destination.write(writer);
-            },
-            ContractLog::Mint { contract, asset, amount } => {
-                writer.write_u8(3);
-                contract.write(writer);
-                asset.write(writer);
-                amount.write(writer);
-            },
-            ContractLog::Burn { contract, asset, amount } => {
-                writer.write_u8(4);
-                contract.write(writer);
-                asset.write(writer);
-                amount.write(writer);
-            },
-            ContractLog::NewAsset { contract, asset } => {
-                writer.write_u8(5);
-                contract.write(writer);
-                asset.write(writer);
-            },
-            ContractLog::ExitCode(code) => {
-                writer.write_u8(6);
-                code.write(writer);
-            },
-            ContractLog::RefundDeposits => {
-                writer.write_u8(7);
-            },
-            ContractLog::GasInjection { contract, amount } => {
-                writer.write_u8(8);
-                contract.write(writer);
-                amount.write(writer);
-            },
-            ContractLog::ScheduledExecution { contract, hash, kind } => {
-                writer.write_u8(9);
-                contract.write(writer);
-                hash.write(writer);
-                kind.write(writer);
-            },
-            ContractLog::ExitPayload(payload) => {
-                writer.write_u8(10);
-                payload.write(writer);
-            },
-            ContractLog::TransferPayload { contract, amount, asset, destination, payload } => {
-                writer.write_u8(11);
-                contract.write(writer);
-                amount.write(writer);
-                asset.write(writer);
-                destination.write(writer);
-                payload.write(writer);
-            },
-            ContractLog::ExitError(err) => {
-                writer.write_u8(12);
-                err.write(writer);
-            },
-            ContractLog::Event { contract, event_id } => {
-                writer.write_u8(13);
-                contract.write(writer);
-                event_id.write(writer);
-            },
-        }
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                ContractLog::RefundGas { amount, source } => {
+                    0u8.write(writer)?;
+                    amount.write(writer)?;
+                    source.write(writer)
+                },
+                ContractLog::Transfer { contract, amount, asset, destination } => {
+                    1u8.write(writer)?;
+                    contract.write(writer)?;
+                    amount.write(writer)?;
+                    asset.write(writer)?;
+                    destination.write(writer)
+                },
+                ContractLog::TransferContract { contract, amount, asset, destination } => {
+                    2u8.write(writer)?;
+                    contract.write(writer)?;
+                    amount.write(writer)?;
+                    asset.write(writer)?;
+                    destination.write(writer)
+                },
+                ContractLog::Mint { contract, asset, amount } => {
+                    3u8.write(writer)?;
+                    contract.write(writer)?;
+                    asset.write(writer)?;
+                    amount.write(writer)
+                },
+                ContractLog::Burn { contract, asset, amount } => {
+                    4u8.write(writer)?;
+                    contract.write(writer)?;
+                    asset.write(writer)?;
+                    amount.write(writer)
+                },
+                ContractLog::NewAsset { contract, asset } => {
+                    5u8.write(writer)?;
+                    contract.write(writer)?;
+                    asset.write(writer)
+                },
+                ContractLog::ExitCode(code) => {
+                    6u8.write(writer)?;
+                    code.write(writer)
+                },
+                ContractLog::RefundDeposits => 7u8.write(writer),
+                ContractLog::GasInjection { contract, amount } => {
+                    8u8.write(writer)?;
+                    contract.write(writer)?;
+                    amount.write(writer)
+                },
+                ContractLog::ScheduledExecution { contract, hash, kind } => {
+                    9u8.write(writer)?;
+                    contract.write(writer)?;
+                    hash.write(writer)?;
+                    kind.write(writer)
+                },
+                ContractLog::ExitPayload(payload) => {
+                    10u8.write(writer)?;
+                    payload.write(writer)
+                },
+                ContractLog::TransferPayload { contract, amount, asset, destination, payload } => {
+                    11u8.write(writer)?;
+                    contract.write(writer)?;
+                    amount.write(writer)?;
+                    asset.write(writer)?;
+                    destination.write(writer)?;
+                    payload.write(writer)
+                },
+                ContractLog::ExitError(err) => {
+                    12u8.write(writer)?;
+                    err.write(writer)
+                },
+                ContractLog::Event { contract, event_id } => {
+                    13u8.write(writer)?;
+                    contract.write(writer)?;
+                    event_id.write(writer)
+                },
+                ContractLog::GasInjectionRefund { amount, source } => {
+                    14u8.write(writer)?;
+                    amount.write(writer)?;
+                    source.write(writer)
+                },
+            }
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        Ok(match reader.read_u8()? {
-            0 => {
-                let amount = u64::read(reader)?;
-                ContractLog::RefundGas { amount }
-            },
-            1 => {
-                let contract = Hash::read(reader)?;
-                let amount = u64::read(reader)?;
-                let asset = Hash::read(reader)?;
-                let destination = PublicKey::read(reader)?;
-                ContractLog::Transfer { contract, amount, asset, destination }
-            },
-            2 => {
-                let contract = Hash::read(reader)?;
-                let amount = u64::read(reader)?;
-                let asset = Hash::read(reader)?;
-                let destination = Hash::read(reader)?;
-                ContractLog::TransferContract { contract, amount, asset, destination }
-            },
-            3 => {
-                let contract = Hash::read(reader)?;
-                let asset = Hash::read(reader)?;
-                let amount = u64::read(reader)?;
-                ContractLog::Mint { contract, asset, amount }
-            },
-            4 => {
-                let contract = Hash::read(reader)?;
-                let asset = Hash::read(reader)?;
-                let amount = u64::read(reader)?;
-                ContractLog::Burn { contract, asset, amount }
-            },
-            5 => {
-                let contract = Hash::read(reader)?;
-                let asset = Hash::read(reader)?;
-                ContractLog::NewAsset { contract, asset }
-            },
-            6 => ContractLog::ExitCode(Option::read(reader)?),
-            7 => ContractLog::RefundDeposits,
-            8 => ContractLog::GasInjection {
-                contract: Hash::read(reader)?,
-                amount: u64::read(reader)?
-            },
-            9 => ContractLog::ScheduledExecution {
-                contract: Hash::read(reader)?,
-                hash: Hash::read(reader)?,
-                kind: ScheduledExecutionKindLog::read(reader)?,
-            },
-            10 => {
-                let payload = ValueCell::read(reader)?;
-                ContractLog::ExitPayload(payload)
-            },
-            11 => {
-                let contract = Hash::read(reader)?;
-                let amount = u64::read(reader)?;
-                let asset = Hash::read(reader)?;
-                let destination = PublicKey::read(reader)?;
-                let payload = ValueCell::read(reader)?;
-                ContractLog::TransferPayload { contract, amount, asset, destination, payload }
-            },
-            12 => {
-                let err = ExitError::read(reader)?;
-                ContractLog::ExitError(err)
-            },
-            13 => {
-                let contract = Hash::read(reader)?;
-                let event_id = u64::read(reader)?;
-                ContractLog::Event { contract, event_id }
-            },
-            _ => return Err(ReaderError::InvalidValue)
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            Ok(match u8::read(reader)? {
+                0 => {
+                    let amount = u64::read(reader)?;
+                    let source = Source::read(reader)?;
+                    ContractLog::RefundGas { amount, source }
+                },
+                1 => {
+                    let contract = Hash::read(reader)?;
+                    let amount = u64::read(reader)?;
+                    let asset = Hash::read(reader)?;
+                    let destination = PublicKey::read(reader)?;
+                    ContractLog::Transfer { contract, amount, asset, destination }
+                },
+                2 => {
+                    let contract = Hash::read(reader)?;
+                    let amount = u64::read(reader)?;
+                    let asset = Hash::read(reader)?;
+                    let destination = Hash::read(reader)?;
+                    ContractLog::TransferContract { contract, amount, asset, destination }
+                },
+                3 => {
+                    let contract = Hash::read(reader)?;
+                    let asset = Hash::read(reader)?;
+                    let amount = u64::read(reader)?;
+                    ContractLog::Mint { contract, asset, amount }
+                },
+                4 => {
+                    let contract = Hash::read(reader)?;
+                    let asset = Hash::read(reader)?;
+                    let amount = u64::read(reader)?;
+                    ContractLog::Burn { contract, asset, amount }
+                },
+                5 => {
+                    let contract = Hash::read(reader)?;
+                    let asset = Hash::read(reader)?;
+                    ContractLog::NewAsset { contract, asset }
+                },
+                6 => ContractLog::ExitCode(Option::read(reader)?),
+                7 => ContractLog::RefundDeposits,
+                8 => ContractLog::GasInjection {
+                    contract: Hash::read(reader)?,
+                    amount: u64::read(reader)?
+                },
+                9 => ContractLog::ScheduledExecution {
+                    contract: Hash::read(reader)?,
+                    hash: Hash::read(reader)?,
+                    kind: ScheduledExecutionKindLog::read(reader)?,
+                },
+                10 => {
+                    let payload = OwnedValue::read(reader)?;
+                    ContractLog::ExitPayload(payload)
+                },
+                11 => {
+                    let contract = Hash::read(reader)?;
+                    let amount = u64::read(reader)?;
+                    let asset = Hash::read(reader)?;
+                    let destination = PublicKey::read(reader)?;
+                    let payload = OwnedValue::read(reader)?;
+                    ContractLog::TransferPayload { contract, amount, asset, destination, payload }
+                },
+                12 => {
+                    let err = ExitError::read(reader)?;
+                    ContractLog::ExitError(err)
+                },
+                13 => {
+                    let contract = Hash::read(reader)?;
+                    let event_id = u64::read(reader)?;
+                    ContractLog::Event { contract, event_id }
+                },
+                14 => ContractLog::GasInjectionRefund {
+                    amount: u64::read(reader)?,
+                    source: Source::read(reader)?,
+                },
+                tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown contract log tag {tag}")))
+            })
         })
     }
 
     fn size(&self) -> usize {
         1 + match self {
-            ContractLog::RefundGas { amount } => amount.size(),
+            ContractLog::RefundGas { amount, source }
+            | ContractLog::GasInjectionRefund { amount, source } => amount.size() + source.size(),
             ContractLog::Transfer { contract, amount, asset, destination } => contract.size() + amount.size() + asset.size() + destination.size(),
             ContractLog::TransferContract { contract, amount, asset, destination } => contract.size() + amount.size() + asset.size() + destination.size(),
             ContractLog::Mint { contract, asset, amount } => contract.size() + asset.size() + amount.size(),
@@ -372,9 +398,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gas_injection_refund_round_trip() {
+        let source = Source::Contract(Hash::new([7; 32]));
+        let log = ContractLog::GasInjectionRefund { amount: 70, source: source.clone() };
+        let bytes = log.to_bytes().unwrap();
+        assert_eq!(bytes[0], 14);
+        assert_eq!(bytes.len(), log.size());
+        assert!(matches!(ContractLog::from_bytes(&bytes).unwrap(),
+            ContractLog::GasInjectionRefund { amount: 70, source: decoded } if decoded == source
+        ));
+    }
+
+    #[test]
     fn contract_logs_support_more_than_default_vec_limit() {
         let logs = ContractLogs((0..1025).map(|_| ContractLog::RefundDeposits).collect());
-        let bytes = logs.to_bytes();
+        let bytes = logs.to_bytes().unwrap();
         let decoded = ContractLogs::from_bytes(&bytes).unwrap();
 
         assert_eq!(decoded.0.len(), 1025);

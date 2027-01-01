@@ -269,7 +269,7 @@ async fn test_burn_tx_verify() {
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
         assert!(estimated_size == tx.size());
-        assert!(tx.to_bytes().len() == estimated_size);
+        assert!(tx.to_bytes().unwrap().len() == estimated_size);
 
         Arc::new(tx)
     };
@@ -329,7 +329,7 @@ async fn test_tx_invoke_contract() {
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
         assert!(estimated_size == tx.size(), "expected {} bytes got {} bytes", tx.size(), estimated_size);
-        assert!(tx.to_bytes().len() == estimated_size);
+        assert!(tx.to_bytes().unwrap().len() == estimated_size);
 
         Arc::new(tx)
     };
@@ -394,7 +394,7 @@ async fn test_tx_deploy_contract() {
         // constructor
         module.add_hook_chunk(0, Chunk::new());
 
-        assert!(module.size() == module.to_bytes().len());
+        assert!(module.size() == module.to_bytes().unwrap().len());
 
         let data = TransactionTypeBuilder::DeployContract(DeployContractBuilder {
             contract: ContractModule {
@@ -412,7 +412,7 @@ async fn test_tx_deploy_contract() {
         let builder = TransactionBuilder::new(TxVersion::V2, alice.keypair.get_public_key().compress(), None, data, FeeBuilder::default());
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
-        assert!(tx.to_bytes().len() == tx.size(), "expected {} bytes but estimated {} bytes", tx.to_bytes().len(), tx.size());
+        assert!(tx.to_bytes().unwrap().len() == tx.size(), "expected {} bytes but estimated {} bytes", tx.to_bytes().unwrap().len(), tx.size());
         assert!(estimated_size == tx.size(), "expected {} bytes got {} bytes", tx.size(), estimated_size);
 
         Arc::new(tx)
@@ -558,7 +558,7 @@ async fn test_max_transfers() {
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
         assert!(estimated_size == tx.size());
-        assert!(tx.to_bytes().len() == estimated_size);
+        assert!(tx.to_bytes().unwrap().len() == estimated_size);
 
         Arc::new(tx)
     };
@@ -620,7 +620,7 @@ async fn test_multisig_setup() {
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
         assert!(estimated_size == tx.size());
-        assert!(tx.to_bytes().len() == estimated_size);
+        assert!(tx.to_bytes().unwrap().len() == estimated_size);
 
         Arc::new(tx)
     };
@@ -712,7 +712,37 @@ async fn test_multisig() {
     });
 
     let hash = tx.hash();
+    let mut execution = state.clone();
     tx.verify(&hash, &mut state, &NoZKPCache).await.unwrap();
+
+    // Ordering can change the active account policy after the TX was verified.
+    let source = tx.get_source();
+    let before = execution.accounts[source].clone();
+    let policy = execution.multisig.remove(source).unwrap();
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut execution).await,
+        Err(VerificationStateError::VerificationError(VerificationError::MultiSigNotConfigured))
+    ));
+    let mut changed = policy.clone();
+    changed.threshold = 1;
+    execution.multisig.insert(source.clone(), changed);
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut execution).await,
+        Err(VerificationStateError::VerificationError(VerificationError::MultiSigParticipants))
+    ));
+    let mut rotated = policy.clone();
+    rotated.participants.swap_indices(0, 1);
+    execution.multisig.insert(source.clone(), rotated);
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut execution).await,
+        Err(VerificationStateError::VerificationError(VerificationError::InvalidSignature))
+    ));
+    assert_eq!(execution.accounts[source].nonce, before.nonce);
+    assert_eq!(execution.accounts[source].balances, before.balances);
+
+    execution.multisig.insert(source.clone(), policy);
+    tx.apply_with_partial_verify(&hash, &mut execution).await.unwrap();
+    assert_eq!(execution.accounts[source].nonce, before.nonce + 1);
 }
 
 /// A TX whose nonce doesn't match what the chain state expects must be rejected.
@@ -944,6 +974,13 @@ async fn test_multisig_required_not_provided() {
         matches!(result, Err(VerificationStateError::VerificationError(VerificationError::MultiSigNotFound))),
         "expected MultiSigNotFound, got: {:?}", result
     );
+    let before = state.accounts[tx.get_source()].clone();
+    assert!(matches!(
+        tx.apply_with_partial_verify(&hash, &mut state).await,
+        Err(VerificationStateError::VerificationError(VerificationError::MultiSigNotFound))
+    ));
+    assert_eq!(state.accounts[tx.get_source()].nonce, before.nonce);
+    assert_eq!(state.accounts[tx.get_source()].balances, before.balances);
 }
 
 /// Multisig signatures from a key that is not a registered participant must be
@@ -1062,6 +1099,7 @@ async fn test_apply_partial_fee_paid_on_missing_contract() {
 
     let hash = tx.hash();
     tx.apply_with_partial_verify(&hash, &mut state).await.unwrap();
+    assert_eq!(state.tracker.aggregated_gas_refunds[tx.get_source()][&hash], max_gas);
 
     // Nonce must be consumed even though the contract was not executed.
     assert_eq!(
@@ -1141,6 +1179,7 @@ async fn test_apply_partial_deposit_refunded_fee_paid_on_missing_contract() {
 
     let hash = tx.hash();
     tx.apply_with_partial_verify(&hash, &mut state).await.unwrap();
+    assert_eq!(state.tracker.aggregated_gas_refunds[tx.get_source()][&hash], max_gas);
 
     // Nonce consumed.
     assert_eq!(
@@ -1195,7 +1234,7 @@ async fn test_blob_tx_public_build_verify() {
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
         assert_eq!(estimated_size, tx.size(), "estimated size mismatch");
-        assert_eq!(tx.to_bytes().len(), tx.size());
+        assert_eq!(tx.to_bytes().unwrap().len(), tx.size());
 
         Arc::new(tx)
     };
@@ -1255,7 +1294,7 @@ async fn test_blob_tx_private_build_verify_and_decrypt() {
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
         assert_eq!(estimated_size, tx.size(), "estimated size mismatch");
-        assert_eq!(tx.to_bytes().len(), tx.size());
+        assert_eq!(tx.to_bytes().unwrap().len(), tx.size());
 
         Arc::new(tx)
     };
@@ -1321,7 +1360,7 @@ async fn test_blob_tx_public_multiple_destinations_build_verify() {
         let estimated_size = builder.estimate_size();
         let tx = builder.build(&mut state, &alice.keypair).unwrap();
         assert_eq!(estimated_size, tx.size(), "estimated size mismatch");
-        assert_eq!(tx.to_bytes().len(), tx.size());
+        assert_eq!(tx.to_bytes().unwrap().len(), tx.size());
 
         Arc::new(tx)
     };

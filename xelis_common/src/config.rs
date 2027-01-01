@@ -55,6 +55,18 @@ pub const COST_PER_SCHEDULED_EXECUTION_AT_BLOCK_END: u64 = 5_000;
 // This is set to 0.00000250
 pub const SCHEDULED_EXECUTION_MIN_GAS: u64 = 250;
 
+// Cost in XEL to register an event listener
+// A listener is stored on chain until the event is emitted
+// and then triggers a new VM call, like a scheduled execution
+// at a specific topoheight
+// It is paid as gas by the registering call
+// This is set to 0.0005
+pub const COST_PER_EVENT_LISTENER: u64 = 50_000;
+
+// Minimum gas to allocate to an event listener callback
+// This is set to 0.00000250
+pub const EVENT_LISTENER_MIN_GAS: u64 = SCHEDULED_EXECUTION_MIN_GAS;
+
 // 30% of the transaction fee is burned
 // This is to reduce the supply over time
 // and also to prevent spamming the network with low fee transactions
@@ -93,6 +105,8 @@ pub const FEE_PER_BYTE_OF_EVENT_DATA: u64 = 2;
 pub const MAX_GAS_USAGE_PER_TX: u64 = COIN_VALUE * 5;
 // 256 KB is the maximum size of contract parameters
 pub const MAX_CONTRACT_PARAMETERS_SIZE: usize = 256 * BYTES_PER_KB;
+// Maximum number of nested containers traversed when decoding values.
+pub(crate) const MAX_VALUE_DEPTH: usize = 16;
 
 // 8 decimals numbers
 pub const COIN_DECIMALS: u8 = 8;

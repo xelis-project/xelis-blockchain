@@ -1,4 +1,7 @@
-use std::ops::{Deref, DerefMut};
+use std::{
+    mem,
+    ops::{Deref, DerefMut}
+};
 use xelis_common::tokio::{
     sync::{RwLock, RwLockReadGuard, Mutex, RwLockWriteGuard}
 };
@@ -113,6 +116,7 @@ impl<'a, S: Storage> StorageHolder<'a, S> {
 
 pub struct SnapshotWrapper<'a, S: Storage> {
     storage: &'a mut S,
+    // Snapshot that was already active, to restore if we don't apply
     snapshot: Option<S::Snapshot>,
     enabled: bool,
 }
@@ -127,13 +131,18 @@ impl<'a, S: Storage> SnapshotWrapper<'a, S> {
         })
     }
 
+    /// Keep the changes made since the creation of this wrapper.
+    /// If another snapshot was already active, they are only merged in it:
+    /// its owner decides later to write or to discard everything.
     #[inline]
-    pub async fn apply(self) -> Result<(), BlockchainError> {
-        if self.enabled {
-            self.storage.end_snapshot(true).await
-        } else {
-            Ok(())
+    pub async fn apply(mut self) -> Result<(), BlockchainError> {
+        // Nothing to restore on drop anymore
+        let enabled = mem::take(&mut self.enabled);
+        if enabled && self.snapshot.is_none() {
+            self.storage.end_snapshot(true).await?;
         }
+
+        Ok(())
     }
 }
 
@@ -210,6 +219,21 @@ impl<'a, S: Storage> RwSnapshotWrapper<'a, S> {
             snapshot: &self.snapshot,
             guard,
         })
+    }
+
+    /// End the snapshot, and keep its changes if apply is true.
+    /// If another snapshot was already active, they are only merged in it.
+    pub async fn end(self, apply: bool) -> Result<(), BlockchainError> {
+        let mut guard = self.storage.write().await;
+        let Some(snapshot) = self.snapshot.into_inner().filter(|_| apply) else {
+            return Ok(())
+        };
+
+        if guard.swap_snapshot(Some(snapshot))?.is_none() {
+            guard.end_snapshot(true).await?;
+        }
+
+        Ok(())
     }
 }
 

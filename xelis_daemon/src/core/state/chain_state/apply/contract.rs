@@ -31,4 +31,8 @@ pub struct ContractManager<'b> {
     pub events_listeners: HashMap<(Hash, u64), Vec<(Hash, EventCallbackRegistration)>>,
     // all events already processed from storage
     pub events_processed: HashMap<(Hash, u64), HashSet<Hash>>,
+    // (contract, event id, listener) whose callback was triggered during the current VM call
+    // A listener is triggered at most once per event and per VM call (Transaction, Scheduled Execution),
+    // a registration made after being triggered is kept for the next VM calls
+    pub events_fired: HashSet<(Hash, u64, Hash)>,
 }

@@ -1,9 +1,12 @@
+mod events;
+
 use anyhow::Error;
 use futures::{StreamExt, TryStreamExt, future::ready, stream};
 use linked_hash_table::LinkedHashSet;
 use indexmap::{IndexMap, IndexSet};
 use metrics::{counter, gauge, histogram};
 use serde_json::{Value, json};
+use strum::VariantArray;
 use xelis_common::{
     api::{
         daemon::{
@@ -67,7 +70,7 @@ use xelis_common::{
         TimestampMillis
     },
     transaction::{
-        verify::BlockchainVerificationState,
+        verify::{BlockchainContractState, BlockchainVerificationState},
         Transaction,
         TransactionType
     },
@@ -81,8 +84,7 @@ use xelis_common::{
         spawn_task,
         is_multi_threads_supported,
         task::spawn_blocking,
-        net::lookup_host,
-        sync::{RwLock, Semaphore}
+        sync::{mpsc::{self, Sender}, Mutex, RwLock, Semaphore}
     },
     varuint::VarUint,
     contract::{ContractMetadata, ContractVersion, build_environment},
@@ -100,7 +102,7 @@ use crate::{
     core::{
         hard_fork,
         config::BlockchainConfig,
-        blockdag,
+        blockdag::{self, VerificationOrder},
         difficulty,
         error::{BlockchainError, DiskContext},
         mempool::Mempool,
@@ -120,7 +122,11 @@ use crate::{
             get_block_response
         },
         DaemonRpcServer,
-        SharedDaemonRpcServer
+        SharedDaemonRpcServer,
+        RpcEvent,
+        RpcEventBatch,
+        RpcEventWorker,
+        RPC_EVENT_CHANNEL_CAPACITY,
     }
 };
 use std::{
@@ -132,7 +138,6 @@ use std::{
         VecDeque
     },
     iter,
-    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant}
 };
@@ -201,12 +206,17 @@ pub struct Blockchain<S: Storage> {
     // Pre verify N blocks at same time
     // By default, set to N threads available
     pre_verify_block_semaphore: Semaphore,
+    // Limit concurrent mempool admissions across RPC, P2P and chain sync.
+    txs_verification_semaphore: Semaphore,
     // Contract environment stdlib
     environments: ContractEnvironments,
     // P2p module
     p2p: RwLock<Option<Arc<P2pServer<S>>>>,
     // RPC module
     rpc: RwLock<Option<SharedDaemonRpcServer<S>>>,
+    // One worker delivers RPC events independently of chain processing.
+    rpc_event_sender: Sender<RpcEvent>,
+    rpc_event_worker: Mutex<Option<RpcEventWorker>>,
     // if a simulator is set
     simulator: Option<Simulator>,
     // if we should skip PoW verification
@@ -245,88 +255,28 @@ tid! { impl<'a, S: 'static> TidAble<'a> for Blockchain<S> where S: Storage }
 
 impl<S: Storage> Blockchain<S> {
     pub async fn new(mut config: BlockchainConfig, network: Network, storage: S) -> Result<Arc<Self>, Error> {
-        // Do some checks on config params
-        {
-            if config.simulator.is_some() && network != Network::Devnet {
-                error!("Impossible to enable simulator mode except in dev network!");
-                return Err(BlockchainError::InvalidNetwork.into())
-            }
-    
-            if let Some(keep_only) = config.auto_prune_keep_n_blocks {
-                if keep_only < PRUNE_SAFETY_LIMIT {
-                    error!("Auto prune mode should keep at least 80 blocks");
-                    return Err(BlockchainError::AutoPruneMode.into())
-                }
-            }
-
-            if config.p2p.allow_boost_sync && config.p2p.allow_fast_sync {
-                error!("Boost sync and fast sync can't be enabled at the same time!");
-                return Err(BlockchainError::ConfigSyncMode.into())
-            }
-
-            if config.skip_pow_verification {
-                warn!("PoW verification is disabled! This is dangerous in production!");
-            }
-
-            if config.txs_verification_threads_count == 0 {
-                error!("TXs threads count must be above 0");
-                return Err(BlockchainError::InvalidConfig.into());
-            } else {
-                info!("Will use {} threads for TXs verification", config.txs_verification_threads_count);
-            }
-
-            if config.rpc.threads == 0 {
-                error!("RPC threads count must be above 0");
-                return Err(BlockchainError::InvalidConfig.into())
-            }
-
-            if config.rpc.max_connections_per_ip == Some(0) {
-                error!("RPC max connections per IP must be above 0");
-                return Err(BlockchainError::InvalidConfig.into())
-            }
-
-            if config.p2p.proxy.kind.is_some() != config.p2p.proxy.address.is_some() {
-                error!("P2P Proxy must be specified with an address");
-                return Err(BlockchainError::InvalidConfig.into())
-            }
-
-            if config.p2p.proxy.username.is_some() != config.p2p.proxy.password.is_some() {
-                error!("P2P Proxy auth username/password mismatch");
-                return Err(BlockchainError::InvalidConfig.into())
-            }
-
-            if config.p2p.max_outgoing_peers > config.p2p.max_peers {
-                warn!("max outgoing peers is above max peers, cap it to max peers");
-                config.p2p.max_outgoing_peers = config.p2p.max_peers;
-            }
-
-            let priority_len = config.p2p.priority_nodes.len();
-            if priority_len > config.p2p.max_outgoing_peers {
-                warn!("{} priority nodes configured while max outgoing peers is set to {}, increasing max outgoing peers", priority_len, config.p2p.max_outgoing_peers);
-                config.p2p.max_outgoing_peers = priority_len;
-            }
-
-            if config.mempool.min_fee_per_kb < FEE_PER_KB {
-                error!("Minimum fee per kB must be at least {}", FEE_PER_KB);
-                return Err(BlockchainError::InvalidConfig.into())
-            }
-        }
+        config.validate(network)?;
 
         let on_disk = storage.has_blocks().await?;
-        let environments = ContractVersion::variants()
-            .into_iter()
+        let environments = ContractVersion::VARIANTS
+            .iter()
+            .copied()
             .map(|version| (version, Arc::new(build_environment::<S>(version).build())))
             .collect();
 
         info!("Initializing chain...");
+        let (rpc_event_sender, rpc_event_receiver) = mpsc::channel(RPC_EVENT_CHANNEL_CAPACITY);
         let blockchain = Self {
             mempool: RwLock::new(Mempool::new(network, config.disable_zkp_cache, config.mempool.tx_expiration_time.as_secs(), config.mempool.max_memory_usage)),
             storage: RwLock::new(storage),
             storage_semaphore: Semaphore::new(1),
             pre_verify_block_semaphore: Semaphore::new(config.pre_verify_block_threads_count),
+            txs_verification_semaphore: Semaphore::new(config.txs_verification_threads_count),
             environments,
             p2p: RwLock::new(None),
             rpc: RwLock::new(None),
+            rpc_event_sender,
+            rpc_event_worker: Mutex::new(None),
             skip_pow_verification: config.skip_pow_verification || config.simulator.is_some(),
             simulator: config.simulator,
             network,
@@ -382,87 +332,21 @@ impl<S: Storage> Blockchain<S> {
         }
 
         let arc = Arc::new(blockchain);
+        // One shared RPC event worker serves both blockchain and P2P producers.
+        arc.start_rpc_event_worker(rpc_event_receiver).await;
         // create P2P Server
         if !config.p2p.disable {
-            let dir_path = config.dir_path;
-            let config = config.p2p;
             info!("Starting P2p server...");
-            // setup exclusive nodes
-            let mut exclusive_nodes: Vec<SocketAddr> = Vec::with_capacity(config.exclusive_nodes.len());
-            for peer in config.exclusive_nodes {
-                for peer in peer.split(",") {
-                    match peer.parse() {
-                        Ok(addr) => {
-                            exclusive_nodes.push(addr);
-                        }
-                        Err(e) => {
-                            match lookup_host(&peer).await {
-                                Ok(it) => {
-                                    info!("Valid host found for {}", peer);
-                                    for addr in it {
-                                        info!("IP from DNS resolution: {}", addr);
-                                        exclusive_nodes.push(addr);
-                                    }
-                                },
-                                Err(e2) => {
-                                    error!("Error while parsing {} as exclusive node address: {}, {}", peer, e, e2);
-                                }
-                            };
-                            continue;
-                        }
-                    };
-                }
-            }
-
-            let proxy_auth = if let (Some(username), Some(password)) = (config.proxy.username, config.proxy.password) {
-                Some((username, password))
-            } else {
-                None
-            };
-
-            let proxy = if let (Some(proxy), Some(addr)) = (config.proxy.kind, &config.proxy.address) {
-                Some((proxy, addr.parse()?, proxy_auth))
-            } else {
-                None
-            };
-
             match P2pServer::new(
-                config.concurrency_task_count_limit,
-                dir_path,
-                config.tag,
-                config.max_peers,
-                config.bind_address,
+                config.p2p,
+                config.dir_path,
                 Arc::clone(&arc),
-                exclusive_nodes,
-                config.allow_fast_sync,
-                config.allow_boost_sync,
-                config.allow_priority_blocks,
-                config.max_chain_response_size,
-                !config.disable_ip_sharing,
-                config.max_outgoing_peers,
-                config.dh_private_key.map(|v| v.into()),
-                config.on_dh_key_change,
-                config.stream_concurrency,
-                config.temp_ban_duration.into(),
-                config.fail_count_limit,
-                config.disable_reexecute_blocks_on_sync,
-                config.block_propagation_log_level.into(),
-                config.disable_fetching_txs_propagated,
-                config.handle_peer_packets_in_dedicated_task,
-                config.enable_compression,
-                config.disable_fast_sync_support,
-                proxy,
-                config.outgoing_connection_timeout.into(),
-                config.ping_interval.into(),
-                config.heartbeat_interval.into(),
-                config.ping_timeout.into(),
-                config.timeouts,
-                config.sync_from_priority_only,
-                config.reorg_from_priority_only,
-            ) {
-                Ok(p2p) => {
-                    *arc.p2p.write().await = Some(p2p.clone());
-                    p2p.connect_to_priority_nodes(config.priority_nodes);
+                arc.rpc_event_sender.clone(),
+                config.txs_verification_threads_count,
+            ).await {
+                Ok(server) => {
+                    *arc.p2p.write().await = Some(server.clone());
+                    server.connect_to_priority_nodes();
                 },
                 Err(e) => error!("Error while starting P2p server: {}", e)
             };
@@ -475,7 +359,9 @@ impl<S: Storage> Blockchain<S> {
                 Arc::clone(&arc),
                 config.rpc
             ).await {
-                Ok(server) => *arc.rpc.write().await = Some(server),
+                Ok(server) => {
+                    *arc.rpc.write().await = Some(Arc::clone(&server));
+                },
                 Err(e) => error!("Error while starting RPC server: {}", e)
             };
         }
@@ -555,6 +441,8 @@ impl<S: Storage> Blockchain<S> {
                 p2p.stop().await;
             }
         }
+
+        self.stop_rpc_event_worker().await;
 
         {
             debug!("stopping rpc module");
@@ -696,7 +584,7 @@ impl<S: Storage> Blockchain<S> {
                 let header = BlockHeader::new(get_version_at_height(&self.network, 0), 0, get_current_time_in_millis(), IndexSet::new(), [0u8; EXTRA_NONCE_SIZE], DEV_PUBLIC_KEY.clone(), IndexSet::new());
                 let block = Block::new(header, Vec::new());
                 let block_hash = block.hash();
-                info!("Genesis generated: {} with {:?} {}", block.to_hex(), block_hash, block_hash);
+                info!("Genesis generated: {} with {:?} {}", block.to_hex()?, block_hash, block_hash);
                 (block, block_hash)
             };
     
@@ -921,7 +809,7 @@ impl<S: Storage> Blockchain<S> {
     // Get the count of transactions available in the mempool
     pub async fn get_mempool_size(&self) -> usize {
         trace!("get mempool size");
-        self.mempool.read().await.size()
+        self.mempool.read().await.size().await
     }
 
     // Get the current top block hash in chain
@@ -1160,6 +1048,8 @@ impl<S: Storage> Blockchain<S> {
     // Add a tx to the mempool with the given hash, it is not computed and the TX is transformed into an Arc
     pub async fn add_tx_to_mempool_with_hash(&self, tx: Arc<Transaction>, hash: Immutable<Hash>, broadcast: bool) -> Result<(), BlockchainError> {
         debug!("add tx to mempool with hash {}", hash);
+        // Acquire before storage so queued admissions do not block chain writes.
+        let _permit = self.txs_verification_semaphore.acquire().await?;
         let storage = self.storage.read().await;
         debug!("storage read acquired to add tx to mempool with hash");
         self.add_tx_to_mempool_with_storage_and_hash(&storage, tx, hash, broadcast).await
@@ -1192,14 +1082,9 @@ impl<S: Storage> Blockchain<S> {
     ) -> Result<(), BlockchainError> {
         debug!("add tx to mempool internal {} (broadcast = {})", hash, broadcast);
 
-        let hash = {
-            debug!("locking mempool to add tx");
-            let mut mempool = self.mempool.write().await;
-            debug!("mempool locked to add tx");
-
-            if mempool.contains_tx(&hash) {
-                return Err(BlockchainError::TxAlreadyInMempool(hash.into_owned()))
-            }
+        let (hash, sorted_tx) = {
+            debug!("locking mempool lifecycle for admission");
+            let mempool = self.mempool.read().await;
 
             let chain_cache = storage.chain_cache().await;
 
@@ -1207,23 +1092,6 @@ impl<S: Storage> Blockchain<S> {
             let stable_height = chain_cache.stable_height;
             let current_topoheight = chain_cache.topoheight;
             let height = chain_cache.height;
-
-            // get the highest nonce available
-            // if presents, it means we have at least one tx from this owner in mempool
-            if let Some(cache) = mempool.get_cache_for(tx.get_source()) {
-                // we accept to delete a tx from mempool if the new one has a higher fee
-                if cache.has_tx_with_same_nonce(tx.get_nonce()) {
-                    // A TX with the same nonce is already in mempool
-                    debug!("TX {} nonce is already used by another TX", hash);
-                    return Err(BlockchainError::TxNonceAlreadyUsed(tx.get_nonce()))
-                }
-
-                // check that the nonce is in the range
-                if !(tx.get_nonce() <= cache.get_max() + 1 && tx.get_nonce() >= cache.get_min()) {
-                    debug!("TX {} nonce is not in the range of the pending TXs for this owner, received: {}, expected between {} and {}", hash, tx.get_nonce(), cache.get_min(), cache.get_max());
-                    return Err(BlockchainError::InvalidTxNonceMempoolCache(tx.get_nonce(), cache.get_min(), cache.get_max()))
-                }
-            }
 
             // Put the hash behind an Arc to share it cheaply
             let hash = hash.into_arc();
@@ -1233,7 +1101,7 @@ impl<S: Storage> Blockchain<S> {
 
             // NOTE: we do not verify / clean against requested base fee
             // to ensure no TX is orphaned, but only delayed until the chain congestion reduce
-            mempool.add_tx(storage, &self.environments, stable_topoheight, current_topoheight, self.min_fee_per_kb, stable_height, hash.clone(), tx.clone(), tx_size, version).await?;
+            let sorted_tx = mempool.add_tx(storage, &self.environments, stable_topoheight, current_topoheight, self.min_fee_per_kb, stable_height, hash.clone(), tx.clone(), tx_size, version).await?;
 
             debug!("TX {} has been added to the mempool", hash);
 
@@ -1241,7 +1109,7 @@ impl<S: Storage> Blockchain<S> {
             histogram!("xelis_mempool_tx_added_ms").record(start.elapsed().as_millis() as f64);
             counter!("xelis_txs_verified").increment(1u64);
 
-            hash
+            (hash, sorted_tx)
         };
 
         if broadcast {
@@ -1256,7 +1124,8 @@ impl<S: Storage> Blockchain<S> {
             }
 
             // broadcast to websocket this tx
-            if let Some(rpc) = self.rpc.read().await.as_ref() {
+            let rpc = { self.rpc.read().await.clone() };
+            if let Some(rpc) = rpc {
                 // Notify miners if getwork is enabled
                 if let Some(getwork) = rpc.getwork_server() {
                     let getwork = getwork.clone();
@@ -1269,9 +1138,6 @@ impl<S: Storage> Blockchain<S> {
 
                 if rpc.is_event_tracked(&NotifyEvent::TransactionAddedInMempool).await {
                     let json = {
-                        let mempool = self.mempool.read().await;
-                        let sorted_tx = mempool.get_sorted_tx(&hash)?;
-    
                         let data = MempoolTransactionSummary {
                             size: sorted_tx.get_size(),
                             hash: Cow::Borrowed(&hash),
@@ -1284,12 +1150,7 @@ impl<S: Storage> Blockchain<S> {
                         json!(data)
                     };
 
-                    let rpc = rpc.clone();
-                    spawn_task("rpc-notify-tx", async move {
-                        if let Err(e) = rpc.notify_clients(&NotifyEvent::TransactionAddedInMempool, json).await {
-                            debug!("Error while broadcasting event TransactionAddedInMempool to websocket: {}", e);
-                        }
-                    });
+                    self.queue_rpc_events(RpcEventBatch::single(NotifyEvent::TransactionAddedInMempool, json));
                 }
             }
         }
@@ -1316,7 +1177,7 @@ impl<S: Storage> Blockchain<S> {
         {
             let mempool = self.mempool.read().await;
             debug!("mempool lock acquired for has tx {}", hash);
-            if mempool.contains_tx(hash) {
+            if mempool.contains_tx(hash).await {
                 debug!("TX {} found in mempool", hash);
                 return Ok(true)
             }
@@ -1348,7 +1209,7 @@ impl<S: Storage> Blockchain<S> {
         {
             let mempool = self.mempool.read().await;
             debug!("mempool lock acquired for is tx included {}", hash);
-            if mempool.contains_tx(hash) {
+            if mempool.contains_tx(hash).await {
                 debug!("TX {} found in mempool", hash);
                 return Ok(true)
             }
@@ -1371,12 +1232,12 @@ impl<S: Storage> Blockchain<S> {
 
     // retrieve the TX based on its hash by searching in mempool then on disk
     #[inline(always)]
-    pub async fn get_tx(&self, hash: &Hash) -> Result<Immutable<Transaction>, BlockchainError> {
+    pub async fn get_tx(&self, hash: &Hash) -> Result<Option<Immutable<Transaction>>, BlockchainError> {
         self.get_tx_with_storage(hash, StorageHolder::Storage(&self.storage)).await
     }
 
     // retrieve the TX based on its hash by searching in mempool then on disk
-    pub async fn get_tx_with_storage(&self, hash: &Hash, storage: StorageHolder<'_, S>) -> Result<Immutable<Transaction>, BlockchainError> {
+    pub async fn get_tx_with_storage(&self, hash: &Hash, storage: StorageHolder<'_, S>) -> Result<Option<Immutable<Transaction>>, BlockchainError> {
         trace!("get tx {} from blockchain", hash);
 
         // check in mempool first
@@ -1384,10 +1245,11 @@ impl<S: Storage> Blockchain<S> {
         {
             debug!("Locking mempool for get tx {}", hash);
             let mempool = self.mempool.read().await;
+            let mempool = mempool.read().await;
             debug!("Mempool locked for get tx {}", hash);
-            if let Ok(tx) =  mempool.get_tx(hash) {
+            if let Some(tx) =  mempool.get_tx(hash) {
                 debug!("found {} in mempool", hash);
-                return Ok(Immutable::Arc(tx))
+                return Ok(Some(Immutable::Arc(tx)))
             }
         }
 
@@ -1398,11 +1260,11 @@ impl<S: Storage> Blockchain<S> {
             debug!("get tx {} storage read acquired", hash);
             if storage.has_transaction(&hash).await? {
                 debug!("tx {} is in storage", hash);
-                return storage.get_transaction(hash).await
+                return storage.get_transaction(hash).await.map(Some)
             }
         }
 
-        Err(BlockchainError::TxNotFound(hash.clone()))
+        Ok(None)
     }
 
     pub async fn get_block_header_template(&self, address: PublicKey) -> Result<BlockHeader, BlockchainError> {
@@ -1530,6 +1392,7 @@ impl<S: Storage> Blockchain<S> {
 
         trace!("Locking mempool for building block template");
         let mempool = self.mempool.read().await;
+        let mempool = mempool.read().await;
         trace!("Mempool locked for building block template");
 
         let start = Instant::now();
@@ -1544,7 +1407,8 @@ impl<S: Storage> Blockchain<S> {
             // Map every tx hash to a TxSelectorEntry
             let txs = cache_txs.iter()
                 .map(|tx_hash| {
-                    let sorted_tx = mempool.get_sorted_tx(tx_hash)?;
+                    let sorted_tx = mempool.get_sorted_tx(tx_hash)
+                        .ok_or_else(|| BlockchainError::TxNotFound(tx_hash.as_ref().clone()))?;
                     Ok(TxSelectorEntry {
                         size: sorted_tx.get_size(),
                         hash: tx_hash,
@@ -1576,13 +1440,12 @@ impl<S: Storage> Blockchain<S> {
         // Find the base height for this block
         let (base, base_height) = blockdag::find_common_base(&*storage, block.get_tips(), block.get_version()).await?;
         let base_topoheight = storage.get_topo_height_for_hash(&base).await?;
-        let nearest_base_topoheight = blockdag::find_nearest_base_topoheight(&*storage, block.get_tips().iter().cloned(), base_topoheight, &base).await?;
-        let expected_topoheight = blockdag::find_expected_topoheight(&*storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
+        let order = blockdag::find_verification_order(storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
 
-        let mut chain_state = ChainState::new(storage, &self.environments, base_topoheight, nearest_base_topoheight, expected_topoheight, block.get_version(), base_fee, base_height);
+        let mut chain_state = ChainState::new_for_block(storage, &self.environments, base_topoheight, &order, block.get_version(), base_fee, base_height);
 
         if !tx_selector.is_empty() {
-            let tx_cache = TxCache::new(storage, &mempool, self.disable_zkp_cache);
+            let tx_cache = TxCache::new(storage, &*mempool, self.disable_zkp_cache);
             let mut failed_sources = HashSet::new();
             // Search all txs that were processed in tips
             // This help us to determine if a TX was already included or not based on our DAG
@@ -1602,7 +1465,7 @@ impl<S: Storage> Blockchain<S> {
                 let is_v6_enabled = block.get_version() >= BlockVersion::V6;
                 for hash in processed_txs.iter() {
                     let is_executed = if is_v6_enabled {
-                        blockdag::is_tx_executed_for_topoheight(&*storage, hash, nearest_base_topoheight).await?
+                        blockdag::is_tx_executed_for_topoheight(&*storage, hash, order.nearest_base_topoheight).await?
                     } else {
                         storage.is_tx_executed_in_a_block(hash).await?
                     };
@@ -1711,13 +1574,15 @@ impl<S: Storage> Blockchain<S> {
         let storage = self.storage.read().await;
         debug!("storage read acquired for build block from header");
         let mempool = self.mempool.read().await;
+        let mempool = mempool.read().await;
         debug!("Mempool lock acquired for building block from header");
 
         for hash in header.get_txs_hashes() {
             trace!("Searching TX {} for building block", hash);
             // at this point, we don't want to lose/remove any tx, we clone it only
             let tx = if mempool.contains_tx(hash) {
-                mempool.get_tx(hash)?
+                mempool.get_tx(hash)
+                    .ok_or_else(|| BlockchainError::TxNotFound(hash.clone()))?
             } else {
                 storage.get_transaction(hash).await?
                     .into_arc()
@@ -2070,24 +1935,25 @@ impl<S: Storage> Blockchain<S> {
 
         // find the common base block from tips
         // We retrieve it to pass it as a param below for p2p broadcast
-        let (base, base_height, base_topoheight, nearest_base_topoheight, expected_topoheight) = if tips_count == 0 {
-            (None, 0, 0, 0, 0)
+        let (base, base_height, base_topoheight, order) = if tips_count == 0 {
+            (None, 0, 0, VerificationOrder::default())
         } else {
             debug!("Computing cumulative difficulty for block {}", block_hash);
             let (base, base_height) = blockdag::find_common_base(&*storage, block.get_tips(), version).await?;
 
-            let (base_topoheight, nearest_base_topoheight, expected_topoheight) = if is_v6_enabled {
+            let (base_topoheight, order) = if is_v6_enabled {
                 let base_topoheight = storage.get_topo_height_for_hash(&base).await?;
-                let nearest_base_topoheight = blockdag::find_nearest_base_topoheight(&*storage, block.get_tips().iter().cloned(), base_topoheight, &base).await?;
-                let expected_topoheight = blockdag::find_expected_topoheight(&*storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
-                (base_topoheight, nearest_base_topoheight, expected_topoheight)
+                let order = blockdag::find_verification_order(&*storage, block.get_tips().iter().cloned(), &base, base_topoheight).await?;
+                (base_topoheight, order)
             } else {
-                (stable_topoheight, current_topoheight, current_topoheight)
+                let order = VerificationOrder::new(&*storage, &block, &base, current_topoheight, current_topoheight).await?;
+                (stable_topoheight, order)
             };
 
-            (Some(base), base_height, base_topoheight, nearest_base_topoheight, expected_topoheight)
+            (Some(base), base_height, base_topoheight, order)
         };
 
+        let nearest_base_topoheight = order.nearest_base_topoheight;
         debug!("base height: {}, base topoheight: {}, nearest base topoheight: {}", base_height, base_topoheight, nearest_base_topoheight);
 
         // Transaction verification
@@ -2243,9 +2109,10 @@ impl<S: Storage> Blockchain<S> {
 
                 debug!("locking mempool read mode for cache usage");
                 let mempool = self.mempool.read().await;
+                let mempool = mempool.read().await;
                 debug!("mempool locked for cache usage");
 
-                let tx_cache = TxCache::new(&*storage, &mempool, self.disable_zkp_cache);
+                let tx_cache = TxCache::new(&*storage, &*mempool, self.disable_zkp_cache);
 
                 // Track how much time it takes to verify them all
                 let start = Instant::now();
@@ -2260,12 +2127,10 @@ impl<S: Storage> Blockchain<S> {
                     }
 
                     debug!("using multi-threading mode to verify the transactions in {} batches", batches_count);
-                    let mut batches = vec![Vec::new(); batches_count];
-
-                    // TODO: load balance more!
-                    for (i, group) in txs_grouped.into_values().enumerate() {
-                        batches[i % batches_count].extend(group);
-                    }
+                    // Keep each sender's transactions together and in order, while
+                    // balancing the estimated proof work across blocking threads.
+                    let batches = balance_verification_batches(txs_grouped.values(), batches_count,
+                        |group| group.values().map(|tx| 1 + tx.get_outputs_count() as u128).sum());
 
                     let storage = &*storage;
                     let environments = &self.environments;
@@ -2274,14 +2139,14 @@ impl<S: Storage> Blockchain<S> {
                     // We run the batches in concurrent tasks
                     // But, because Transaction#verify_batch is actually spawning a blocking thread
                     // it will be multi-threaded by N threads
-                    stream::iter(batches.into_iter().map(Ok))
+                    stream::iter(batches.map(Ok))
                         .try_for_each_concurrent(self.txs_verification_threads_count, async |txs| {
-                            let mut chain_state = ChainState::new(storage, environments, base_topoheight, nearest_base_topoheight, expected_topoheight, version, base_fee, base_height);
-                            Transaction::verify_batch(txs.iter().map(|(hash, tx)| (tx, hash.as_ref())), &mut chain_state, cache).await
+                            let mut chain_state = ChainState::new_for_block(storage, environments, base_topoheight, &order, version, base_fee, base_height);
+                            Transaction::verify_batch(txs.map(|(hash, tx)| (tx, hash.as_ref())), &mut chain_state, cache).await
                         }).await
                 } else {
                     // Verify all valid transactions in one batch
-                    let mut chain_state = ChainState::new(&*storage, &self.environments, base_topoheight, nearest_base_topoheight, expected_topoheight, version, base_fee, base_height);
+                    let mut chain_state = ChainState::new_for_block(&*storage, &self.environments, base_topoheight, &order, version, base_fee, base_height);
                     let iter = txs_grouped.values()
                         .flatten()
                         .map(|(hash, tx)| (tx, hash.as_ref()));
@@ -2402,15 +2267,15 @@ impl<S: Storage> Blockchain<S> {
 
         debug!("New tips: {}", tips.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
 
-        // rpc server lock
-        let rpc_server = self.rpc.read().await;
+        // Keep an RPC handle without retaining its guard during chain processing.
+        let rpc_server = { self.rpc.read().await.clone() };
         let should_track_events = if let Some(rpc) = rpc_server.as_ref() {
             rpc.get_tracked_events().await
         } else {
             HashSet::new()
         };
         // track all events to notify websocket
-        let mut events: HashMap<NotifyEvent, Vec<Value>> = HashMap::new();
+        let mut events: IndexMap<NotifyEvent, Vec<Value>> = IndexMap::new();
         let mut block_is_ordered = false;
 
         let best_tip = blockdag::find_best_tip_by_cumulative_difficulty(&*storage, tips.iter()).await?;
@@ -2495,7 +2360,7 @@ impl<S: Storage> Blockchain<S> {
                             if storage.is_tx_executed_in_block(tx_hash, &hash_at_topo).await? {
                                 debug!("Removing execution of {}", tx_hash);
                                 storage.unmark_tx_from_executed(tx_hash).await?;
-                                storage.delete_contract_logs_for_caller(tx_hash).await?;
+                                storage.delete_contract_logs_for_caller(&tx_hash).await?;
     
                                 if is_orphaned {
                                     debug!("Tx {} is now marked as orphaned", tx_hash);
@@ -2651,6 +2516,12 @@ impl<S: Storage> Blockchain<S> {
                             debug!("Executing tx {} in block {} with nonce {}", tx_hash, hash, tx.get_nonce());
                             if let Err(e) = tx.apply_with_partial_verify(tx_hash, &mut chain_state).await {
                                 error!("Error while executing TX {} with current DAG org: {}", tx_hash, e);
+                                // Authorization failed before any spend. A later authorized TX
+                                // in DAG order can still use this nonce.
+                                if block.get_version() >= BlockVersion::V7 {
+                                    nonce_checker.undo_nonce(tx.get_source(), tx.get_nonce());
+                                }
+
                                 // TX may be orphaned if not added again in good order in next blocks
                                 orphaned_transactions.insert(tx_hash.clone());
                                 continue;
@@ -2755,7 +2626,7 @@ impl<S: Storage> Blockchain<S> {
                     // Fire all the contract events
                     {
                         let start = Instant::now();
-                        let contract_tracker = chain_state.get_contract_tracker();
+                        let contract_tracker = chain_state.get_contract_tracker_mut();
                         let is_mainnet = self.network.is_mainnet();
     
                         // We want to only fire one event per key/hash pair
@@ -2775,6 +2646,22 @@ impl<S: Storage> Blockchain<S> {
                         }
     
                         let mut aggregated_events = HashMap::new();
+                        let new_event = || ContractTransfersEvent {
+                            executions: HashMap::new(),
+                            refunds: HashMap::new(),
+                            block_timestamp: block.get_timestamp(),
+                            block_hash: Cow::Borrowed(&hash),
+                            topoheight: highest_topo,
+                        };
+                        for (key, refunds) in contract_tracker.aggregated_gas_refunds.drain() {
+                            let event = NotifyEvent::ContractTransfers { address: key.as_address(is_mainnet) };
+                            if should_track_events.contains(&event) {
+                                aggregated_events.entry(event)
+                                    .or_insert_with(new_event)
+                                    .refunds = refunds;
+                            }
+                        }
+
                         for ((caller, contract), transfers) in contract_tracker.contracts_transfers.iter() {
                             for (key, assets) in transfers.iter() {
                                 let event = NotifyEvent::ContractTransfers {
@@ -2783,12 +2670,7 @@ impl<S: Storage> Blockchain<S> {
     
                                 if should_track_events.contains(&event) {
                                     let aggregated_transfers = &mut aggregated_events.entry(event)
-                                        .or_insert_with(|| ContractTransfersEvent {
-                                            executions: HashMap::new(),
-                                            block_timestamp: block.get_timestamp(),
-                                            block_hash: Cow::Borrowed(&hash),
-                                            topoheight: highest_topo,
-                                        })
+                                        .or_insert_with(new_event)
                                         .executions
                                         .entry(ContractTransfersEntryKey { contract: Cow::Borrowed(contract), caller: Cow::Borrowed(caller) })
                                         .or_insert_with(ContractTransfersEntry::default)
@@ -2996,7 +2878,7 @@ impl<S: Storage> Blockchain<S> {
 
                 let start = Instant::now();
                 let orphaned = mempool.try_add_back_txs(&*storage, orphaned_transactions.into_iter(), &self.environments, base_topo_height, highest_topo, version, self.min_fee_per_kb, base_height).await?;
-                if !orphan_event_tracked {
+                if orphan_event_tracked {
                     for (tx_hash, tx) in orphaned {
                         // We couldn't add it back to mempool, let's notify this event
                         let data = RPCTransaction::from_tx(&tx, Cow::Borrowed(&tx_hash), tx.size(), None, storage.is_mainnet());
@@ -3113,20 +2995,7 @@ impl<S: Storage> Blockchain<S> {
                 };
             }
 
-            let rpc = rpc.clone();
-            // don't block mutex/lock more than necessary, we move it in another task
-            spawn_task("rpc-notify-events", async move {
-                let start = Instant::now();
-                for (event, values) in events {
-                    for value in values {
-                        if let Err(e) = rpc.notify_clients(&event, value).await {
-                            debug!("Error while broadcasting event to websocket: {}", e);
-                        }
-                    }
-                }
-
-                histogram!("xelis_new_block_notify_events_ms").record(start.elapsed().as_millis() as f64);
-            });
+            self.queue_rpc_events(RpcEventBatch::block(events));
         }
 
         Ok(())
@@ -3339,36 +3208,25 @@ impl<S: Storage> Blockchain<S> {
             chain_cache.stable_topoheight = stable_topoheight;
 
             // if we have a RPC server, propagate the StableHeightChanged if necessary
-            if let Some(rpc) = self.rpc.read().await.as_ref() {
+            let rpc = { self.rpc.read().await.clone() };
+            if let Some(rpc) = rpc {
                 if stable_height != previous_stable_height {
                     if rpc.is_event_tracked(&NotifyEvent::StableHeightChanged).await {
-                        let rpc = rpc.clone();
-                        spawn_task("rpc-notify-stable-height", async move {
-                            let event = json!(StableHeightChangedEvent {
-                                previous_stable_height,
-                                new_stable_height: stable_height
-                            });
-    
-                            if let Err(e) = rpc.notify_clients(&NotifyEvent::StableHeightChanged, event).await {
-                                debug!("Error while broadcasting event StableHeightChanged to websocket: {}", e);
-                            }
+                        let event = json!(StableHeightChangedEvent {
+                            previous_stable_height,
+                            new_stable_height: stable_height
                         });
+                        self.queue_rpc_events(RpcEventBatch::single(NotifyEvent::StableHeightChanged, event));
                     }
                 }
 
                 if stable_topoheight != previous_stable_topoheight {
                     if rpc.is_event_tracked(&NotifyEvent::StableTopoHeightChanged).await {
-                        let rpc = rpc.clone();
-                        spawn_task("rpc-notify-stable-topoheight", async move {
-                            let event = json!(StableTopoHeightChangedEvent {
-                                previous_stable_topoheight,
-                                new_stable_topoheight: stable_topoheight
-                            });
-    
-                            if let Err(e) = rpc.notify_clients(&NotifyEvent::StableTopoHeightChanged, event).await {
-                                debug!("Error while broadcasting event StableTopoHeightChanged to websocket: {}", e);
-                            }
+                        let event = json!(StableTopoHeightChangedEvent {
+                            previous_stable_topoheight,
+                            new_stable_topoheight: stable_topoheight
                         });
+                        self.queue_rpc_events(RpcEventBatch::single(NotifyEvent::StableTopoHeightChanged, event));
                     }
                 }
             }
@@ -3395,11 +3253,8 @@ impl<S: Storage> Blockchain<S> {
         Ok((new_topoheight, txs))
     }
 
-    // Calculate the average block time on the last 50 blocks
-    // It will return the target block time if we don't have enough blocks
-    // We calculate it by taking the timestamp of the block at topoheight - 50 and the timestamp of the block at topoheight
-    // It is the same as computing the average time between the last 50 blocks but much faster
-    // Genesis block timestamp isn't take in count for this calculation
+    // Average ordered block intervals, excluding genesis. Use the version's
+    // target when there is no interval or the timestamps run backwards.
     pub async fn get_average_block_time<P>(&self, provider: &P) -> Result<TimestampMillis, BlockchainError>
     where
         P: DifficultyProvider + PrunedTopoheightProvider + DagOrderProvider + CacheProvider
@@ -3417,33 +3272,23 @@ impl<S: Storage> Blockchain<S> {
         let topoheight = chain_cache.topoheight;
         let height = chain_cache.height;
 
-        // we need to get the block hash at topoheight - 50 to compare
-        // if topoheight is 0, returns the target as we don't have any block
-        // otherwise returns topoheight
-        let mut count = if topoheight > count {
-            count
-        } else if topoheight <= 1 {
-            let version = get_version_at_height(self.get_network(), height);
-            return Ok(get_block_time_target_for_version(version));
-        } else {
-            topoheight - 1
-        };
-
-        // check that we are not under the pruned topoheight
-        if let Some(pruned_topoheight) = provider.get_pruned_topoheight().await? {
-            if topoheight - count < pruned_topoheight {
-                count = topoheight - pruned_topoheight;
-            }
+        let target = || get_block_time_target_for_version(get_version_at_height(self.get_network(), height));
+        if count == 0 || topoheight <= 1 {
+            return Ok(target());
         }
+
+        let first = provider.get_pruned_topoheight().await?.unwrap_or(0).max(1);
+        let Some((start, count)) = block_sample_window(topoheight, count, first) else {
+            return Ok(target());
+        };
 
         let now_hash = provider.get_hash_at_topo_height(topoheight).await?;
         let now_timestamp = provider.get_timestamp_for_block_hash(&now_hash).await?;
 
-        let count_hash = provider.get_hash_at_topo_height(topoheight - count).await?;
-        let count_timestamp = provider.get_timestamp_for_block_hash(&count_hash).await?;
+        let start_hash = provider.get_hash_at_topo_height(start).await?;
+        let start_timestamp = provider.get_timestamp_for_block_hash(&start_hash).await?;
 
-        let diff = now_timestamp - count_timestamp;
-        Ok(diff / count)
+        Ok(average_interval(start_timestamp, now_timestamp, count).unwrap_or_else(target))
     }
 
     // Get the average block size over the last N ordered blocks
@@ -3455,26 +3300,17 @@ impl<S: Storage> Blockchain<S> {
         let chain_cache = provider.chain_cache().await;
         let topoheight = chain_cache.topoheight;
 
-        let mut count = if topoheight >= CHAIN_AVERAGE_BLOCK_TIME_N {
-            CHAIN_AVERAGE_BLOCK_TIME_N
-        } else {
-            topoheight
+        if topoheight == 0 {
+            return Ok(0);
+        }
+
+        let first = provider.get_pruned_topoheight().await?.unwrap_or(0);
+        let Some((start, count)) = block_sample_window(topoheight, CHAIN_AVERAGE_BLOCK_TIME_N, first) else {
+            return Ok(0);
         };
 
-        // prevent division by zero
-        if count == 0 {
-            return Ok(0)
-        }
-
-        // check that we are not under the pruned topoheight
-        if let Some(pruned_topoheight) = provider.get_pruned_topoheight().await? {
-            if topoheight - count < pruned_topoheight {
-                count = topoheight - pruned_topoheight;
-            }
-        }
-
         let mut total = 0;
-        for topoheight in topoheight-count..topoheight {
+        for topoheight in start..topoheight {
             let block_hash = provider.get_hash_at_topo_height(topoheight).await?;
             let block_size = provider.get_block_size(&block_hash).await?;
 
@@ -3536,6 +3372,7 @@ impl<S: Storage> Blockchain<S> {
             let mut tmp = BlockSizeEma::default(ema);
             let header_size = BlockHeader::estimate_size(tips.len().min(TIPS_LIMIT));
             let mempool = self.mempool.read().await;
+            let mempool = mempool.read().await;
 
             let mut block_size = header_size;
 
@@ -3731,9 +3568,223 @@ pub fn get_block_dev_fee(height: u64) -> u64 {
     percentage
 }
 
+// Return the first sampled topoheight and the number of intervals to the tip.
+fn block_sample_window(tip: TopoHeight, requested: u64, first: TopoHeight) -> Option<(TopoHeight, u64)> {
+    let start = tip.saturating_sub(requested).max(first);
+    (start < tip).then(|| (start, tip - start))
+}
+
+fn average_interval(start: TimestampMillis, end: TimestampMillis, count: u64) -> Option<TimestampMillis> {
+    end.checked_sub(start)?.checked_div(count)
+}
+
+// Schedule the heaviest sender groups first onto the least-loaded batch.
+// Output count estimates proof work; the per-TX cost also accounts for groups
+// with few outputs. This affects scheduling only, not transaction ordering
+// within a sender or the verification rules.
+fn balance_verification_batches<T, G>(groups: impl IntoIterator<Item = G>, batches_count: usize, group_cost: impl Fn(&G) -> u128) -> impl Iterator<Item = impl Iterator<Item = T>>
+where
+    G: IntoIterator<Item = T>,
+{
+    struct Group<I> {
+        weight: u128,
+        original_index: usize,
+        transactions: I,
+        batch_index: usize,
+    }
+
+    struct Batch<I> {
+        weight: u128,
+        group_count: usize,
+        groups: Vec<I>,
+    }
+
+    assert!(batches_count > 0);
+    // Keep the original group buffers; only allocate scheduling metadata.
+    let mut groups = groups.into_iter().enumerate().map(|(index, group)| Group {
+        weight: group_cost(&group),
+        original_index: index,
+        transactions: group.into_iter(),
+        batch_index: 0,
+    }).collect::<Vec<_>>();
+
+    groups.sort_by(|a, b| b.weight.cmp(&a.weight)
+        .then_with(|| a.original_index.cmp(&b.original_index)));
+
+    let mut batches = (0..batches_count).map(|_| Batch {
+        weight: 0,
+        group_count: 0,
+        groups: Vec::new(),
+    }).collect::<Vec<_>>();
+
+    // Assign groups and count the space required by each batch.
+    for group in &mut groups {
+        let (index, batch) = batches.iter_mut()
+            .enumerate()
+            .min_by_key(|(_, batch)| batch.weight)
+            .expect("at least one verification batch");
+
+        group.batch_index = index;
+        batch.weight += group.weight;
+        batch.group_count += 1;
+    }
+
+    // Store only group iterators; transactions stay in their original buffers.
+    for batch in &mut batches {
+        batch.groups = Vec::with_capacity(batch.group_count);
+    }
+    for group in groups {
+        batches[group.batch_index].groups.push(group.transactions);
+    }
+
+    batches.into_iter().map(|batch| batch.groups.into_iter().flatten())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_time_sample_window() {
+        assert_eq!(block_sample_window(100, 50, 1), Some((50, 50)));
+        assert_eq!(block_sample_window(10, u64::MAX, 1), Some((1, 9)));
+        assert_eq!(block_sample_window(100, 50, 98), Some((98, 2)));
+        assert_eq!(block_sample_window(100, 0, 1), None);
+        assert_eq!(block_sample_window(1, 50, 1), None);
+        assert_eq!(block_sample_window(100, 50, 100), None);
+        assert_eq!(block_sample_window(100, 50, 101), None);
+        assert_eq!(block_sample_window(1, 50, 0), Some((0, 1)));
+    }
+
+    #[test]
+    fn block_time_interval_arithmetic() {
+        assert_eq!(average_interval(10, 31, 2), Some(10));
+        assert_eq!(average_interval(10, 10, 2), Some(0));
+        assert_eq!(average_interval(31, 10, 2), None);
+        assert_eq!(average_interval(10, 31, 0), None);
+    }
+
+    // These fixtures exercise scheduling only, without cryptographic proofs.
+    // Each group belongs to one sender, with transactions in nonce order.
+    #[derive(Debug, PartialEq, Eq)]
+    struct VerificationTransaction {
+        sender: &'static str,
+        nonce: usize,
+        outputs: usize,
+    }
+
+    fn sender_transactions(sender: &'static str, output_counts: &[usize]) -> Vec<VerificationTransaction> {
+        output_counts.iter().enumerate().map(|(nonce, outputs)| VerificationTransaction {
+            sender,
+            nonce,
+            outputs: *outputs,
+        }).collect()
+    }
+
+    fn verification_batches(groups: &[Vec<VerificationTransaction>], threads: usize) -> Vec<Vec<&VerificationTransaction>> {
+        // Match production: borrow existing groups and estimate cost as
+        // one unit per transaction plus one unit per output. Collect the
+        // returned iterators here only so tests can inspect their contents.
+        balance_verification_batches(groups.iter(), threads,
+            |group| group.iter().map(|tx| 1 + tx.outputs as u128).sum())
+            .map(|batch| batch.collect()).collect()
+    }
+
+    #[test]
+    fn test_verification_batches_balance_output_cost() {
+        // All groups contain one transaction, but their output counts differ.
+        // Costs are Alice=5, Bob=8, Carol=6, Dave=7. Round-robin would give
+        // thread loads 11 and 15; balancing can give 13 to both threads.
+        let groups = vec![
+            sender_transactions("alice", &[4]),
+            sender_transactions("bob", &[7]),
+            sender_transactions("carol", &[5]),
+            sender_transactions("dave", &[6]),
+        ];
+        let batches = verification_batches(&groups, 2);
+        let senders = batches.iter().map(|batch| batch.iter().map(|tx| tx.sender).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let costs = batches.iter().map(|batch| batch.iter().map(|tx| 1 + tx.outputs).sum::<usize>()).collect::<Vec<_>>();
+
+        // Bob goes first, then Dave to the other thread. Carol joins Dave,
+        // and Alice joins Bob: 8+5 versus 7+6.
+        assert_eq!(senders, vec![vec!["bob", "alice"], vec!["dave", "carol"]]);
+        assert_eq!(costs, vec![13, 13], "both threads should receive equal estimated work");
+    }
+
+    #[test]
+    fn test_verification_batches_keep_each_sender_together_and_in_nonce_order() {
+        let groups = vec![
+            sender_transactions("alice", &[1, 7]),
+            sender_transactions("bob", &[6]),
+            sender_transactions("carol", &[5]),
+            sender_transactions("dave", &[1, 1]),
+        ];
+        let batches = verification_batches(&groups, 2);
+        let input_count: usize = groups.iter().map(Vec::len).sum();
+        let output_count: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(output_count, input_count, "batching must not add or drop transactions");
+
+        for group in &groups {
+            let sender = group[0].sender;
+            let sender_batches = batches.iter().filter(|batch| batch.iter().any(|tx| tx.sender == sender)).collect::<Vec<_>>();
+            // Checking each batch matters: flattening all batches first could
+            // hide a sender's transactions being split across threads.
+            assert_eq!(sender_batches.len(), 1, "all transactions from {sender} must be in one batch");
+            let actual = sender_batches[0].iter().copied().filter(|tx| tx.sender == sender).collect::<Vec<_>>();
+            let expected = group.iter().collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{sender}'s transactions must appear once, in nonce order");
+
+            // The output must reference the original transactions, rather
+            // than copies placed in a separate transaction buffer.
+            for (actual, original) in actual.iter().zip(group) {
+                assert_eq!(*actual, original, "transaction references must be preserved");
+            }
+        }
+    }
+
+    #[test]
+    fn test_verification_batches_assign_equal_cost_groups_predictably() {
+        // Every sender has two transactions with one output each: cost 4.
+        // Equal-cost groups keep their input order, and equal-load threads
+        // favor the first thread. This gives Alice/Carol and Bob/Dave.
+        let groups = vec![
+            sender_transactions("alice", &[1, 1]),
+            sender_transactions("bob", &[1, 1]),
+            sender_transactions("carol", &[1, 1]),
+            sender_transactions("dave", &[1, 1]),
+        ];
+        let batches = verification_batches(&groups, 2);
+        assert_eq!(batches, vec![
+            groups[0].iter().chain(&groups[2]).collect::<Vec<_>>(),
+            groups[1].iter().chain(&groups[3]).collect::<Vec<_>>(),
+        ], "equal costs must produce deterministic assignments");
+    }
+
+    #[test]
+    fn test_verification_batches_single_sender_preserves_nonce_order() {
+        // Output cost varies, but transactions within a sender must never
+        // be sorted by cost: verification needs their original nonce order.
+        let groups = vec![sender_transactions("alice", &[1, 8, 2])];
+        let batches = verification_batches(&groups, 1);
+        assert_eq!(batches, vec![groups[0].iter().collect::<Vec<_>>()]);
+    }
+
+    #[test]
+    fn test_verification_batches_allow_more_threads_than_senders() {
+        // Extra threads have empty batches; the sole sender is not split
+        // just to fill them. Production normally caps the thread count.
+        let groups = vec![sender_transactions("alice", &[1, 8, 2])];
+        let batches = verification_batches(&groups, 3);
+        assert_eq!(batches, vec![groups[0].iter().collect::<Vec<_>>(), vec![], vec![]]);
+    }
+
+    #[test]
+    fn test_verification_batches_empty_input() {
+        // No sender groups means every requested batch is empty.
+        let batches = verification_batches(&[], 2);
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().all(Vec::is_empty));
+    }
 
     #[test]
     fn test_reward_side_block_percentage() {

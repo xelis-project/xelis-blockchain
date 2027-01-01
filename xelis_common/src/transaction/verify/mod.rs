@@ -21,9 +21,10 @@ use indexmap::IndexMap;
 use log::{warn, debug, trace};
 use merlin::Transcript;
 use metrics::histogram;
-use xelis_vm::{ModuleValidator, ValueCell};
+use xelis_vm::{ModuleValidator, OwnedValue};
 use crate::{
     account::Nonce,
+    serializer::Serializer,
     time::Instant,
     config::{BURN_PER_CONTRACT, MAX_GAS_USAGE_PER_TX, XELIS_ASSET, MAX_TRANSACTION_SIZE, MAX_CONTRACT_PARAMETERS_SIZE},
     contract::{
@@ -33,6 +34,8 @@ use crate::{
             InvokeContract,
             HOOK_CONSTRUCTOR_ID
         },
+        Source,
+        ContractLog,
         ContractProvider,
         InterContractPermission,
         data_size_in_bytes,
@@ -58,7 +61,6 @@ use crate::{
         ProtocolTranscript,
         SIGNATURE_SIZE
     },
-    serializer::Serializer,
     tokio::spawn_blocking_safe,
     transaction::{
         extra_data::ExtraDataKind,
@@ -369,7 +371,7 @@ impl Transaction {
     fn verify_invoke_contract<E>(
         &self,
         deposits: &IndexMap<Hash, ContractDeposit>,
-        parameters: &[ValueCell],
+        parameters: &[OwnedValue],
         max_gas: u64,
         private_deposits: bool,
     ) -> Result<(), VerificationStateError<E>> {
@@ -534,23 +536,15 @@ impl Transaction {
         Ok(())
     }
 
-    // Verify the dynamic parts of the transaction, that are linked to the state of the blockchain
-    // This includes:
-    // - Verify the source commitments proofs based on the current balance
-    // - Verify the contract deposits if any
-    // This is considered as dynamic because source commitment proof is linked to the balance which can change
-    async fn verify_dynamic_parts<'a: 'b, 'b, E, B: BlockchainVerificationState<'a, E>>(
+    // The active signer set can change between admission and execution in DAG order.
+    // Return the serialized TX so full verification can reuse it for the source signature.
+    async fn verify_multisig<'a, E, B: BlockchainVerificationState<'a, E>>(
         &'a self,
-        tx_hash: &'a Hash,
         state: &mut B,
-        sigma_batch_collector: &mut BatchCollector,
-    ) -> Result<PreVerifyCache<'a>, VerificationStateError<E>> {
+    ) -> Result<Option<Vec<u8>>, VerificationStateError<E>> {
         if !self.has_valid_version_format() {
             return Err(VerificationError::InvalidFormat.into());
         }
-
-        // Keep the value cached to avoid re-serializing the transaction for signature verification
-        let mut serialized = None;
 
         // Verify multisig compatibility against the state
         if let Some(config) = state.get_multisig_state(&self.source).await.map_err(VerificationStateError::State)? {
@@ -562,14 +556,14 @@ impl Transaction {
                 return Err(VerificationError::MultiSigParticipants.into());
             }
 
-            let bytes = self.to_bytes();
+            let bytes = self.to_bytes()?;
             // Multisig are based on the Tx data, without the final signature
             // We need to remove the final signature and the multisig from the bytes
             // Each SigId is composed of a u8 and a signature (64 bytes + 1 byte)
             // We have overhead of 1 byte for the optional bool, and 1 byte for the count in u8
             // We also need to get rid of the final signature (64 bytes)
             let size = 1 + 1 + SIGNATURE_SIZE + multisig.len() * (SIGNATURE_SIZE + 1);
-            if  size >= bytes.len() {
+            if size >= bytes.len() {
                 return Err(VerificationError::InvalidFormat.into());
             }
 
@@ -587,10 +581,42 @@ impl Transaction {
                 }
             }
 
-            serialized = Some(bytes);
-        } else if self.get_multisig().is_some() {
-            return Err(VerificationError::MultiSigNotConfigured.into());
+            Ok(Some(bytes))
+        } else if self.get_multisig().is_some() || matches!(&self.data, TransactionType::MultiSig(payload) if payload.is_delete()) {
+            Err(VerificationError::MultiSigNotConfigured.into())
+        } else {
+            Ok(None)
         }
+    }
+
+    // Check the nonce of the transaction against the current state
+    async fn check_nonce<'a, E, B: BlockchainVerificationState<'a, E>>(
+        &'a self,
+        tx_hash: &'a Hash,
+        state: &mut B,
+    ) -> Result<(), VerificationStateError<E>> {
+        let account_nonce = state.get_account_nonce(&self.source).await
+            .map_err(VerificationStateError::State)?;
+
+        if account_nonce != self.nonce {
+            return Err(VerificationError::InvalidNonce(tx_hash.clone(), self.nonce, account_nonce).into());
+        }
+
+        Ok(())
+    }
+
+    // Verify the dynamic parts of the transaction, that are linked to the state of the blockchain
+    // This includes:
+    // - Verify the source commitments proofs based on the current balance
+    // - Verify the contract deposits if any
+    // This is considered as dynamic because source commitment proof is linked to the balance which can change
+    async fn verify_dynamic_parts<'a: 'b, 'b, E, B: BlockchainVerificationState<'a, E>>(
+        &'a self,
+        tx_hash: &'a Hash,
+        state: &mut B,
+        sigma_batch_collector: &mut BatchCollector,
+    ) -> Result<PreVerifyCache<'a>, VerificationStateError<E>> {
+        let serialized = self.verify_multisig(state).await?;
 
         let mut transfers_decompressed = Vec::new();
         let mut deposits_decompressed = HashMap::new();
@@ -605,12 +631,7 @@ impl Transaction {
             .map_err(VerificationStateError::State)?;
 
         // First, check the nonce
-        let account_nonce = state.get_account_nonce(&self.source).await
-            .map_err(VerificationStateError::State)?;
-
-        if account_nonce != self.nonce {
-            return Err(VerificationError::InvalidNonce(tx_hash.clone(), self.nonce, account_nonce).into());
-        }
+        self.check_nonce(tx_hash, state).await?;
 
         // Nonce is valid, update it for next transactions if any
         let next_nonce = self.nonce.checked_add(1)
@@ -629,12 +650,6 @@ impl Transaction {
                 }
             },
             TransactionType::MultiSig(payload) => {
-                let is_reset = payload.threshold == 0 && payload.participants.is_empty();
-                // If the multisig is reset, we need to check if it was already configured
-                if is_reset && state.get_multisig_state(&self.source).await.map_err(VerificationStateError::State)?.is_none() {
-                    return Err(VerificationError::MultiSigNotConfigured.into());
-                }
-
                 // Setup the multisig
                 state.set_multisig_state(&self.source, payload).await
                     .map_err(VerificationStateError::State)?;
@@ -831,12 +846,6 @@ impl Transaction {
                 if payload.participants.contains(self.get_source()) {
                     return Err(VerificationError::MultiSigParticipants.into());
                 }
-
-                let is_reset = payload.threshold == 0 && payload.participants.is_empty();
-                // If the multisig is reset, we need to check if it was already configured
-                if is_reset && state.get_multisig_state(&self.source).await.map_err(VerificationStateError::State)?.is_none() {
-                    return Err(VerificationError::MultiSigNotConfigured.into());
-                }
             },
             TransactionType::InvokeContract(payload) => {
                 self.verify_invoke_contract(
@@ -892,7 +901,7 @@ impl Transaction {
         ).await?;
 
         // 3. Verify Signature
-        let bytes = serialized.unwrap_or_else(|| self.to_bytes());
+        let bytes = match serialized { Some(bytes) => bytes, None => self.to_bytes()? };
         if !self.signature.verify(&bytes[..bytes.len() - SIGNATURE_SIZE], &source_decompressed) {
             debug!("transaction signature is invalid");
             return Err(VerificationError::InvalidSignature.into());
@@ -981,7 +990,7 @@ impl Transaction {
                 transcript.append_u64(b"max_gas", payload.max_gas);
 
                 for param in payload.parameters.iter() {
-                    transcript.append_message(b"contract_param", &param.to_bytes());
+                    transcript.append_message(b"contract_param", &param.to_bytes()?);
                 }
             },
             TransactionType::DeployContract(payload) => {
@@ -1251,8 +1260,7 @@ impl Transaction {
                         Cow::Borrowed(&payload.contract),
                         Some((&payload.deposits, &decompressed_deposits)),
                         payload.parameters.iter().cloned(),
-                        Default::default(),
-                        payload.max_gas,
+                        [(Source::Account(self.get_source().clone()), payload.max_gas)].into(),
                         InvokeContract::Entry(payload.entry_id),
                         Cow::Borrowed(&payload.permission),
                         true
@@ -1263,6 +1271,14 @@ impl Transaction {
                     // Nothing was spent, we must refund the gas and deposits
                     vm::handle_gas(&ContractCaller::Transaction(tx_hash, self), state, 0, payload.max_gas).await?;
                     vm::refund_deposits(self.get_source(), state, &payload.deposits, decompressed_deposits).await?;
+                    if payload.max_gas > 0 {
+                        let log = ContractLog::RefundGas {
+                            amount: payload.max_gas,
+                            source: Source::Account(self.get_source().clone()),
+                        };
+                        state.set_contract_logs(ContractCaller::Transaction(tx_hash, self), vec![log].into()).await
+                            .map_err(VerificationStateError::State)?;
+                    }
                 }
             },
             TransactionType::DeployContract(payload) => {
@@ -1276,8 +1292,7 @@ impl Transaction {
                         Cow::Borrowed(tx_hash),
                         Some((&invoke.deposits, &decompressed_deposits)),
                         iter::empty(),
-                        Default::default(),
-                        invoke.max_gas,
+                        [(Source::Account(self.get_source().clone()), invoke.max_gas)].into(),
                         InvokeContract::Hook(HOOK_CONSTRUCTOR_ID),
                         Cow::Owned(InterContractPermission::All),
                         true
@@ -1370,15 +1385,17 @@ impl Transaction {
         self.apply(tx_hash, state, &deposits_decompressed).await
     }
 
-    /// Verify only that the final sender balance is the expected one for each commitment
-    /// Then apply ciphertexts to the state
-    /// Checks done are: commitment eq proofs only
+    /// Recheck current multisig authorization and sender balance proofs before applying
+    /// a transaction whose static checks already passed at admission.
     pub async fn apply_with_partial_verify<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: BlockchainApplyState<'a, 'ty, P, E>>(
         self: &'a Arc<Self>,
         tx_hash: &'a Hash,
         state: &mut B
     ) -> Result<(), VerificationStateError<E>> {
         trace!("apply with partial verify");
+        self.check_nonce(tx_hash, state).await?;
+
+        self.verify_multisig(state).await?;
         let mut sigma_batch_collector = BatchCollector::default();
 
         let mut transfers_decompressed = Vec::new();

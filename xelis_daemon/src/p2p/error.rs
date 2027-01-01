@@ -10,6 +10,7 @@ use std::{
 use thiserror::Error;
 use anyhow::Error;
 use xelis_common::{
+    serializer::ReaderError,
     tokio::{
         sync::{
             AcquireError,
@@ -20,7 +21,6 @@ use xelis_common::{
     },
     api::daemon::{TimedDirection, Direction},
     crypto::Hash,
-    serializer::ReaderError,
 };
 use crate::{
     core::error::BlockchainError,
@@ -63,6 +63,8 @@ pub enum P2pError {
     InvalidMaxChainResponseSize,
     #[error("Invalid max peers, it must be greater than 0")]
     InvalidMaxPeers,
+    #[error("Invalid incoming connection concurrency, it must be greater than 0")]
+    InvalidConnectionConcurrency,
     #[error("Already closed")]
     AlreadyClosed,
     #[error("Incompatible with configured exclusive nodes")]
@@ -213,6 +215,24 @@ pub enum P2pError {
     FastSyncDisabled,
     #[error(transparent)]
     Any(#[from] Error)
+}
+
+impl P2pError {
+    pub fn is_fatal(&self) -> bool {
+        matches!(self,
+            | P2pError::ReaderError(_)
+            | P2pError::InvalidPacket
+            | P2pError::MalformedPacket
+            | P2pError::UnrequestedPacket
+            | P2pError::InvalidPacketNotFullRead
+            | P2pError::InvalidPacketSize
+            | P2pError::InvalidObjectResponse(_)
+            | P2pError::InvalidObjectResponseType
+            | P2pError::InvalidBootstrapStep(_, _)
+            | P2pError::FastSyncDisabled
+            | P2pError::AsyncTimeOut(_)
+        )
+    }
 }
 
 impl From<BlockchainError> for P2pError {

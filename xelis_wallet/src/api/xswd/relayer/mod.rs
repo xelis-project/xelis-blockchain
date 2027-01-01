@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use futures::{stream, StreamExt};
 use log::{debug, error};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use xelis_common::{
-    api::{EventResult, wallet::NotifyEvent},
+    api::{wallet::NotifyEvent, EventResult},
     rpc::{
         RPCHandler,
         RpcResponse,
@@ -26,8 +26,7 @@ use super::{
     AppStateShared,
     XSWDHandler,
     XSWDProvider,
-    XSWD,
-    XSWDResponse
+    XSWD
 };
 
 use client::*;
@@ -133,8 +132,8 @@ where
     }
 
     #[inline(always)]
-    pub async fn on_message(&self, state: &AppStateShared, message: &[u8]) -> Result<XSWDResponse, RpcResponseError> {
-        self.xswd.on_request(self, state, message).await
+    pub async fn on_message(&self, state: &AppStateShared, message: &[u8], client: &Client) -> Result<Option<Value>, RpcResponseError> {
+        self.xswd.on_request(self, state, message, client).await
     }
 
     pub async fn on_close(&self, state: AppStateShared) {

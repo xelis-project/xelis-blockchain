@@ -90,6 +90,12 @@ async fn test_memory_contract_scheduled_execution_retrieval() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_memory_event_callbacks_for_unknown_contract() -> Result<()> {
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_event_callbacks_for_unknown_contract(storage).await
+}
+
+#[tokio::test]
 async fn test_memory_contract_scheduled_execution_at_topoheight_range() -> Result<()> {
     let storage = MemoryStorage::new(Network::Devnet, 1);
     test_contract_scheduled_execution_at_topoheight_range(storage).await
@@ -348,4 +354,38 @@ async fn test_memory_multisig_delete_versioned_above_topoheight() -> Result<()> 
 async fn test_memory_multisig_delete_versioned_below_topoheight() -> Result<()> {
     let storage = MemoryStorage::new(Network::Devnet, 1);
     test_multisig_delete_versioned_below_topoheight(storage).await
+}
+
+#[tokio::test]
+async fn test_memory_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_memory_nested_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_nested_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_memory_rw_snapshot_wrapper() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_rw_snapshot_wrapper(storage, &data).await
+}
+
+#[tokio::test]
+async fn test_memory_snapshot_event_listeners() -> Result<()> {
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_snapshot_event_listeners(storage).await
+}
+
+#[tokio::test]
+async fn test_memory_snapshot_reloaded_caches() -> Result<()> {
+    let data = TestData::new()?;
+    let storage = MemoryStorage::new(Network::Devnet, 1);
+    test_snapshot_reloaded_caches(storage, &data).await
 }

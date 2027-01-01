@@ -2,7 +2,7 @@ use crate::{
     config::{
         PEER_FAIL_TIME_RESET, PEER_BLOCK_CACHE_SIZE,
         PEER_TX_CACHE_SIZE,
-        PEER_PACKET_CHANNEL_SIZE, PEER_PEERS_CACHE_SIZE,
+        PEER_PACKET_CHANNEL_SIZE, PEER_PEERS_CACHE_SIZE, PEER_BLOCK_BROADCAST_CHANNEL_SIZE,
         PEER_OBJECTS_CONCURRENCY, PEER_LATENCY_AVG_WINDOW, MILLIS_PER_SECOND
     },
     p2p::packet::PacketWrapper
@@ -10,16 +10,16 @@ use crate::{
 use anyhow::Context;
 use metrics::{counter, histogram};
 use xelis_common::{
+    serializer::Serializer,
     tokio::{
         select,
-        sync::{broadcast, mpsc, oneshot, Mutex, Semaphore},
+        sync::{broadcast, mpsc::{self, Receiver, Sender}, oneshot, Mutex, RwLock, Semaphore},
         time::timeout,
     },
     api::daemon::{Direction, TimedDirection},
     block::TopoHeight,
     crypto::Hash,
     difficulty::CumulativeDifficulty,
-    serializer::Serializer,
     time::{
         get_current_time_in_millis,
         get_current_time_in_seconds,
@@ -32,7 +32,7 @@ use super::{
         Connection,
         packet::*,
         error::P2pError,
-        P2pTimeouts,
+        P2pPeerConfig,
     },
     SharedPeerList,
 };
@@ -53,6 +53,7 @@ use bytes::Bytes;
 use log::{
     Level,
     log_enabled,
+    log,
     trace,
     debug,
     warn,
@@ -62,8 +63,23 @@ use log::{
 // This is done to be awaitable with a timeout
 pub type RequestedObjects = LruCache<ObjectRequest, broadcast::Sender<OwnedObjectResponse>>;
 
-pub type Tx = mpsc::Sender<Bytes>;
-pub type Rx = mpsc::Receiver<Bytes>;
+pub type Tx = Sender<Bytes>;
+
+#[derive(Clone)]
+pub struct BlockBroadcast {
+    pub(crate) hash: Arc<Hash>,
+    pub(crate) height: u64,
+    pub(crate) stable_limit: u64,
+    pub(crate) block_bytes: Bytes,
+    pub(crate) ping_bytes: Bytes,
+    pub(crate) is_from_mining: bool,
+    pub(crate) send_ping: bool,
+}
+
+pub struct Rx {
+    pub(crate) packets: Receiver<Bytes>,
+    pub(crate) blocks: Receiver<BlockBroadcast>,
+}
 
 // Enum used to track the state of a task
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,13 +112,13 @@ pub struct Peer {
     // if this node can be trusted (seed node or added manually by user)
     priority: bool,
     // current block top hash for this peer
-    top_hash: Mutex<Hash>,
+    top_hash: RwLock<Hash>,
     // current highest topo height for this peer
     topoheight: AtomicU64,
     // current highest block height for this peer
     height: AtomicU64,
     // last time we got a chain request
-    last_chain_sync: AtomicU64,
+    last_chain_sync: Mutex<TimestampSeconds>,
     // last time we sent a chain request
     last_chain_sync_out: AtomicU64,
     // last time we got a fail
@@ -114,7 +130,7 @@ pub struct Peer {
     // map of requested objects from this peer
     objects_requested: Mutex<RequestedObjects>,
     // all peers sent/received
-    peers: Mutex<LruCache<SocketAddr, TimedDirection>>,
+    peers: RwLock<LruCache<SocketAddr, TimedDirection>>,
     // last time we received a peerlist from this peer
     last_peer_list: AtomicU64,
     // last time we got a ping packet from this peer
@@ -126,15 +142,15 @@ pub struct Peer {
     // Next latency sample index
     latency_sample_index: AtomicUsize,
     // cumulative difficulty of peer chain
-    cumulative_difficulty: Mutex<CumulativeDifficulty>,
+    cumulative_difficulty: RwLock<CumulativeDifficulty>,
     // All transactions propagated from/to this peer
     txs_cache: Mutex<LruCache<Arc<Hash>, (Direction, bool)>>,
     // last blocks propagated to/from this peer
-    blocks_propagation: Mutex<LruCache<Arc<Hash>, (TimedDirection, bool)>>,
+    blocks_propagation: RwLock<LruCache<Arc<Hash>, (TimedDirection, bool)>>,
     // last time we got an inventory packet from this peer
     last_inventory: AtomicU64,
-    // if we requested this peer to send us an inventory notification
-    requested_inventory: AtomicBool,
+    // Reservation covering the full inventory exchange, including pagination
+    requested_inventory: Mutex<bool>,
     // pruned topoheight if its a pruned node
     pruned_topoheight: AtomicU64,
     // Store the pruned state of the peer
@@ -153,11 +169,13 @@ pub struct Peer {
     flags: Flags,
     // Channel to send bytes to the writer task
     tx: Tx,
+    // Reserved channel consumed by the writer before ordinary packets.
+    block_broadcast_tx: Sender<BlockBroadcast>,
     // Channel to notify the tasks to exit
     exit_channel: broadcast::Sender<()>,
     // Tracking dedicated tasks
-    read_task: Mutex<TaskState>,
-    write_task: Mutex<TaskState>,
+    read_task: RwLock<TaskState>,
+    write_task: RwLock<TaskState>,
     // Semaphore to prevent requesting too many
     // objects at once
     objects_semaphore: Semaphore,
@@ -169,7 +187,7 @@ pub struct Peer {
     // It is maybe another (bad) chain
     sync_chain_failed: AtomicBool,
     request_id: AtomicU64,
-    timeouts: P2pTimeouts,
+    config: P2pPeerConfig,
 }
 
 impl Peer {
@@ -188,13 +206,14 @@ impl Peer {
         peer_list: SharedPeerList,
         flags: Flags,
         propagate_txs: bool,
-        timeouts: P2pTimeouts
+        config: P2pPeerConfig
     ) -> (Self, Rx) {
         let mut outgoing_address = *connection.get_address();
         outgoing_address.set_port(local_port);
 
         let (exit_channel, _) = broadcast::channel(1);
         let (tx, rx) = mpsc::channel(PEER_PACKET_CHANNEL_SIZE);
+        let (block_broadcast_tx, block_broadcast_rx) = mpsc::channel(PEER_BLOCK_BROADCAST_CHANNEL_SIZE);
 
         (Self {
             connection,
@@ -202,27 +221,27 @@ impl Peer {
             node_tag,
             local_port,
             version,
-            top_hash: Mutex::new(top_hash),
+            top_hash: RwLock::new(top_hash),
             topoheight: AtomicU64::new(topoheight),
             height: AtomicU64::new(height),
             priority,
             last_fail_count: AtomicU64::new(0),
             fail_count: AtomicU8::new(0),
-            last_chain_sync: AtomicU64::new(0),
+            last_chain_sync: Mutex::new(0),
             last_chain_sync_out: AtomicU64::new(0),
             peer_list,
             objects_requested: Mutex::new(LruCache::new(NonZeroUsize::new(PEER_OBJECTS_CONCURRENCY).expect("PEER_OBJECTS_CONCURRENCY must be non-zero"))),
-            peers: Mutex::new(LruCache::new(NonZeroUsize::new(PEER_PEERS_CACHE_SIZE).expect("PEER_PEERS_CACHE_SIZE must be non-zero"))),
+            peers: RwLock::new(LruCache::new(NonZeroUsize::new(PEER_PEERS_CACHE_SIZE).expect("PEER_PEERS_CACHE_SIZE must be non-zero"))),
             last_peer_list: AtomicU64::new(0),
             last_ping: AtomicU64::new(0),
             last_ping_sent: AtomicU64::new(0),
             latency_samples: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sample_index: AtomicUsize::new(0),
-            cumulative_difficulty: Mutex::new(cumulative_difficulty),
+            cumulative_difficulty: RwLock::new(cumulative_difficulty),
             txs_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PEER_TX_CACHE_SIZE).expect("PEER_TX_CACHE_SIZE must be non-zero"))),
-            blocks_propagation: Mutex::new(LruCache::new(NonZeroUsize::new(PEER_BLOCK_CACHE_SIZE).expect("PEER_BLOCK_CACHE_SIZE must be non-zero"))),
+            blocks_propagation: RwLock::new(LruCache::new(NonZeroUsize::new(PEER_BLOCK_CACHE_SIZE).expect("PEER_BLOCK_CACHE_SIZE must be non-zero"))),
             last_inventory: AtomicU64::new(0),
-            requested_inventory: AtomicBool::new(false),
+            requested_inventory: Mutex::new(false),
             pruned_topoheight: AtomicU64::new(pruned_topoheight.unwrap_or(0)),
             is_pruned: AtomicBool::new(pruned_topoheight.is_some()),
             bootstrap_requests: Mutex::new(LruCache::new(NonZeroUsize::new(PEER_OBJECTS_CONCURRENCY).expect("PEER_OBJECTS_CONCURRENCY must be non-zero"))),
@@ -231,14 +250,15 @@ impl Peer {
             flags,
             exit_channel,
             tx,
-            read_task: Mutex::new(TaskState::Inactive),
-            write_task: Mutex::new(TaskState::Inactive),
+            block_broadcast_tx,
+            read_task: RwLock::new(TaskState::Inactive),
+            write_task: RwLock::new(TaskState::Inactive),
             objects_semaphore: Semaphore::new(PEER_OBJECTS_CONCURRENCY),
             propagate_txs: AtomicBool::new(propagate_txs),
             sync_chain_failed: AtomicBool::new(false),
             request_id: AtomicU64::new(0),
-            timeouts,
-        }, rx)
+            config,
+        }, Rx { packets: rx, blocks: block_broadcast_rx })
     }
 
     // Flags enabled by the peer
@@ -300,7 +320,7 @@ impl Peer {
     }
 
     // Get all blocks propagated from/to this peer
-    pub fn get_blocks_propagation(&self) -> &Mutex<LruCache<Arc<Hash>, (TimedDirection, bool)>> {
+    pub fn get_blocks_propagation(&self) -> &RwLock<LruCache<Arc<Hash>, (TimedDirection, bool)>> {
         &self.blocks_propagation
     }
 
@@ -375,23 +395,23 @@ impl Peer {
 
     // Store the top block hash 
     pub async fn set_top_block_hash(&self, hash: Hash) {
-        *self.top_hash.lock().await = hash
+        *self.top_hash.write().await = hash
     }
 
     // Get the top block hash of peer chain
-    pub fn get_top_block_hash(&self) -> &Mutex<Hash> {
-        &self.top_hash
+    pub async fn get_top_block_hash(&self) -> Hash {
+        self.top_hash.read().await.clone()
     }
 
     // Get the cumulative difficulty
-    pub fn get_cumulative_difficulty(&self) -> &Mutex<CumulativeDifficulty> {
-        &self.cumulative_difficulty
+    pub async fn get_cumulative_difficulty(&self) -> CumulativeDifficulty {
+        *self.cumulative_difficulty.read().await
     }
 
     // Store the cumulative difficulty
     // This is updated by ping packet
     pub async fn set_cumulative_difficulty(&self, cumulative_difficulty: CumulativeDifficulty) {
-        *self.cumulative_difficulty.lock().await = cumulative_difficulty;
+        *self.cumulative_difficulty.write().await = cumulative_difficulty;
     }
 
     // Verify if its a outgoing connection
@@ -469,15 +489,9 @@ impl Peer {
 
     // Get the last time we got a chain sync request
     // This is used to prevent spamming the chain sync packet
-    pub fn get_last_chain_sync(&self) -> TimestampSeconds {
-        self.last_chain_sync.load(Ordering::SeqCst)
+    pub fn get_last_chain_sync(&self) -> &Mutex<TimestampSeconds> {
+        &self.last_chain_sync
     }
-
-    // Store the last time we got a chain sync request
-    pub fn set_last_chain_sync(&self, time: TimestampSeconds) {
-        self.last_chain_sync.store(time, Ordering::SeqCst);
-    }
-
 
     // Get the last time we've sent a chain sync request
     // This is used to prevent spamming the chain sync packet
@@ -555,9 +569,13 @@ impl Peer {
 
                 drop(objects);
 
-                if let Err(e) = self.send_packet(Packet::ObjectRequest(Cow::Borrowed(&request))).await {
+                if let Err(e) = self.send_packet(Packet::ObjectRequest(Cow::Borrowed(&request).into())).await {
                     let mut objects = self.objects_requested.lock().await;
-                    objects.pop(&request);
+                    // A failed send cancels this channel, including its other
+                    // waiters, but must not remove a replacement request.
+                    if objects.peek(&request).is_some_and(|sender| receiver.same_channel(&sender.subscribe())) {
+                        objects.pop(&request);
+                    }
                     return Err(e)
                 }
                 sent_at = Some(get_current_time_in_millis());
@@ -569,13 +587,19 @@ impl Peer {
         let mut exit_channel = self.get_exit_receiver();
         let object = select! {
             _ = exit_channel.recv() => return Err(P2pError::Disconnected),
-            res = timeout(self.timeouts.request_object.into(), receiver.recv()) => match res {
+            res = timeout(self.config.request_object.into(), receiver.recv()) => match res {
                 Ok(res) => res.context("Error on blocking object response")?,
                 Err(_) => {
                     warn!("Requested data {} from {} has timed out", request, self);
                     let mut objects = self.objects_requested.lock().await;
-                    // remove it from request list
-                    objects.pop(&request);
+                    let same_channel = objects.peek(&request)
+                        .is_some_and(|sender| receiver.same_channel(&sender.subscribe()));
+                    // Drop this waiter while the map is locked, so simultaneous timeouts
+                    // cannot both observe another receiver and leave an unused entry behind.
+                    drop(receiver);
+                    if same_channel && objects.peek(&request).is_some_and(|sender| sender.receiver_count() == 0) {
+                        objects.pop(&request);
+                    }
                     return Err(P2pError::ObjectRequestTimedOut(request));
                 }
             }
@@ -618,7 +642,7 @@ impl Peer {
         }
 
         let start = get_current_time_in_millis();
-        if let Err(e) = self.send_packet(Packet::BootstrapChainRequest(BootstrapChainRequest::new(id, step))).await {
+        if let Err(e) = self.send_packet(Packet::BootstrapChainRequest(BootstrapChainRequest::new(id, step).into())).await {
             let mut senders = self.bootstrap_requests.lock().await;
             senders.pop(&id);
             return Err(e)
@@ -630,7 +654,7 @@ impl Peer {
                 counter!("xelis_p2p_bootstrap_request_outcomes_total", "outcome" => "disconnected").increment(1u64);
                 return Err(P2pError::Disconnected)
             },
-            res = timeout(self.timeouts.bootstrap.into(), receiver) => match res {
+            res = timeout(self.config.bootstrap.into(), receiver) => match res {
                 Ok(res) => res?,
                 Err(e) => {
                     // Clear the bootstrap chain channel to preserve the order
@@ -670,7 +694,7 @@ impl Peer {
 
         trace!("sending chain request packet");
         let start = get_current_time_in_millis();
-        if let Err(e) = self.send_packet(Packet::ChainRequest(request)).await {
+        if let Err(e) = self.send_packet(Packet::ChainRequest(request.into())).await {
             let mut sender_lock = self.sync_chain.lock().await;
             sender_lock.take();
             return Err(e)
@@ -683,7 +707,7 @@ impl Peer {
                 counter!("xelis_p2p_chain_sync_request_outcomes_total", "outcome" => "disconnected").increment(1u64);
                 return Err(P2pError::Disconnected)
             },
-            res = timeout(self.timeouts.chain_sync.into(), receiver) => match res {
+            res = timeout(self.config.chain_sync.into(), receiver) => match res {
                 Ok(res) => res?,
                 Err(e) => {
                     // Clear the sync chain channel
@@ -730,7 +754,7 @@ impl Peer {
     }
 
     // Get all shared peers between this peer and us
-    pub fn get_peers(&self) -> &Mutex<LruCache<SocketAddr, TimedDirection>> {
+    pub fn get_peers(&self) -> &RwLock<LruCache<SocketAddr, TimedDirection>> {
         &self.peers
     }
 
@@ -775,14 +799,9 @@ impl Peer {
         self.last_inventory.store(value, Ordering::SeqCst)
     }
 
-    // Get the requested inventory flag
-    pub fn has_requested_inventory(&self) -> bool {
-        self.requested_inventory.load(Ordering::SeqCst)
-    }
-
-    // Set the requested inventory flag
-    pub fn set_requested_inventory(&self, value: bool) {
-        self.requested_inventory.store(value, Ordering::SeqCst)
+    // Lock the inventory exchange while sending or processing a page.
+    pub fn get_requested_inventory(&self) -> &Mutex<bool> {
+        &self.requested_inventory
     }
 
     // Get the outgoing address of the peer
@@ -835,7 +854,7 @@ impl Peer {
     // This will transform the packet into bytes and send it to the peer
     pub async fn send_packet(&self, packet: Packet<'_>) -> Result<(), P2pError> {
         trace!("Sending {:?}", packet);
-        self.send_bytes(Bytes::from(packet.to_bytes())).await
+        self.send_bytes(Bytes::from(packet.to_bytes()?)).await
     }
 
     // Send packet bytes to the peer
@@ -845,20 +864,84 @@ impl Peer {
             .map_err(|e| P2pError::SendError(e.to_string()))
     }
 
+    // Queue a block broadcast to be sent to the peer
+    pub async fn queue_block_broadcast(&self, block: BlockBroadcast) -> Result<(), P2pError> {
+        if self.connection.is_closed() {
+            return Err(P2pError::Disconnected)
+        }
+
+        self.block_broadcast_tx.send(block).await
+            .map_err(|e| P2pError::SendError(e.to_string()))
+    }
+
+    // Recheck a queued announcement when the writer selects it for transmission.
+    pub async fn prepare_block_broadcast(&self, block: BlockBroadcast, log_level: Level) -> Option<Bytes> {
+        if self.connection.is_closed() {
+            return None
+        }
+
+        let can_accept_block = |height: u64| {
+            (height >= block.height && height - block.height <= block.stable_limit)
+                || (height <= block.height && block.height - height <= 1)
+        };
+
+        let can_accept_ping = |height: u64| block.send_ping && height >= block.height.saturating_sub(block.stable_limit);
+        let peer_height = self.get_height();
+        if !can_accept_block(peer_height) && !can_accept_ping(peer_height) {
+            trace!("Skipping block {} broadcast to {} because it is too far", block.hash, self);
+            return None
+        }
+
+        // State may have changed since this announcement entered the channel.
+        if can_accept_block(peer_height) {
+            let mut propagation = self.blocks_propagation.write().await;
+            let send = block.is_from_mining || propagation.peek(&block.hash)
+                .map_or(true, |(_, is_common)| *is_common);
+            if send {
+                let direction = if block.is_from_mining {
+                    TimedDirection::Both {
+                        sent_at: get_current_time_in_millis(),
+                        received_at: 0,
+                    }
+                } else {
+                    TimedDirection::Out {
+                        sent_at: get_current_time_in_millis(),
+                    }
+                };
+
+                // The announcement has already been accepted by the block channel.
+                // Update duplicate suppression before the socket write can yield.
+                propagation.put(Arc::clone(&block.hash), (direction, false));
+                drop(propagation);
+                self.height.fetch_max(block.height, Ordering::SeqCst);
+                log!(log_level, "Broadcast {} to {}", block.hash, self);
+                return Some(block.block_bytes)
+            }
+        }
+
+        if can_accept_ping(peer_height) {
+            self.set_last_ping_sent(get_current_time_in_seconds());
+            trace!("Sending {} a ping for block {}", self, block.hash);
+            return Some(block.ping_bytes)
+        }
+
+        None
+    }
+
     pub async fn set_read_task_state(&self, state: TaskState) {
-        *self.read_task.lock().await = state;
+        *self.read_task.write().await = state;
     }
 
     pub async fn set_write_task_state(&self, state: TaskState) {
-        *self.write_task.lock().await = state;
+        *self.write_task.write().await = state;
     }
 
     pub async fn get_read_task_state(&self) -> TaskState {
-        *self.read_task.lock().await
+        *self.read_task.read().await
     }
 
     pub async fn get_write_task_state(&self) -> TaskState {
-        *self.write_task.lock().await
+        *self.write_task.read().await
     }
 }
 
@@ -866,7 +949,7 @@ impl Display for Peer {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::result::Result<(), Error> {
         // update fail counter to have up-to-date data to display
         self.update_fail_count_default();
-        let peers = if let Ok(peers) = self.get_peers().try_lock() {
+        let peers = if let Ok(peers) = self.get_peers().try_read() {
             if log_enabled!(Level::Trace) {
                 let peers = peers.iter()
                     .map(|(p, d)| format!("{} = {:?}", p, d))
@@ -880,7 +963,7 @@ impl Display for Peer {
             "Couldn't retrieve data".to_string()
         };
 
-        let top_hash = if let Ok(hash) = self.get_top_block_hash().try_lock() {
+        let top_hash = if let Ok(hash) = self.top_hash.try_read() {
             hash.to_string()
         } else {
             "Couldn't retrieve data".to_string()
@@ -892,8 +975,8 @@ impl Display for Peer {
             "No".to_string()
         };
 
-        let read_task = self.read_task.try_lock().map(|v| *v).unwrap_or(TaskState::Unknown);
-        let write_task = self.write_task.try_lock().map(|v| *v).unwrap_or(TaskState::Unknown);
+        let read_task = self.read_task.try_read().map(|v| *v).unwrap_or(TaskState::Unknown);
+        let write_task = self.write_task.try_read().map(|v| *v).unwrap_or(TaskState::Unknown);
 
         write!(f, "Peer[connection: {}, id: {}, topoheight: {}, top hash: {}, height: {}, pruned: {}, priority: {}, tag: {}, version: {}, fail count: {}, out: {}, peers: {}, tasks: {:?}/{:?}, txs: {}]",
             self.get_connection(),

@@ -44,20 +44,8 @@ for target in "${targets[@]}"; do
     rustup target add "$target"
 
     if [[ "$target" == *"windows"* ]]; then
-        # ---- Windows (MSVC) build via cargo-xwin in Docker ----
-        # Ensure docker CLI is available
-        if ! command -v docker &> /dev/null; then
-            echo "docker could not be found, required for Windows build"
-            exit 1
-        fi
-
-        # Build the local image (based on messense/cargo-xwin + latest stable Rust)
-        echo "Building local Docker image $IMAGE_NAME..."
-        docker build -t "$IMAGE_NAME" -f Dockerfile.xwin .
-
-        docker run --rm -e XELIS_COMMIT_HASH="$commit_hash" -v "$PWD:/work" -w /work "$IMAGE_NAME" cargo xwin build --target "$target" --profile release-with-lto
+        XELIS_COMMIT_HASH="$commit_hash" cargo xwin build --target "$target" --profile release-with-lto
     else
-        # ---- Non-Windows builds via cross ----
         XELIS_COMMIT_HASH="$commit_hash" cross build --target "$target" --profile release-with-lto
     fi
 

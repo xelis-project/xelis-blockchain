@@ -1,18 +1,18 @@
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Context;
 
+use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use log::{debug, error};
-use serde_json::json;
+use serde_json::Value;
 use tokio_tungstenite_wasm::{
     WebSocketStream,
     Message,
     connect,
 };
 use xelis_common::{
-    api::daemon::NotifyEvent,
-    rpc::{RpcResponse, ShareableTid},
+    rpc::ShareableTid,
     tokio::{
         select,
         spawn_task,
@@ -29,13 +29,12 @@ use crate::api::{
     AppStateShared,
     EncryptionMode,
     XSWDHandler,
-    XSWDResponse,
+    XSWDSink,
 };
 
 pub struct ClientImpl {
     target: String,
     sender: Mutex<Option<mpsc::Sender<String>>>,
-    events: Mutex<HashMap<NotifyEvent, task::JoinHandle<()>>>,
     connected: AtomicBool,
     auto_reconnect: bool,
     task_handle: Mutex<Option<task::JoinHandle<()>>>
@@ -43,14 +42,14 @@ pub struct ClientImpl {
 
 pub type Client = Arc<ClientImpl>;
 
-impl ClientImpl {
-    async fn clear_event_listeners(&self) {
-        let mut events = self.events.lock().await;
-        for (_, handle) in events.drain() {
-            handle.abort();
-        }
+#[async_trait]
+impl XSWDSink for Client {
+    async fn send(&self, message: Value) {
+        self.send_message(message).await;
     }
+}
 
+impl ClientImpl {
     pub async fn new<W>(
         target: String,
         relayer: XSWDRelayerShared<W>,
@@ -71,7 +70,6 @@ impl ClientImpl {
         let client = Arc::new(Self {
             target,
             sender: Mutex::new(Some(sender)),
-            events: Mutex::new(HashMap::new()),
             connected: AtomicBool::new(true),
             auto_reconnect,
             task_handle: Mutex::new(None),
@@ -118,7 +116,6 @@ impl ClientImpl {
                     }
                 }
 
-                client.clear_event_listeners().await;
                 relayer.on_close(state).await;
 
                 client.task_handle.lock().await.take();
@@ -212,45 +209,9 @@ impl ClientImpl {
                     };
 
                     let output = cipher.decrypt(bytes)?;
-                    let response = match relayer.on_message(state, &output).await {
-                        Ok(response) => match response {
-                            XSWDResponse::Request(value) => match value {
-                                Some(v) => v,
-                                None => continue,
-                            },
-                            XSWDResponse::Event(event, stream, value) => {
-                                let mut lock = client.events.lock().await;
-
-                                match stream {
-                                    Some((mut stream, id)) => {
-                                        if !lock.contains_key(&event) {
-                                            // spawn a task to handle the event stream
-                                            let client = client.clone();
-                                            let handle = spawn_task("xswd-relayer-event-listener", async move {
-                                                while let Ok(value) = stream.recv().await {
-                                                    let response = json!(RpcResponse::new(Cow::Borrowed(&id), Cow::Borrowed(&value)));
-                                                    if !client.send_message(response.to_string()).await {
-                                                        break;
-                                                    }
-                                                }
-                                            });
-
-                                            lock.insert(event, handle);
-                                        }
-                                    },
-                                    None => {
-                                        if let Some(handle) = lock.remove(&event) {
-                                            handle.abort();
-                                        }
-                                    }
-                                }
-
-                                match value {
-                                    Some(v) => v,
-                                    None => continue,
-                                }
-                            },
-                        },
+                    let response = match relayer.on_message(state, &output, client).await {
+                        Ok(Some(response)) => response,
+                        Ok(None) => continue,
                         Err(e) => e.to_json()
                     };
 

@@ -54,7 +54,7 @@ impl BlockProvider for SledStorage {
 
     async fn has_block_with_hash(&self, hash: &Hash) -> Result<bool, BlockchainError> {
         trace!("has block {}", hash);
-        self.contains_data_cached(&self.blocks, self.cache.objects.as_ref().map(|o| &o.blocks_cache), hash).await
+        self.contains_data_cached(&self.blocks, self.cache().objects.as_ref().map(|o| &o.blocks_cache), hash).await
     }
 
     async fn get_block_size(&self, hash: &Hash) -> Result<usize, BlockchainError> {
@@ -105,22 +105,22 @@ impl BlockProvider for SledStorage {
         }
 
         // Store block header and increase blocks count if it's a new block
-        Self::insert_into_disk(self.snapshot.as_mut(), &self.blocks, hash.as_bytes(), block.to_bytes())?;
+        Self::insert_into_disk(self.snapshot.as_mut(), &self.blocks, hash.as_bytes(), block.to_bytes()?)?;
 
         // Store difficulty
-        Self::insert_into_disk(self.snapshot.as_mut(), &self.difficulty, hash.as_bytes(), difficulty.to_bytes())?;
+        Self::insert_into_disk(self.snapshot.as_mut(), &self.difficulty, hash.as_bytes(), difficulty.to_bytes()?)?;
 
         // Store cumulative difficulty
-        Self::insert_into_disk(self.snapshot.as_mut(), &self.cumulative_difficulty, hash.as_bytes(), cumulative_difficulty.to_bytes())?;
+        Self::insert_into_disk(self.snapshot.as_mut(), &self.cumulative_difficulty, hash.as_bytes(), cumulative_difficulty.to_bytes()?)?;
 
         // Store P
-        Self::insert_into_disk(self.snapshot.as_mut(), &self.difficulty_covariance, hash.as_bytes(), p.to_bytes())?;
+        Self::insert_into_disk(self.snapshot.as_mut(), &self.difficulty_covariance, hash.as_bytes(), p.to_bytes()?)?;
 
         // Store EMA
-        Self::insert_into_disk(self.snapshot.as_mut(), &self.block_size_ema, hash.as_bytes(), size_ema.to_bytes())?;
+        Self::insert_into_disk(self.snapshot.as_mut(), &self.block_size_ema, hash.as_bytes(), size_ema.to_bytes()?)?;
 
         // Store mergeset
-        Self::insert_into_disk(self.snapshot.as_mut(), &self.mergeset, hash.as_bytes(), mergeset.to_bytes())?;
+        Self::insert_into_disk(self.snapshot.as_mut(), &self.mergeset, hash.as_bytes(), mergeset.to_bytes()?)?;
 
         self.add_block_hash_at_height(&hash, block.get_height()).await?;
 
@@ -149,7 +149,7 @@ impl BlockProvider for SledStorage {
         debug!("Deleting block with hash: {}", hash);
 
         // Delete block header
-        let header = Self::delete_arc_cacheable_data(self.snapshot.as_mut(), &self.blocks, self.cache.objects.as_mut().map(|o| &mut o.blocks_cache), &hash).await?;
+        let header = Self::delete_arc_cacheable_data(self.snapshot.as_mut(), &mut self.cache, &self.blocks, Some(|o| &mut o.blocks_cache), &hash).await?;
 
         // Decrease blocks count
         self.store_blocks_count(self.count_blocks().await? - 1)?;
@@ -158,10 +158,12 @@ impl BlockProvider for SledStorage {
         Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.difficulty, hash.as_bytes())?;
 
         // Delete cumulative difficulty
-        Self::delete_cacheable_data(self.snapshot.as_mut(), &self.cumulative_difficulty, self.cache.objects.as_mut().map(|o| &mut o.cumulative_difficulty_cache), &hash).await?;
+        Self::delete_cacheable_data(self.snapshot.as_mut(), &mut self.cache, &self.cumulative_difficulty, Some(|o| &mut o.cumulative_difficulty_cache), &hash).await?;
 
         // Delete P
         Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.difficulty_covariance, hash.as_bytes())?;
+        Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.block_size_ema, hash.as_bytes())?;
+        Self::remove_from_disk_without_reading(self.snapshot.as_mut(), &self.mergeset, hash.as_bytes())?;
 
         self.remove_block_hash_at_height(&hash, header.get_height()).await?;
 

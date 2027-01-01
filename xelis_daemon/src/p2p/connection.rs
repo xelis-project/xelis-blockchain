@@ -1,7 +1,5 @@
 use crate::{
-    config::{
-        PEER_TIMEOUT_DISCONNECT
-    },
+    config::PEER_TIMEOUT_DISCONNECT,
     p2p::compression::Compression
 };
 use super::{
@@ -10,12 +8,13 @@ use super::{
     error::P2pError,
     packet::Packet,
     EncryptionKey,
-    P2pTimeouts
+    P2pPeerConfig
 };
 use std::{
     borrow::Cow,
     convert::TryInto,
     fmt::{Display, Error, Formatter},
+    io::{IoSlice, Error as IOError, ErrorKind},
     net::SocketAddr,
     sync::atomic::{
         AtomicBool,
@@ -29,6 +28,7 @@ use human_bytes::human_bytes;
 use humantime::format_duration;
 use metrics::counter;
 use xelis_common::{
+    serializer::Serializer,
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{
@@ -39,7 +39,6 @@ use xelis_common::{
         time::timeout
     },
     time::{TimestampSeconds, get_current_time_in_seconds},
-    serializer::{Reader, Serializer},
 };
 use log::{debug, error, trace, warn};
 
@@ -86,16 +85,17 @@ pub struct Connection {
     encryption: Encryption,
     // Compression state used for packets
     compression: Compression,
-    timeouts: P2pTimeouts,
+    config: P2pPeerConfig,
 }
 
 // We are rotating every 1GB sent
 const ROTATE_EVERY_N_BYTES: usize = 1024 * 1024 * 1024;
 
 impl Connection {
-    pub fn new(stream: TcpStream, addr: SocketAddr, out: bool, timeouts: P2pTimeouts) -> Self {
+    pub fn new(stream: TcpStream, addr: SocketAddr, out: bool, config: P2pPeerConfig) -> P2pResult<Self> {
+        stream.set_nodelay(config.no_delay)?;
         let (read, write) = stream.into_split();
-        Self {
+        Ok(Self {
             out,
             state: State::Pending,
             write: Mutex::new(write),
@@ -110,8 +110,8 @@ impl Connection {
             rotate_key_out: AtomicUsize::new(0),
             encryption: Encryption::new(),
             compression: Compression::new(),
-            timeouts,
-        }
+            config,
+        })
     }
 
     // Do a key exchange with the peer
@@ -136,15 +136,15 @@ impl Connection {
         {
             trace!("Sending our DH key to {}", self.addr);
             let pk_bytes = keypair.get_public_key().as_bytes();
-            let packet = Packet::KeyExchange(Cow::Borrowed(pk_bytes));
+            let packet = Packet::KeyExchange(Cow::Borrowed(pk_bytes).into());
 
-            let mut buffer = packet.to_bytes();
+            let mut buffer = packet.to_bytes()?;
             self.send_bytes(&mut buffer).await?;
         }
 
         // Wait for the peer to receive its key
         let Packet::KeyExchange(peer_dh_key) = timeout(
-            self.timeouts.handshake.into(),
+            self.config.handshake.into(),
             self.read_packet(buffer, 256)
         ).await?? else {
             error!("Expected KeyExchange packet");
@@ -153,7 +153,7 @@ impl Connection {
 
         trace!("Received DH key from {}", self.addr);
 
-        let peer_dh_key = diffie_hellman::PublicKey::from(peer_dh_key.into_owned());
+        let peer_dh_key = diffie_hellman::PublicKey::from(peer_dh_key.open()?.into_owned());
 
         // Verify the key of the peer
         if let Some(expected_key) = expected_key {
@@ -190,7 +190,7 @@ impl Connection {
         trace!("Waiting for key from {}", self.addr);
         // Wait for the shared key of the peer to receive
         let Packet::KeyExchange(peer_key) = timeout(
-            self.timeouts.handshake.into(),
+            self.config.handshake.into(),
             self.read_packet(buffer, 256)
         ).await?? else {
             error!("Expected KeyExchange packet");
@@ -200,7 +200,7 @@ impl Connection {
         trace!("Received encryption key from {}", self.addr);
 
         // Now that we got the shared peer key, update our encryption state
-        self.encryption.rotate_key(peer_key.into_owned(), CipherSide::Peer).await?;
+        self.encryption.rotate_key(peer_key.open()?.into_owned(), CipherSide::Peer).await?;
 
         trace!("Key exchange with {} successful", self.addr);
 
@@ -233,7 +233,7 @@ impl Connection {
     // Rotate the current key with a new key and generate the packet
     async fn generate_rotate_key_packet(&self, new_key: EncryptionKey) -> P2pResult<Vec<u8>> {
         // Build the packet
-        let mut packet = Packet::KeyExchange(Cow::Borrowed(&new_key)).to_bytes();
+        let mut packet = Packet::KeyExchange(Cow::Borrowed(&new_key).into()).to_bytes()?;
 
         if self.encryption.is_write_ready().await {
             self.compression.compress(&mut packet).await?;
@@ -273,8 +273,16 @@ impl Connection {
     async fn send_packet_bytes_internal(&self, stream: &mut OwnedWriteHalf, packet: &[u8]) -> P2pResult<()> {
         let packet_len = packet.len() as u32;
         counter!("xelis_p2p_bytes_out_total").increment(packet_len as u64);
-        stream.write_all(&packet_len.to_be_bytes()).await?;
-        stream.write_all(packet).await?;
+        let length = packet_len.to_be_bytes();
+        let mut buffers = [IoSlice::new(&length), IoSlice::new(packet)];
+        let mut remaining = buffers.as_mut_slice();
+        while !remaining.is_empty() {
+            let written = stream.write_vectored(remaining).await?;
+            if written == 0 {
+                return Err(IOError::new(ErrorKind::WriteZero, "failed to write peer packet frame").into())
+            }
+            IoSlice::advance_slices(&mut remaining, written);
+        }
 
         Ok(())
     }
@@ -282,7 +290,7 @@ impl Connection {
     // Send bytes to the tcp stream with a timeout
     // if an error occurs, the connection is closed
     pub async fn send_bytes(&self, packet: &mut impl Buffer) -> P2pResult<()> {
-        match timeout(self.timeouts.send.into(), self.send_bytes_internal(packet)).await {
+        match timeout(self.config.send.into(), self.send_bytes_internal(packet)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 debug!("Failed to send bytes to {}: {}", self.get_address(), e);
@@ -350,23 +358,11 @@ impl Connection {
         self.read_all_bytes(&mut stream, buf, size as usize).await
     }
 
-    // Deserialize a packet from bytes and verify its integrity
-    pub async fn read_packet_from_bytes(&self, bytes: &[u8]) -> P2pResult<Packet<'static>> {
-        let mut reader = Reader::new(&bytes);
-        let packet = Packet::read(&mut reader)?;
-        if reader.total_read() != bytes.len() {
-            warn!("read {:?} only {}/{} on bytes available from {}", packet, reader.total_read(), bytes.len(), self);
-            return Err(P2pError::InvalidPacketNotFullRead)
-        }
-
-        Ok(packet)
-    }
-
-    // Read a packet and deserialize it
-    // This will read the packet size and then read the packet bytes
+    // Read and decrypt a complete frame, then decode only its packet ID.
+    // The caller must check the context before opening the payload.
     pub async fn read_packet(&self, buf: &mut [u8], max_size: u32) -> P2pResult<Packet<'static>> {
         let bytes = self.read_packet_bytes(buf, max_size).await?;
-        self.read_packet_from_bytes(&bytes).await
+        Ok(Packet::from_frame(bytes)?)
     }
 
     // Read the packet size, this is always sent in raw (not encrypted)

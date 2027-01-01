@@ -4,7 +4,6 @@ mod ordered;
 #[cfg(test)]
 mod mergeset_tests;
 
-use linked_hash_table::LinkedHashSet;
 pub use mergeset::*;
 pub use ordered::*;
 
@@ -15,7 +14,7 @@ use itertools::Either;
 use log::{debug, error, trace};
 use futures::{StreamExt, TryStreamExt, future::ready, stream};
 use xelis_common::{
-    block::{BlockVersion, TopoHeight},
+    block::{BlockHeader, BlockVersion, TopoHeight},
     crypto::Hash,
     difficulty::{CumulativeDifficulty, Difficulty},
     time::TimestampMillis,
@@ -353,27 +352,34 @@ where
             continue 'main;
         }
 
+        // Every parent must be followed: finding a base through one of them
+        // doesn't prevent the others from having forked below it
         for tip_hash in tips.iter() {
-            if pruned_topoheight > 0 && provider.is_block_topological_ordered(&tip_hash).await? {
-                let topoheight = provider.get_topo_height_for_hash(&tip_hash).await?;
-                // Node is pruned, we only prune chain to stable height / sync block so we can return the hash
-                if topoheight <= pruned_topoheight {
-                    let block_height = provider.get_height_for_block_hash(&tip_hash).await?;
-                    debug!("Node is pruned, returns tip {} at {} as stable tip base", tip_hash, block_height);
-                    bases.insert(tip_hash.clone(), block_height);
-                    continue 'main;
+            if pruned_topoheight > 0 {
+                if provider.is_block_topological_ordered(&tip_hash).await? {
+                    let topoheight = provider.get_topo_height_for_hash(&tip_hash).await?;
+                    // Node is pruned, we only prune chain to stable height / sync block so we can return the hash
+                    if topoheight <= pruned_topoheight {
+                        let block_height = provider.get_height_for_block_hash(&tip_hash).await?;
+                        debug!("Node is pruned, returns tip {} at {} as stable tip base", tip_hash, block_height);
+                        bases.insert(tip_hash.clone(), block_height);
+                        continue;
+                    }
+                } else if provider.is_block_topological_ordered(&current_hash).await? {
+                    // All the parents of an ordered block are ordered too, so this one was deleted by the pruning.
+                    // The pruned block is the lowest base still available
+                    let pruned_hash = provider.get_hash_at_topo_height(pruned_topoheight).await?;
+                    let block_height = provider.get_height_for_block_hash(&pruned_hash).await?;
+                    debug!("Tip {} is pruned, returns {} at {} as stable tip base", tip_hash, pruned_hash, block_height);
+                    bases.insert(pruned_hash, block_height);
+                    continue;
                 }
             }
 
             // if block is sync, it is a tip base
+            // It can't be cached yet: another parent may give a lower one
             if is_sync_block_at_height(provider, &tip_hash, best_height, block_version).await? {
                 let block_height = provider.get_height_for_block_hash(&tip_hash).await?;
-                // save in cache
-                {
-                    let mut cache = chain_cache.tip_base_cache.lock().await;
-                    cache.put((hash.clone(), best_height), (tip_hash.clone(), block_height));
-                }
-
                 bases.insert(tip_hash.clone(), block_height);
                 continue 'main;
             }
@@ -689,43 +695,81 @@ where
     }
 }
 
-/// Find the nearest base topoheight (ordered block) with main chain
-/// Instead of collecting all ancestors from all tips and try to find a common base
-/// we simply generate the full order from the tips and find the nearest ordered block with main chain
-/// As long as the block is ordered and at the expected topoheight, we update the nearest base topoheight, otherwise we stop
-/// This trick allows to be much more efficient in a really simple way
-pub async fn find_nearest_base_topoheight<P, I>(provider: &P, tips: I, base_topoheight: TopoHeight, base: &Hash) -> Result<TopoHeight, BlockchainError>
+/// The candidate's past from its common base through all its tips, including
+/// parents that have no position in the local order yet.
+#[derive(Default)]
+pub struct VerificationOrder {
+    pub(crate) ancestors: IndexSet<Hash>,
+    pub(crate) nearest_base_topoheight: TopoHeight,
+    pub(crate) expected_topoheight: TopoHeight,
+}
+
+impl VerificationOrder {
+    /// Historical chain verification and pre-V6 blocks use a fixed snapshot.
+    /// V4 and later still need the block's own past for the miner rule.
+    pub async fn new<P>(
+        provider: &P,
+        header: &BlockHeader,
+        base: &Hash,
+        topoheight: TopoHeight,
+        expected_topoheight: TopoHeight,
+    ) -> Result<Self, BlockchainError>
+    where
+        P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
+    {
+        let ancestors = if header.get_version() >= BlockVersion::V4 && !header.get_txs_hashes().is_empty() {
+            let base_topoheight = provider.get_topo_height_for_hash(base).await?;
+            generate_full_order(provider, header.get_tips().iter().rev().cloned(), base, base_topoheight).await?
+        } else {
+            IndexSet::new()
+        };
+        Ok(Self { ancestors, nearest_base_topoheight: topoheight, expected_topoheight })
+    }
+}
+
+/// Generate the order once for reference checks and both verification heights.
+/// Tips are expected in the same order as in a block: sorted by cumulative
+/// difficulty in descending order.
+pub async fn find_verification_order<P, I>(provider: &P, tips: I, base: &Hash, base_topoheight: TopoHeight) -> Result<VerificationOrder, BlockchainError>
 where
     P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
-    I: Iterator<Item = Hash> + ExactSizeIterator + Send + Sync,
+    I: DoubleEndedIterator<Item = Hash> + ExactSizeIterator + Send + Sync,
 {
-    let order = generate_full_order::<_, _, LinkedHashSet<_>>(provider, tips, base, Some(base_topoheight)).await?;
+    // The last tip given is the first one ordered, while the DAG starts from
+    // the first tip when it orders the block that merges them.
+    let ancestors = generate_full_order::<_, _, IndexSet<_>>(provider, tips.rev(), base, base_topoheight).await?;
+    debug_assert_eq!(ancestors.first(), Some(base));
+    let expected_topoheight = base_topoheight + ancestors.len() as u64;
 
+    // Only the matching prefix of the local order can supply the initial state.
     let mut highest_topo = base_topoheight;
-    for hash in order.into_iter().skip(1) {
+    for hash in ancestors.iter().skip(1) {
         let expected_topo = highest_topo + 1;
-        if provider.is_block_topological_ordered(&hash).await? && provider.get_topo_height_for_hash(&hash).await? == expected_topo {
+        if provider.is_block_topological_ordered(hash).await? && provider.get_topo_height_for_hash(hash).await? == expected_topo {
             highest_topo = expected_topo;
         } else {
             break;
         }
     }
 
-    Ok(highest_topo)
+    Ok(VerificationOrder { ancestors, nearest_base_topoheight: highest_topo, expected_topoheight })
 }
 
-/// Find the expected topoheight function using the generate_full_dag_order between the given base and the tips.
-/// The block for the provided tip will be expected to be the given topoheight result.
+pub async fn find_nearest_base_topoheight<P, I>(provider: &P, tips: I, base_topoheight: TopoHeight, base: &Hash) -> Result<TopoHeight, BlockchainError>
+where
+    P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
+    I: DoubleEndedIterator<Item = Hash> + ExactSizeIterator + Send + Sync,
+{
+    Ok(find_verification_order(provider, tips, base, base_topoheight).await?.nearest_base_topoheight)
+}
+
+/// Find the candidate's expected topoheight after ordering all its parents.
 pub async fn find_expected_topoheight<P, I>(provider: &P, tips: I, base: &Hash, base_topoheight: TopoHeight) -> Result<TopoHeight, BlockchainError>
 where
     P: DifficultyProvider + DagOrderProvider + ConcurrencyProvider,
-    I: Iterator<Item = Hash> + ExactSizeIterator + Send + Sync,
+    I: DoubleEndedIterator<Item = Hash> + ExactSizeIterator + Send + Sync,
 {
-    let order = generate_full_order::<_, _, LinkedHashSet<_>>(provider, tips, base, Some(base_topoheight)).await?;
-    debug_assert!(order.front() == Some(base));
-    let expected_topo = base_topoheight + order.len() as u64;
-
-    Ok(expected_topo)
+    Ok(find_verification_order(provider, tips, base, base_topoheight).await?.expected_topoheight)
 }
 
 pub async fn build_reachability<P: DifficultyProvider>(provider: &P, hash: Hash, block_version: BlockVersion) -> Result<HashSet<Hash>, BlockchainError> {
@@ -1698,7 +1742,7 @@ mod tests {
         add_block(&mut storage, c.clone(), 2, 3, vec![a.clone()], 1, 3, BlockVersion::V6, None).await;
         add_block(&mut storage, d.clone(), 2, 4, vec![b.clone()], 1, 3, BlockVersion::V6, None).await;
 
-        let topo = find_nearest_base_topoheight(&storage, vec![c, d].into_iter(), 0, &g).await.unwrap();
+        let topo = find_nearest_base_topoheight(&storage, vec![d, c].into_iter(), 0, &g).await.unwrap();
         assert_eq!(topo, 0);
     }
 
@@ -1718,7 +1762,7 @@ mod tests {
         add_block(&mut storage, b.clone(), 2, 2, vec![a.clone()], 1, 3, BlockVersion::V6, Some(2)).await;
         add_block(&mut storage, c.clone(), 2, 3, vec![a.clone()], 1, 4, BlockVersion::V6, None).await;
 
-        let topo = find_nearest_base_topoheight(&storage, vec![b, c].into_iter(), 0, &g).await.unwrap();
+        let topo = find_nearest_base_topoheight(&storage, vec![c, b].into_iter(), 0, &g).await.unwrap();
         assert_eq!(topo, 1);
     }
 
@@ -1738,7 +1782,7 @@ mod tests {
         add_block(&mut storage, b.clone(), 2, 2, vec![a.clone()], 1, 3, BlockVersion::V6, Some(2)).await;
         add_block(&mut storage, c.clone(), 2, 3, vec![a.clone()], 1, 4, BlockVersion::V6, Some(3)).await;
 
-        let topo = find_nearest_base_topoheight(&storage, vec![b, c].into_iter(), 0, &g).await.unwrap();
+        let topo = find_nearest_base_topoheight(&storage, vec![c, b].into_iter(), 0, &g).await.unwrap();
         assert_eq!(topo, 1);
     }
 
@@ -1762,7 +1806,7 @@ mod tests {
         add_block(&mut storage, c.clone(), 2, 3, vec![a.clone(), b.clone()], 1, 3, BlockVersion::V6, None).await;
         add_block(&mut storage, d.clone(), 2, 4, vec![b.clone()], 1, 3, BlockVersion::V6, None).await;
 
-        let topo = find_nearest_base_topoheight(&storage, vec![c, d].into_iter(), 0, &g).await.unwrap();
+        let topo = find_nearest_base_topoheight(&storage, vec![d, c].into_iter(), 0, &g).await.unwrap();
         assert_eq!(topo, 0);
     }
 
@@ -1772,7 +1816,7 @@ mod tests {
         //           \                         \
         //            \-> d(unordered) ----------> e(unordered, tips=[d, b])
         //
-        // tips = [c, e]
+        // tips = [e, c]
         // Common ordered ancestors are {b, a, g}, but b is bypassable through e -> d -> a.
         // The nearest non-bypass base must therefore be a(topo=1), not b(topo=2).
         let mut storage = MemoryStorage::new(Network::Devnet, 1);
@@ -1790,7 +1834,7 @@ mod tests {
         add_block(&mut storage, d.clone(), 2, 4, vec![a.clone()], 1, 3, BlockVersion::V6, None).await;
         add_block(&mut storage, e.clone(), 3, 5, vec![d.clone(), b.clone()], 1, 4, BlockVersion::V6, None).await;
 
-        let topo = find_nearest_base_topoheight(&storage, vec![c, e].into_iter(), 0, &g).await.unwrap();
+        let topo = find_nearest_base_topoheight(&storage, vec![e, c].into_iter(), 0, &g).await.unwrap();
         assert_eq!(topo, 1);
     }
 
@@ -1849,7 +1893,7 @@ mod tests {
         //           -> b(topo=2) -> c (c has tips=[a, b])
         //                        -> d(unordered, tips=[b])
         //                        -> e(unordered, tips=[b])
-        // tips = [c, d, e]
+        // tips = [e, d, c]
         // c reaches a and b, d reaches b, e reaches b
         // b is common but bypassable through c -> a, so nearest non-bypass base is g at topo=0
         let mut storage = MemoryStorage::new(Network::Devnet, 1);
@@ -1867,7 +1911,7 @@ mod tests {
         add_block(&mut storage, d.clone(), 2, 4, vec![b.clone()], 1, 3, BlockVersion::V6, None).await;
         add_block(&mut storage, e.clone(), 2, 5, vec![b.clone()], 1, 3, BlockVersion::V6, None).await;
 
-        let topo = find_nearest_base_topoheight(&storage, vec![c, d, e].into_iter(), 0, &g).await.unwrap();
+        let topo = find_nearest_base_topoheight(&storage, vec![e, d, c].into_iter(), 0, &g).await.unwrap();
         assert_eq!(topo, 0);
     }
 
@@ -2047,6 +2091,34 @@ mod tests {
         let ordered: Vec<Hash> = order.iter().cloned().collect();
         // high_cd must appear before low_cd because it has more cumulative work
         assert_eq!(ordered, vec![base_a, high_cd, low_cd, merge]);
+    }
+
+    #[tokio::test]
+    async fn test_verification_order_matches_the_merge_block_order() {
+        // g(topo=0) -> base(topo=1) -> high_cd(topo=2)
+        //                           -> low_cd(unordered)
+        // The block merging both tips executes the heaviest first
+        let mut storage = MemoryStorage::new(Network::Devnet, 1);
+        let g = h(125);
+        let base = h(126);
+        let low_cd = h(127);
+        let high_cd = h(128);
+        let merge = h(129);
+
+        add_block(&mut storage, g.clone(), 0, 0, vec![], 1, 1, BlockVersion::V6, Some(0)).await;
+        add_block(&mut storage, base.clone(), 1, 1, vec![g.clone()], 5, 6, BlockVersion::V6, Some(1)).await;
+        add_block(&mut storage, low_cd.clone(), 2, 2, vec![base.clone()], 3, 9, BlockVersion::V6, None).await;
+        add_block(&mut storage, high_cd.clone(), 2, 3, vec![base.clone()], 8, 14, BlockVersion::V6, Some(2)).await;
+        let tips = vec![high_cd, low_cd];
+        add_block(&mut storage, merge.clone(), 3, 4, tips.clone(), 1, 18, BlockVersion::V6, None).await;
+
+        let mut expected = generate_full_order::<_, _, IndexSet<Hash>>(&storage, vec![merge.clone()].into_iter(), &base, 1).await.unwrap();
+        assert_eq!(expected.pop(), Some(merge));
+
+        let order = find_verification_order(&storage, tips.into_iter(), &base, 1).await.unwrap();
+        assert!(order.ancestors.iter().eq(expected.iter()));
+        assert_eq!(order.nearest_base_topoheight, 2);
+        assert_eq!(order.expected_topoheight, 4);
     }
 
     #[tokio::test]

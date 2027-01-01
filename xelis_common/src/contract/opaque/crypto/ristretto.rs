@@ -1,32 +1,43 @@
 use core::hash;
 use std::borrow::Cow;
 
-use anyhow::Context as _;
+use matriochka::ResultExt;
 use curve25519_dalek::{ristretto::CompressedRistretto, traits::{Identity, IsIdentity}, RistrettoPoint, Scalar};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use xelis_vm::{
-    impl_opaque,
-    traits::Serializable,
+    RuntimeValue,
+    Heap,
+    Opaque,
+    traits::DynSerializable,
     VMContext,
     EnvironmentError,
     FnInstance,
     FnParams,
     FnReturnType,
     Primitive,
-    SysCallResult,
-    ValueCell
+    SysCallResult
 };
 
 use crate::{
-    contract::{ModuleMetadata, ContractMetadata, OpaqueScalar, RISTRETTO_OPAQUE_ID},
+    contract::{ModuleMetadata, ContractMetadata, OpaqueScalar, RISTRETTO_OPAQUE_ID, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS},
     crypto::{elgamal::RISTRETTO_COMPRESSED_SIZE, proofs::G},
-    serializer::{Serializer as _, Writer},
+    serializer::{
+        Error as SerializationError,
+        Serializer as BinarySerializer,
+        Writer
+    },
 };
 
-impl_opaque!("RistrettoPoint", OpaqueRistrettoPoint, json);
-impl_opaque!("RistrettoPoint", OpaqueRistrettoPoint);
+pub const POINT_COMPRESSION_GAS_COST: u64 = 21_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Opaque)]
+#[opaque(
+    name = "RistrettoPoint",
+    json,
+    serializable,
+    hash_cost = HASH_32_BYTES_GAS + self.compression_gas(),
+    eq_cost = EQ_32_BYTES_GAS + self.compression_gas()
+)]
 pub enum OpaqueRistrettoPoint {
     /// Compressed representation of a Ristretto point
     Compressed(CompressedRistretto),
@@ -41,9 +52,25 @@ impl hash::Hash for OpaqueRistrettoPoint {
     }
 }
 
+impl PartialEq for OpaqueRistrettoPoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.compressed() == other.compressed()
+    }
+}
+
+impl Eq for OpaqueRistrettoPoint {}
+
 impl OpaqueRistrettoPoint {
+    fn compression_gas(&self) -> u64 {
+        if self.is_compressed() {
+            0
+        } else {
+            POINT_COMPRESSION_GAS_COST
+        }
+    }
+
     pub fn is_compressed(&self) -> bool {
-        matches!(self, OpaqueRistrettoPoint::Compressed(_))
+        matches!(self, OpaqueRistrettoPoint::Compressed(_) | OpaqueRistrettoPoint::Decompressed(Some(_), _))
     }
 
     pub fn is_decompressed(&self) -> bool {
@@ -61,6 +88,21 @@ impl OpaqueRistrettoPoint {
                 }
             },
         }
+    }
+
+    pub fn compressed_mut(&mut self, context: &mut VMContext) -> Result<&CompressedRistretto, EnvironmentError> {
+        Ok(match self {
+            OpaqueRistrettoPoint::Compressed(c) => c,
+            OpaqueRistrettoPoint::Decompressed(c, point) => {
+                if let Some(c) = c {
+                    c
+                } else {
+                    context.increase_gas_usage(POINT_COMPRESSION_GAS_COST)?;
+                    let compressed = point.compress();
+                    c.insert(compressed)
+                }
+            },
+        })
     }
 
     pub fn is_identity(&self) -> bool {
@@ -106,7 +148,8 @@ impl OpaqueRistrettoPoint {
         Ok(point)
     }
 
-    pub fn both(&mut self) -> Result<(&CompressedRistretto, &RistrettoPoint), EnvironmentError> {
+    pub fn both(&mut self, context: &mut VMContext) -> Result<(&CompressedRistretto, &RistrettoPoint), EnvironmentError> {
+        self.compressed_mut(context)?;
         self.decompress_internal()?;
 
         let OpaqueRistrettoPoint::Decompressed(compressed, point) = self else {
@@ -149,126 +192,141 @@ impl<'de> Deserialize<'de> for OpaqueRistrettoPoint {
     }
 }
 
-impl Serializable for OpaqueRistrettoPoint {
-    fn serialize(&self, buffer: &mut Vec<u8>) -> usize {
-        let mut writer = Writer::new(buffer);
-        writer.write_u8(RISTRETTO_OPAQUE_ID);
-        self.compressed().write(&mut writer);
-        writer.total_write()
+impl DynSerializable for OpaqueRistrettoPoint {
+    fn serialize(&self, buffer: &mut Vec<u8>) -> Result<usize, SerializationError> {
+        let start = buffer.len();
+        let mut writer = Writer::new(&mut *buffer);
+        RISTRETTO_OPAQUE_ID.write(&mut writer)?;
+        self.compressed().write(&mut writer)?;
+        Ok(buffer.len() - start)
     }
 
-    fn is_serializable(&self) -> bool {
-        true
-    }
-
-    fn get_size(&self) -> usize {
-        RISTRETTO_COMPRESSED_SIZE
+    fn get_size(&self) -> Result<usize, SerializationError> {
+        Ok(RISTRETTO_COMPRESSED_SIZE)
     }
 }
 
-pub fn ristretto_is_identity(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
+pub fn ristretto_is_identity(zelf: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let zelf = zelf?;
-    let zelf: &OpaqueRistrettoPoint = zelf.as_opaque_type()?;
-    Ok(SysCallResult::Return(Primitive::Boolean(zelf.is_identity()).into()))
+    heap.with_value(zelf, |zelf, _heap| {
+        let zelf: &OpaqueRistrettoPoint = zelf.as_opaque_type()?;
+        Ok(SysCallResult::Return(Primitive::Boolean(zelf.is_identity()).into()))
+    })
 }
 
-pub fn ristretto_identity(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
+pub fn ristretto_identity(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let point = OpaqueRistrettoPoint::Compressed(CompressedRistretto::identity());
     Ok(SysCallResult::Return(point.into()))
 }
 
-pub fn ristretto_add_scalar(zelf: FnInstance, params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
-    let scalar: &OpaqueScalar = params[0]
-        .as_ref()
-        .as_opaque_type()?;
+pub fn ristretto_add_scalar(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
+        let scalar: &OpaqueScalar = params[0]
+            .as_ref(heap)
+            .as_opaque_type()?;
 
-    let computable = opaque.computable()
-        .context("Ciphertext not computable")?;
+        let computable = opaque.computable()
+            .context("Ciphertext not computable")?;
 
-    *computable += scalar.0 * (*G);
+        *computable += scalar.0 * (*G);
 
-    Ok(SysCallResult::Return(zelf))
+        Ok::<(), EnvironmentError>(())
+    })?;
+    Ok(SysCallResult::Return(zelf.reference(heap)))
 }
 
-pub fn ristretto_sub_scalar(zelf: FnInstance, params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
-    let scalar: &OpaqueScalar = params[0]
-        .as_ref()
-        .as_opaque_type()?;
+pub fn ristretto_sub_scalar(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
+        let scalar: &OpaqueScalar = params[0]
+            .as_ref(heap)
+            .as_opaque_type()?;
 
-    let computable = opaque.computable()?;
+        let computable = opaque.computable()?;
 
-    *computable -= scalar.0 * (*G);
+        *computable -= scalar.0 * (*G);
 
-    Ok(SysCallResult::Return(zelf))
+        Ok::<(), EnvironmentError>(())
+    })?;
+    Ok(SysCallResult::Return(zelf.reference(heap)))
 }
 
-pub fn ristretto_add(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
-    let point: OpaqueRistrettoPoint = params.remove(0)
-        .into_owned()
-        .into_opaque_type()?;
+pub fn ristretto_add(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
+        let point: OpaqueRistrettoPoint = params.remove(0).into_owned(heap)?
+            .into_opaque_type()?;
 
-    let computable = opaque.computable()?;
+        let computable = opaque.computable()?;
 
-    *computable += point.into_point()?;
+        *computable += point.into_point()?;
 
-    Ok(SysCallResult::Return(zelf))
+        Ok::<(), EnvironmentError>(())
+    })?;
+    Ok(SysCallResult::Return(zelf.reference(heap)))
 }
 
-pub fn ristretto_sub(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
-    let point: OpaqueRistrettoPoint = params.remove(0)
-        .into_owned()
-        .into_opaque_type()?;
+pub fn ristretto_sub(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
+        let point: OpaqueRistrettoPoint = params.remove(0).into_owned(heap)?
+            .into_opaque_type()?;
 
-    let computable = opaque.computable()?;
+        let computable = opaque.computable()?;
 
-    *computable -= point.into_point()?;
+        *computable -= point.into_point()?;
 
-    Ok(SysCallResult::Return(zelf))
+        Ok::<(), EnvironmentError>(())
+    })?;
+    Ok(SysCallResult::Return(zelf.reference(heap)))
 }
 
-pub fn ristretto_mul_scalar(zelf: FnInstance, params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
-    let scalar: &OpaqueScalar = params[0]
-        .as_ref()
-        .as_opaque_type()?;
+pub fn ristretto_mul_scalar(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
+        let scalar: &OpaqueScalar = params[0]
+            .as_ref(heap)
+            .as_opaque_type()?;
 
-    let computable = opaque.computable()?;
+        let computable = opaque.computable()?;
 
-    *computable *= scalar.0;
+        *computable *= scalar.0;
 
-    Ok(SysCallResult::Return(zelf))
+        Ok::<(), EnvironmentError>(())
+    })?;
+    Ok(SysCallResult::Return(zelf.reference(heap)))
 }
 
-pub fn ristretto_div_scalar(zelf: FnInstance, params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
-    let scalar: &OpaqueScalar = params[0]
-        .as_ref()
-        .as_opaque_type()?;
+pub fn ristretto_div_scalar(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let opaque: &mut OpaqueRistrettoPoint = zelf.as_opaque_type_mut()?;
+        let scalar: &OpaqueScalar = params[0]
+            .as_ref(heap)
+            .as_opaque_type()?;
 
-    if scalar.0 == Scalar::ZERO {
-        return Err(EnvironmentError::Static("Scalar cannot be zero for division"));
-    }
+        if scalar.0 == Scalar::ZERO {
+            return Err(EnvironmentError::Static("Scalar cannot be zero for division"));
+        }
 
-    let computable = opaque.computable()?;
+        let computable = opaque.computable()?;
 
-    *computable *= scalar.0.invert();
+        *computable *= scalar.0.invert();
 
-    Ok(SysCallResult::Return(zelf))
+        Ok::<(), EnvironmentError>(())
+    })?;
+    Ok(SysCallResult::Return(zelf.reference(heap)))
 }
 
-pub fn ristretto_from_bytes(_: FnInstance, params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
+pub fn ristretto_from_bytes(_: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let bytes: &[u8] = params[0]
-        .as_ref()
+        .as_ref(heap)
         .as_bytes()?;
 
     let compressed = CompressedRistretto::from_slice(bytes)
@@ -278,11 +336,14 @@ pub fn ristretto_from_bytes(_: FnInstance, params: FnParams, _: &ModuleMetadata<
     Ok(SysCallResult::Return(point.into()))
 }
 
-pub fn ristretto_to_bytes(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
+pub fn ristretto_to_bytes(zelf: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let zelf = zelf?;
-    let zelf: &OpaqueRistrettoPoint = zelf.as_opaque_type()?;
-    let compressed = zelf.compressed();
+    heap.with_value(zelf, |zelf, _heap| {
+        let zelf: &OpaqueRistrettoPoint = zelf.as_opaque_type()?;
 
-    let bytes = compressed.as_bytes().to_vec();
-    Ok(SysCallResult::Return(ValueCell::Bytes(bytes).into()))
+        let compressed = zelf.compressed();
+
+        let bytes = compressed.as_bytes().to_vec();
+        Ok(SysCallResult::Return(RuntimeValue::Bytes(bytes).into()))
+    })
 }

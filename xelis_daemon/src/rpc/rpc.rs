@@ -23,7 +23,7 @@ use crate::{
             get_pow_algorithm_for_version,
             get_version_at_height
         },
-        mempool::Mempool,
+        mempool::MempoolBackend,
         storage::*,
     },
     p2p::Peer,
@@ -36,7 +36,6 @@ use xelis_common::{
         daemon::*,
         *
     },
-    immutable::Immutable,
     asset::RPCAssetData,
     async_handler,
     block::{
@@ -50,7 +49,7 @@ use xelis_common::{
     contract::{
         vm::{self, ContractCaller, InvokeContract, ContractStateError},
         ContractLog,
-        ScheduledExecution,
+        Source,
         ScheduledExecutionKindLog,
     },
     crypto::{
@@ -71,12 +70,12 @@ use xelis_common::{
         Transaction,
         TransactionType,
         MAX_DEPOSITS_PER_INVOKE_CALL,
-        verify::DecompressedDepositCt,
+        verify::{DecompressedDepositCt, BlockchainVerificationState},
     },
     utils::format_hashrate,
     versioned::Versioned
 };
-use xelis_vm::ValueCell;
+use xelis_vm::{Module, OwnedValue};
 use futures::{stream, StreamExt, TryStreamExt};
 use anyhow::Context as AnyContext;
 use human_bytes::human_bytes;
@@ -287,7 +286,7 @@ pub async fn get_transaction_response<'a, S: Storage>(blockchain: &Blockchain<S>
 }
 
 // first check on disk, then check in mempool
-pub async fn get_transaction_response_for_hash<'a, S: Storage>(blockchain: &Blockchain<S>, storage: &S, mempool: &Mempool, hash: Cow<'a, Hash>) -> Result<Value, InternalRpcError> {
+pub async fn get_transaction_response_for_hash<'a, S: Storage>(blockchain: &Blockchain<S>, storage: &S, mempool: &MempoolBackend, hash: Cow<'a, Hash>) -> Result<Value, InternalRpcError> {
     match storage.get_transaction(&hash).await {
         Ok(tx) => {
             let tx = get_transaction_response(blockchain, storage, &tx, hash, false, None).await?;
@@ -304,9 +303,9 @@ pub async fn get_transaction_response_for_hash<'a, S: Storage>(blockchain: &Bloc
 
 // Get a Peer Entry based on peer data
 pub async fn get_peer_entry<'a>(peer: &'a Peer) -> PeerEntry<'a> {
-    let top_block_hash = { peer.get_top_block_hash().lock().await.clone() };
-    let peers = { peer.get_peers().lock().await.clone() };
-    let cumulative_difficulty = { peer.get_cumulative_difficulty().lock().await.clone() };
+    let peers = { peer.get_peers().read().await.clone() };
+    let top_block_hash = peer.get_top_block_hash().await;
+    let cumulative_difficulty = peer.get_cumulative_difficulty().await;
 
     PeerEntry {
         id: peer.get_id(),
@@ -429,9 +428,10 @@ pub fn register_methods<T: ShareableTid<'static>, S: Storage>(handler: &mut RPCH
     handler.register_method_with_params(RpcMethod::with_descriptions("get_contract_logs", ["Retrieve all contract logs for a specific caller (transaction hash).", "Logs include information about gas refunds, transfers, asset minting/burning, scheduled executions, events, and more."]), async_handler!(get_contract_logs::<S>));
     handler.register_method_with_params(("get_contract_scheduled_executions_at_topoheight", "Retrieve the scheduled contract executions at a specific topoheight."), async_handler!(get_contract_scheduled_executions_at_topoheight::<S>));
     handler.register_method_with_params(("get_contract_registered_executions_at_topoheight", "Retrieve the registered scheduled contract executions at a specific topoheight."), async_handler!(get_contract_registered_executions_at_topoheight::<S>));
+    handler.register_method_with_params(("get_contract_scheduled_execution", "Retrieve the scheduled contract execution planned at a specific execution topoheight."), async_handler!(get_contract_scheduled_execution::<S>));
 
-    handler.register_method_with_params(("get_contracts_outputs", "Retrieve contract transfers made to an address at a specific topoheight."), async_handler!(get_contracts_outputs::<S>));
-    handler.register_method_with_params_and_return_schema::<_, RPCVersioned<Versioned<Option<Cow<xelis_vm::Module>>>>>(("get_contract_module", "Retrieve the contract module (compiled code) for a specific contract."), async_handler!(get_contract_module::<S>));
+    handler.register_method_with_params(("get_contracts_outputs", "Retrieve contract transfers and gas refunds credited to an address at a specific topoheight."), async_handler!(get_contracts_outputs::<S>));
+    handler.register_method_with_params_and_return_schema::<_, RPCVersioned<Versioned<Option<Cow<Module>>>>>(("get_contract_module", "Retrieve the contract module (compiled code) for a specific contract."), async_handler!(get_contract_module::<S>));
     handler.register_method_with_params(("get_contract_data", "Retrieve the contract data with the requested key."), async_handler!(get_contract_data::<S>));
     handler.register_method_with_params(("has_contract_data", "Verify if contract data exists for the requested key."), async_handler!(has_contract_data::<S>));
     handler.register_method_with_params(("get_contract_data_at_topoheight", "Retrieve the contract data with the requested key at a specific topoheight."), async_handler!(get_contract_data_at_topoheight::<S>));
@@ -547,7 +547,7 @@ async fn get_block_template<S: Storage>(context: &Context<'_, '_>, params: GetBl
 
     let chain_cache = storage.chain_cache().await;
     let topoheight = chain_cache.topoheight;
-    Ok(GetBlockTemplateResult { template: block.to_hex(), algorithm, height, topoheight, difficulty })
+    Ok(GetBlockTemplateResult { template: block.to_hex()?, algorithm, height, topoheight, difficulty })
 }
 
 async fn get_miner_work<S: Storage>(context: &Context<'_, '_>, params: GetMinerWorkParams<'_>) -> Result<GetMinerWorkResult, InternalRpcError> {
@@ -582,7 +582,7 @@ async fn get_miner_work<S: Storage>(context: &Context<'_, '_>, params: GetMinerW
 
     let algorithm = get_pow_algorithm_for_version(version);
 
-    Ok(GetMinerWorkResult { miner_work: work.to_hex(), algorithm, difficulty, height, topoheight })
+    Ok(GetMinerWorkResult { miner_work: work.to_hex()?, algorithm, difficulty, height, topoheight })
 }
 
 async fn submit_block<S: Storage>(context: &Context<'_, '_>, params: SubmitBlockParams) -> Result<bool, InternalRpcError> {
@@ -687,7 +687,7 @@ async fn get_info<S: Storage>(context: &Context<'_, '_>) -> Result<GetInfoResult
         let emitted_supply = storage.get_emitted_supply_at_topo_height(topoheight).await
             .context("Error while retrieving supply at topo height")?;
         let circulating_supply = storage.get_circulating_supply_for_asset_at_maximum_topoheight(&XELIS_ASSET, topoheight).await
-            .context("Error while retrieving burned supply at topoheight")?
+            .context("Error while retrieving circulating supply at topoheight")?
             .map(|(_, v)| v.take())
             .unwrap_or(0);
         let pruned_topoheight = storage.get_pruned_topoheight().await.context("Error while retrieving pruned topoheight")?;
@@ -712,7 +712,8 @@ async fn get_info<S: Storage>(context: &Context<'_, '_>) -> Result<GetInfoResult
         pruned_topoheight,
         top_block_hash,
         circulating_supply,
-        burned_supply: emitted_supply - circulating_supply,
+        burned_supply: emitted_supply.checked_sub(circulating_supply)
+            .context("Circulating supply exceeds emitted supply")?,
         emitted_supply,
         maximum_supply: MAXIMUM_SUPPLY,
         difficulty,
@@ -944,8 +945,9 @@ async fn get_transaction<S: Storage>(context: &Context<'_, '_>, params: GetTrans
     let blockchain = chain_from_context::<S>(context)?;
     let storage = blockchain.get_storage().read().await;
     let mempool = blockchain.get_mempool().read().await;
+    let mempool_backend = mempool.read().await;
 
-    get_transaction_response_for_hash(blockchain, &*storage, &mempool, params.hash).await
+    get_transaction_response_for_hash(blockchain, &*storage, &mempool_backend, params.hash).await
 }
 
 async fn get_transaction_executor<S: Storage>(context: &Context<'_, '_>, params: GetTransactionExecutorParams<'_>) -> Result<GetTransactionExecutorResult<'static>, InternalRpcError> {
@@ -1023,9 +1025,10 @@ async fn get_mempool<S: Storage>(context: &Context<'_, '_>, params: GetMempoolPa
     let blockchain = chain_from_context::<S>(context)?;
     let storage = blockchain.get_storage().read().await;
     let mempool = blockchain.get_mempool().read().await;
+    let mempool_backend = mempool.read().await;
     let mut transactions = Vec::with_capacity(maximum);
 
-    let txs = mempool.get_txs();
+    let txs = mempool_backend.get_txs();
     let total = txs.len();
     for (hash, sorted_tx) in txs.iter().skip(skip).take(maximum) {
         let tx = get_transaction_response(blockchain, &*storage, sorted_tx.get_tx(), Cow::Borrowed(hash), true, Some(sorted_tx.get_first_seen())).await?;
@@ -1046,7 +1049,8 @@ async fn get_mempool_summary<S: Storage>(context: &Context<'_, '_>, params: GetM
 
     let blockchain = chain_from_context::<S>(context)?;
     let mempool = blockchain.get_mempool().read().await;
-    let txs = mempool.get_txs();
+    let mempool_backend = mempool.read().await;
+    let txs = mempool_backend.get_txs();
     let total = txs.len();
     let mut transactions = Vec::new();
 
@@ -1087,7 +1091,8 @@ async fn get_estimated_fee_rates<S: Storage>(context: &Context<'_, '_>) -> Resul
     let (base_fee, _) = blockchain.get_required_base_fee(&*storage, tips.iter()).await?;
 
     let mempool = blockchain.get_mempool().read().await;
-    let estimated = mempool.estimate_fee_rates(base_fee)?;
+    let mempool_backend = mempool.read().await;
+    let estimated = mempool_backend.estimate_fee_rates(base_fee)?;
     Ok(estimated)
 }
 
@@ -1209,9 +1214,10 @@ async fn get_transactions<S: Storage>(context: &Context<'_, '_>, params: GetTran
     let blockchain = chain_from_context::<S>(context)?;
     let storage = blockchain.get_storage().read().await;
     let mempool = blockchain.get_mempool().read().await;
+    let mempool_backend = mempool.read().await;
     let mut transactions: Vec<Option<_>> = Vec::with_capacity(hashes.len());
     for hash in hashes {
-        let tx = match get_transaction_response_for_hash(blockchain, &*storage, &mempool, Cow::Borrowed(&hash)).await {
+        let tx = match get_transaction_response_for_hash(blockchain, &*storage, &mempool_backend, Cow::Borrowed(&hash)).await {
             Ok(data) => Some(data),
             Err(e) => {
                 debug!("Error while retrieving tx {} from storage: {}", hash, e);
@@ -1236,8 +1242,7 @@ async fn get_transactions_summary<S: Storage>(context: &Context<'_, '_>, params:
     let mainnet = blockchain.get_network().is_mainnet();
     let mut transactions = Vec::with_capacity(hashes.len());
     for hash in hashes {
-        let tx = blockchain.get_tx(&hash).await
-            .ok()
+        let tx = blockchain.get_tx(&hash).await?
             .map(|tx| TransactionSummary {
                 hash: Cow::Owned(hash),
                 source: tx.get_source().as_address(mainnet),
@@ -1391,8 +1396,12 @@ async fn get_account_history<S: Storage>(context: &Context<'_, '_>, params: GetA
                                     block_timestamp: block_header.get_timestamp()
                                 });
                             },
-                        ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } => {
-                            let execution_logs = storage.get_contract_logs_for_caller(&hash).await
+                        ContractLog::ScheduledExecution { hash: caller, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } => {
+                            if !storage.has_contract_logs_for_caller(&caller).await? {
+                                continue;
+                            }
+
+                            let execution_logs = storage.get_contract_logs_for_caller(&caller).await
                                 .context("Error while retrieving scheduled execution logs")?;
 
                             for execution_log in execution_logs {
@@ -1402,7 +1411,7 @@ async fn get_account_history<S: Storage>(context: &Context<'_, '_>, params: GetA
                                     if params.incoming_flow && destination == *params.address.get_public_key() && params.asset == asset => {
                                         history.push(AccountHistoryEntry {
                                             topoheight: topo,
-                                            hash: hash.clone(),
+                                            hash: caller.clone(),
                                             history_type: AccountHistoryType::FromContract {
                                                 asset,
                                                 contract,
@@ -1707,7 +1716,8 @@ async fn get_mempool_cache<S: Storage>(context: &Context<'_, '_>, params: GetMem
     }
 
     let mempool = blockchain.get_mempool().read().await;
-    let cache = mempool.get_cache_for(params.address.get_public_key())
+    let mempool_backend = mempool.read().await;
+    let cache = mempool_backend.get_cache_for(params.address.get_public_key())
         .context("Account not found while retrieving mempool cache")?;
 
     Ok(json!(cache))
@@ -1871,9 +1881,9 @@ async fn extract_key_from_address<S: Storage>(context: &Context<'_, '_>, params:
     }
 
     if params.as_hex {
-        Ok(ExtractKeyFromAddressResult::Hex(params.address.get_public_key().to_hex()))
+        Ok(ExtractKeyFromAddressResult::Hex(params.address.get_public_key().to_hex()?))
     } else {
-        Ok(ExtractKeyFromAddressResult::Bytes(params.address.get_public_key().to_bytes()))
+        Ok(ExtractKeyFromAddressResult::Bytes(params.address.get_public_key().to_bytes()?))
     }
 }
 
@@ -2010,7 +2020,7 @@ async fn get_contract_logs<S: Storage>(context: &Context<'_, '_>, params: GetCon
     Ok(rpc_logs)
 }
 
-async fn get_contract_scheduled_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<ScheduledExecution>, InternalRpcError> {
+async fn get_contract_scheduled_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<RPCScheduledExecution<'static>>, InternalRpcError> {
     let blockchain = chain_from_context::<S>(context)?;
 
     if params.max.is_some_and(|max| max > MAX_SCHEDULED_EXECUTIONS) {
@@ -2021,16 +2031,18 @@ async fn get_contract_scheduled_executions_at_topoheight<S: Storage>(context: &C
     let max = params.max.unwrap_or(MAX_SCHEDULED_EXECUTIONS);
 
     let storage = blockchain.get_storage().read().await;
+    let mainnet = storage.is_mainnet();
     let executions = storage.get_contract_scheduled_executions_at_topoheight(params.topoheight).await
         .context("Error while retrieving contract scheduled executions")?
         .skip(params.skip.unwrap_or(0))
         .take(max)
+        .map(|res| res.map(|execution| RPCScheduledExecution::from_owned(execution, mainnet)))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(executions)
 }
 
-async fn get_contract_registered_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<RegisteredExecution<'static>>, InternalRpcError> {
+async fn get_contract_registered_executions_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionsAtTopoHeightParams) -> Result<Vec<RPCScheduledExecution<'static>>, InternalRpcError> {
     let blockchain = chain_from_context::<S>(context)?;
 
     if params.max.is_some_and(|max| max > MAX_SCHEDULED_EXECUTIONS) {
@@ -2049,15 +2061,20 @@ async fn get_contract_registered_executions_at_topoheight<S: Storage>(context: &
         let (topoheight, execution_contract) = res?;
 
         let scheduled_execution = storage.get_contract_scheduled_execution_at_topoheight(&execution_contract, topoheight).await?;
-
-        executions.push(RegisteredExecution {
-            execution_hash: Cow::Owned(scheduled_execution.hash.as_ref().clone()),
-            execution_contract: Cow::Owned(execution_contract),
-            execution_topoheight: topoheight,
-        })
+        executions.push(RPCScheduledExecution::from_owned(scheduled_execution, storage.is_mainnet()));
     }
 
     Ok(executions)
+}
+
+async fn get_contract_scheduled_execution<S: Storage>(context: &Context<'_, '_>, params: GetContractScheduledExecutionParams<'_>) -> Result<RPCScheduledExecution<'static>, InternalRpcError> {
+    let blockchain = chain_from_context::<S>(context)?;
+    let storage = blockchain.get_storage().read().await;
+
+    let scheduled_execution = storage.get_contract_scheduled_execution_at_topoheight(&params.contract, params.execution_topoheight).await
+        .context("Error while retrieving contract scheduled execution")?;
+
+    Ok(RPCScheduledExecution::from_owned(scheduled_execution, storage.is_mainnet()))
 }
 
 async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: GetContractOutputsParams<'_>) -> Result<GetContractsOutputsResult<'static>, InternalRpcError> {
@@ -2068,6 +2085,32 @@ async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: Ge
         .context("Error while retrieving block header at topoheight")?;
 
     let mut executions = HashMap::new();
+    let mut refunds = HashMap::<Hash, u64>::new();
+    let mut collect_output = |caller: &Hash, log: &ContractLog| -> Result<(), InternalRpcError> {
+        match log {
+            ContractLog::RefundGas { source: Source::Account(key) | Source::AccountBalance(key), amount }
+            | ContractLog::GasInjectionRefund { source: Source::Account(key) | Source::AccountBalance(key), amount }
+                if *amount > 0 && key == params.address.get_public_key() => {
+                    let total = refunds.entry(caller.clone())
+                        .or_default();
+                    *total = total.checked_add(*amount)
+                        .context("Gas refund total overflow")?;
+            },
+            ContractLog::Transfer { destination, contract, amount, asset }
+            | ContractLog::TransferPayload { destination, contract, amount, asset, .. }
+                if destination == params.address.get_public_key() => {
+                    *executions.entry(ContractTransfersEntryKey {
+                        caller: Cow::Owned(caller.clone()),
+                        contract: Cow::Owned(contract.clone()),
+                    })
+                        .or_insert_with(ContractTransfersEntry::default)
+                        .transfers.entry(Cow::Owned(asset.clone())).or_insert(0) += *amount;
+            },
+            _ => {}
+        }
+        Ok(())
+    };
+
     let mut scheduled_executions = LinkedHashSet::new();
     for tx_hash in header.get_transactions() {
         let is_executed = storage.is_tx_executed_in_block(tx_hash, &block_hash).await
@@ -2080,25 +2123,9 @@ async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: Ge
                 .context("Error while retrieving contract logs")?;
 
             for log in logs {
-                match &log {
-                    ContractLog::Transfer { destination, contract, amount, asset }
-                    | ContractLog::TransferPayload { destination, contract, amount, asset, .. }
-                        if destination == params.address.get_public_key() => {
-                            *executions.entry(ContractTransfersEntryKey {
-                                caller: Cow::Owned(tx_hash.clone()),
-                                contract: Cow::Owned(contract.clone()),
-                            })
-                                .or_insert_with(|| ContractTransfersEntry {
-                                    transfers: HashMap::new(),
-                                })
-                                .transfers
-                                .entry(Cow::Owned(asset.clone()))
-                                .or_insert(0) += *amount;
-                    },
-                    ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } => {
-                        scheduled_executions.insert(Immutable::Owned(hash.clone()));
-                    },
-                    _ => {}
+                collect_output(tx_hash, &log)?;
+                if let ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } = log {
+                    scheduled_executions.insert(hash);
                 }
             }
         }
@@ -2108,38 +2135,30 @@ async fn get_contracts_outputs<S: Storage>(context: &Context<'_, '_>, params: Ge
     // in the block header, so discover their caller hashes from the execution index.
     for res in storage.get_contract_scheduled_executions_at_topoheight(params.topoheight).await? {
         let entry = res?;
-        scheduled_executions.insert(Immutable::Arc(entry.hash));
-    }
-
-    // Also handle the scheduled executions that were triggered at block end
-    for hash in scheduled_executions {
-        let logs =  storage.get_contract_logs_for_caller(&hash).await
-            .context("Error while retrieving contract outputs")?;
-
-        for log in logs {
-            match &log {
-                ContractLog::Transfer { destination, contract, amount, asset }
-                | ContractLog::TransferPayload { destination, contract, amount, asset, .. }
-                    if destination == params.address.get_public_key() => {
-                        *executions.entry(ContractTransfersEntryKey {
-                            caller: Cow::Owned(hash.as_ref().clone()),
-                            contract: Cow::Owned(contract.clone()),
-                        })
-                            .or_insert_with(|| ContractTransfersEntry {
-                                transfers: HashMap::new(),
-                            })
-                            .transfers
-                            .entry(Cow::Owned(asset.clone()))
-                            .or_insert(0) += *amount;
-                    },
-                _ => {}
+        if storage.has_contract_logs_for_caller(&entry.hash).await? {
+            let logs = storage.get_contract_logs_for_caller(&entry.hash).await?;
+            for log in logs {
+                collect_output(&entry.hash, &log)?;
+                if let ContractLog::ScheduledExecution { hash, kind: ScheduledExecutionKindLog::BlockEnd { .. }, .. } = log {
+                    scheduled_executions.insert(hash);
+                }
             }
         }
     }
 
-    Ok(GetContractsOutputsResult {
-        executions
-    })
+    for caller in scheduled_executions {
+        if !storage.has_contract_logs_for_caller(&caller).await? {
+            continue;
+        }
+
+        let logs = storage.get_contract_logs_for_caller(&caller).await
+            .context("Error while retrieving block-end outputs")?;
+        for log in logs {
+            collect_output(&caller, &log)?;
+        }
+    }
+
+    Ok(GetContractsOutputsResult { executions, refunds })
 }
 
 async fn get_contract_module<S: Storage>(context: &Context<'_, '_>, params: GetContractModuleParams<'_>) -> Result<Value, InternalRpcError> {
@@ -2157,7 +2176,7 @@ async fn get_contract_module<S: Storage>(context: &Context<'_, '_>, params: GetC
     }))
 }
 
-async fn get_contract_data<S: Storage>(context: &Context<'_, '_>, params: GetContractDataParams<'_>) -> Result<RPCVersioned<Versioned<Option<ValueCell>>>, InternalRpcError> {
+async fn get_contract_data<S: Storage>(context: &Context<'_, '_>, params: GetContractDataParams<'_>) -> Result<RPCVersioned<Versioned<Option<OwnedValue>>>, InternalRpcError> {
     let blockchain = chain_from_context::<S>(context)?;
     let storage = blockchain.get_storage().read().await;
 
@@ -2180,7 +2199,7 @@ async fn has_contract_data<S: Storage>(context: &Context<'_, '_>, params: HasCon
 }
 
 
-async fn get_contract_data_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractDataAtTopoHeightParams<'_>) -> Result<Versioned<Option<ValueCell>>, InternalRpcError> {
+async fn get_contract_data_at_topoheight<S: Storage>(context: &Context<'_, '_>, params: GetContractDataAtTopoHeightParams<'_>) -> Result<Versioned<Option<OwnedValue>>, InternalRpcError> {
     let blockchain = chain_from_context::<S>(context)?;
     let storage = blockchain.get_storage().read().await;
 
@@ -2404,6 +2423,12 @@ async fn simulate_contract_invoke<'a, S: Storage>(context: &Context<'_, '_>, par
         }
     }
 
+    // The simulation state starts with an empty module cache:
+    // load the contract from storage like a TX verification does
+    if !chain_state.load_contract_module(params.contract.clone()).await? {
+        return Err(BlockchainError::ContractNotFound(params.contract.into_owned()).into());
+    }
+
     // Run the VM simulation to measure gas consumption
     let result = vm::invoke_contract(
         ContractCaller::Impersonate(Cow::Borrowed(params.source.get_public_key())),
@@ -2411,8 +2436,7 @@ async fn simulate_contract_invoke<'a, S: Storage>(context: &Context<'_, '_>, par
         params.contract,
         Some((&params.deposits.0, &decompressed_deposits)),
         params.parameters.into_owned().into_iter(),
-        Default::default(),
-        MAX_GAS_USAGE_PER_TX,
+        [(Source::AccountBalance(params.source.get_public_key().clone()), MAX_GAS_USAGE_PER_TX)].into(),
         InvokeContract::Entry(params.entry_id),
         params.permission,
         false,
@@ -2441,8 +2465,16 @@ async fn get_p2p_block_propagation<S: Storage>(context: &Context<'_, '_>, params
 
     let hash = params.hash.into_owned();
     for peer in p2p.get_peer_list().get_cloned_peers().await {
-        let blocks_propagation = peer.get_blocks_propagation().lock().await;
-        if let Some((timed_direction, is_common)) = blocks_propagation.peek(&hash).copied() {
+        if !peer.shareable() {
+            continue;
+        }
+
+        let entry = {
+            let blocks_propagation = peer.get_blocks_propagation().read().await;
+            blocks_propagation.peek(&hash).copied()
+        };
+
+        if let Some((timed_direction, is_common)) = entry {
             // We don't count common peers
             // Because we haven't really sent them it
             if !is_common {

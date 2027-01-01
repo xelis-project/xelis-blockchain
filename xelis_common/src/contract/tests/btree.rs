@@ -30,8 +30,8 @@ async fn test_btree_insert_and_get() {
         &contract_hash,
         InvokeContract::Entry(0),
         vec![
-            ValueCell::Bytes("test_key".as_bytes().to_vec()),
-            ValueCell::Bytes("test_value".as_bytes().to_vec()),
+            OwnedValue::Bytes("test_key".as_bytes().to_vec()),
+            OwnedValue::Bytes("test_value".as_bytes().to_vec()),
         ],
     )
     .await
@@ -49,18 +49,18 @@ async fn test_btree_insert_and_get() {
         &mut chain_state,
         &contract_hash,
         InvokeContract::Entry(1),
-        vec![ValueCell::Bytes("test_key".as_bytes().to_vec())],
+        vec![OwnedValue::Bytes("test_key".as_bytes().to_vec())],
     )
     .await
     .expect("get value");
 
     assert!(result.is_success(), "get should succeed: {:?}", result);
 
-    let ExitValue::Payload(ValueCell::Bytes(payload)) = result.exit_value else {
+    let ExitValue::Payload(OwnedValue::Bytes(ref payload)) = result.exit_value else {
         panic!("invalid exit value");
     };
 
-    assert!(payload == b"test_value".to_vec());
+    assert!(*payload == b"test_value".to_vec());
 }
 
 /// Test BTree delete operations
@@ -96,8 +96,8 @@ async fn test_btree_delete() {
         &contract_hash,
         InvokeContract::Entry(0),
         vec![
-            ValueCell::Bytes("key1".as_bytes().to_vec()),
-            ValueCell::Bytes("value1".as_bytes().to_vec()),
+            OwnedValue::Bytes("key1".as_bytes().to_vec()),
+            OwnedValue::Bytes("value1".as_bytes().to_vec()),
         ],
     )
     .await
@@ -108,7 +108,7 @@ async fn test_btree_delete() {
         &mut chain_state,
         &contract_hash,
         InvokeContract::Entry(1),
-        vec![ValueCell::Bytes("key1".as_bytes().to_vec())],
+        vec![OwnedValue::Bytes("key1".as_bytes().to_vec())],
     )
     .await
     .expect("get present");
@@ -120,7 +120,7 @@ async fn test_btree_delete() {
         &mut chain_state,
         &contract_hash,
         InvokeContract::Entry(2),
-        vec![ValueCell::Bytes("key1".as_bytes().to_vec())],
+        vec![OwnedValue::Bytes("key1".as_bytes().to_vec())],
     )
     .await
     .expect("delete");
@@ -132,7 +132,7 @@ async fn test_btree_delete() {
         &mut chain_state,
         &contract_hash,
         InvokeContract::Entry(1),
-        vec![ValueCell::Bytes("key1".as_bytes().to_vec())],
+        vec![OwnedValue::Bytes("key1".as_bytes().to_vec())],
     )
     .await
     .expect("get deleted");
@@ -176,10 +176,10 @@ async fn test_btree_duplicate_keys() {
         &contract_hash,
         InvokeContract::Entry(0),
         vec![
-            ValueCell::Bytes("mykey".as_bytes().to_vec()),
-            ValueCell::Bytes("value1".as_bytes().to_vec()),
-            ValueCell::Bytes("value2".as_bytes().to_vec()),
-            ValueCell::Bytes("value3".as_bytes().to_vec()),
+            OwnedValue::Bytes("mykey".as_bytes().to_vec()),
+            OwnedValue::Bytes("value1".as_bytes().to_vec()),
+            OwnedValue::Bytes("value2".as_bytes().to_vec()),
+            OwnedValue::Bytes("value3".as_bytes().to_vec()),
         ],
     )
     .await
@@ -190,35 +190,35 @@ async fn test_btree_duplicate_keys() {
         &mut chain_state,
         &contract_hash,
         InvokeContract::Entry(1),
-        vec![ValueCell::Bytes("mykey".as_bytes().to_vec())],
+        vec![OwnedValue::Bytes("mykey".as_bytes().to_vec())],
     )
     .await
     .expect("get first");
 
     assert!(result.is_success(), "get first should succeed: {:?}", result);
 
-    let ExitValue::Payload(ValueCell::Bytes(payload)) = result.exit_value else {
+    let ExitValue::Payload(OwnedValue::Bytes(ref payload)) = result.exit_value else {
         panic!("invalid exit value");
     };
-    assert!(payload == b"value1".to_vec(), "first value should be value1");
+    assert!(*payload == b"value1".to_vec(), "first value should be value1");
 
     // Delete first and get next value
     let result = invoke_contract(
         &mut chain_state,
         &contract_hash,
         InvokeContract::Entry(2),
-        vec![ValueCell::Bytes("mykey".as_bytes().to_vec())],
+        vec![OwnedValue::Bytes("mykey".as_bytes().to_vec())],
     )
     .await
     .expect("delete and get next");
 
     assert!(result.is_success(), "delete and get next should succeed: {:?}", result);
 
-    let ExitValue::Payload(ValueCell::Bytes(payload)) = result.exit_value else {
+    let ExitValue::Payload(OwnedValue::Bytes(ref payload)) = result.exit_value else {
         panic!("invalid exit value");
     };
 
-    assert!(payload == b"value2".to_vec(), "next value should be value2");
+    assert!(*payload == b"value2".to_vec(), "next value should be value2");
 }
 
 /// Test internal mutability: modifying a value after retrieval should NOT affect storage
@@ -235,7 +235,7 @@ async fn test_btree_internal_mutability() {
             let foo = Foo { data: [1, 2, 3] };
             let store = BTreeStore::new(b"ns");
             store.insert(b"key", foo);
-            foo.data[0] = 42; // Modify retrieved value
+            foo.data[0] = 42; // Modify the original input after insertion
 
             let tmp: Foo = store.get(b"key").unwrap();
             assert(tmp != foo);
@@ -249,7 +249,7 @@ async fn test_btree_internal_mutability() {
         }
     "#;
 
-    let mut chain_state = MockChainState::new();
+    let mut chain_state = MockChainState::with(BlockVersion::V6);
     let contract_hash = deploy_contract(&mut chain_state, code, ContractVersion::V1)
         .await
         .expect("deploy contract")
@@ -292,7 +292,7 @@ async fn test_btree_different_namespaces() {
             &mut chain_state,
             &contract_hash,
             InvokeContract::Entry(0),
-            vec![ValueCell::Bytes(ns.as_bytes().to_vec())],
+            vec![OwnedValue::Bytes(ns.as_bytes().to_vec())],
         )
         .await
         .expect("insert to store");
@@ -300,6 +300,32 @@ async fn test_btree_different_namespaces() {
         assert!(result.is_success(), "insert to store should succeed: {:?}", result);
     }
 
+}
+
+#[tokio::test]
+async fn empty_key_is_only_valid_as_a_seek_bound() {
+    let code = r#"
+        entry insert_empty() {
+            let store = BTreeStore::new(b"ns");
+            store.insert(b"", 1u64);
+            return 0
+        }
+
+        entry seek_first() {
+            let store = BTreeStore::new(b"ns");
+            store.insert(b"b", 2u64);
+            store.insert(b"a", 1u64);
+            let (_, first) = store.seek(b"", BTreeSeekBias::GreaterOrEqual, true);
+            assert(first.unwrap().key == b"a");
+            return 0
+        }
+    "#;
+    let mut state = MockChainState::with(BlockVersion::V6);
+    let contract = create_contract(&mut state, code, ContractVersion::V1).unwrap();
+    let insert = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![]).await.unwrap();
+    assert!(matches!(&insert.exit_value, ExitValue::Error(ExitError::RuntimeError(msg)) if msg == "key cannot be empty"), "{:?}", insert);
+    let seek = invoke_contract(&mut state, &contract, InvokeContract::Entry(1), vec![]).await.unwrap();
+    assert!(seek.is_success(), "{:?}", seek);
 }
 
 /// Test BTree cursor operations (seek)

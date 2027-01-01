@@ -1,18 +1,16 @@
 // A simple module to define the time types used in the project
 
-use std::time::{SystemTime, UNIX_EPOCH, Duration};
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::time::{SystemTime, UNIX_EPOCH, Duration, Instant};
+
+#[cfg(target_arch = "wasm32")]
+pub use web_time::{SystemTime, UNIX_EPOCH, Duration, Instant};
 
 // Millis timestamps used to determine it using its type
 pub type TimestampMillis = u64;
 
 // Seconds timestamps used to determine it using its type
 pub type TimestampSeconds = u64;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub type Instant = std::time::Instant;
-#[cfg(target_arch = "wasm32")]
-pub type Instant = web_time::Instant;
-
 
 #[inline]
 pub fn get_current_time() -> Duration {

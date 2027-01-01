@@ -11,14 +11,16 @@ use thiserror::Error;
 use curve25519_dalek::Scalar;
 use log::{debug, log, trace, warn};
 use indexmap::IndexMap;
-use xelis_vm::{ModuleMetadata, Reference, VM, VMError, ValueCell};
+use xelis_vm::{ModuleMetadata, Reference, VM, VMError, OwnedValue, EnvironmentError};
 
 use crate::{
     block::BlockVersion,
-    config::{TX_GAS_BURN_PERCENT, XELIS_ASSET, CONTRACT_MAX_PAYLOAD_SIZE, CONTRACT_PAYLOAD_FEE_PER_BYTE},
+    config::{TX_GAS_BURN_PERCENT, XELIS_ASSET, CONTRACT_MAX_PAYLOAD_SIZE, CONTRACT_PAYLOAD_FEE_PER_BYTE, MAX_GAS_USAGE_PER_TX, MAX_VALUE_DEPTH},
     contract::{
         ChainState,
+        legacy_storage::LegacyStorage,
         ContractCache,
+        ContractEventTracker,
         ContractLog,
         ContractLogs,
         ContractMetadata,
@@ -61,8 +63,6 @@ pub enum ContractCaller<'a> {
     Scheduled(Cow<'a, Hash>, Cow<'a, Hash>),
     // actual caller that initiated these events, contract from which the event is
     EventCallback(Cow<'a, Hash>, Cow<'a, Hash>),
-    // Invoked by the system (no specific caller)
-    System,
     // Used for testing purposes, to impersonate a contract or an account without having a real transaction or scheduled execution behind it
     Impersonate(Cow<'a, CompressedPublicKey>),
 }
@@ -74,7 +74,7 @@ impl<'a> ContractCaller<'a> {
             Self::Transaction(hash, _) => Cow::Borrowed(hash),
             Self::Scheduled(hash, _) => hash.clone(),
             Self::EventCallback(hash, _) => hash.clone(),
-            Self::System | Self::Impersonate(_)  => Cow::Owned(Hash::zero()),
+            Self::Impersonate(_)  => Cow::Owned(Hash::zero()),
         }
     }
 
@@ -126,7 +126,7 @@ impl<E, T: Into<ContractError>> From<T> for ContractStateError<E> {
 pub enum ExitValue {
     Error(ExitError),
     ExitCode(u64),
-    Payload(ValueCell),
+    Payload(OwnedValue),
 }
 
 impl ExitValue {
@@ -161,6 +161,50 @@ impl ExecutionResult {
     }
 }
 
+// Prepare the VM with the module and invoke the contract entry point
+fn prepare_vm<'a: 'r, 'ty: 'a, 'r, I>(
+    vm: &mut VM<'a, 'ty, 'r, ContractMetadata>,
+    chain_state: &mut ChainState<'a>,
+    metadata: ModuleMetadata<'a, ContractMetadata>,
+    invoke: InvokeContract,
+    parameters: I,
+    log_level: log::Level,
+    contract: &Hash,
+) -> Result<(), ExitError>
+where
+    I: DoubleEndedIterator<Item = OwnedValue> + ExactSizeIterator,
+{
+    // module is a reference to the module
+    let module = metadata.module.clone();
+    vm.append_module(metadata)?;
+
+    match invoke {
+        InvokeContract::Entry(entry) => {
+            log!(log_level, "Contract {} invoking entry function/chunk {}", contract, entry);
+            vm.invoke_chunk_with_args(entry, parameters)?;
+        },
+        InvokeContract::Hook(hook) => {
+            log!(log_level, "Contract {} invoking hook {}", contract, hook);
+            if !vm.invoke_hook_id_with_args(hook, parameters)? {
+                log!(log_level, "Invoke contract {} hook {} not found", contract, hook);
+                return Err(ExitError::UnknownHook)
+            }
+        },
+        InvokeContract::Chunk(chunk, allow_executions) => {
+            log!(log_level, "Contract {} invoking function/chunk {} (allow executions: {})", contract, chunk, allow_executions);
+            if !module.is_callable_chunk(chunk as usize) {
+                log!(log_level, "Invoke contract {} chunk {} not found", contract, chunk);
+                return Err(ExitError::InvalidEntry);
+            }
+
+            vm.invoke_chunk_with_args(chunk, parameters)?;
+            chain_state.executions.allow_executions = allow_executions;
+        },
+    }
+
+    Ok(())
+}
+
 // Create the VM and run the required contrac twith all needed functions
 pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>>( 
     contract_environment: ContractEnvironment<'a, 'ty, P>,
@@ -169,15 +213,18 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
     invoke: InvokeContract,
     contract: Cow<'a, Hash>,
     deposits: IndexMap<Hash, ContractDeposit>,
-    parameters: impl DoubleEndedIterator<Item = ValueCell> + ExactSizeIterator,
+    parameters: impl DoubleEndedIterator<Item = OwnedValue> + ExactSizeIterator,
     max_gas: u64,
 ) -> Result<(u64, u64, ExitValue), VMError> {
     let log_level = chain_state.log_level;
+    let legacy = chain_state.block_version < BlockVersion::V6;
     let caller_hash = caller.get_hash();
 
     log!(log_level, "Contract {} execution started: caller {}, invoke {:?}, max gas {}", contract, caller_hash, invoke, format_xelis(max_gas));
 
+    let mut original_storage = HashMap::new();
     let mut vm = VM::default();
+    vm.context_mut().insert(contract_environment.version);
 
     // Insert the module to load
     let metadata = ContractMetadata {
@@ -186,36 +233,17 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
         contract_caller: None,
         deposits,
     };
-    vm.append_module(ModuleMetadata {
+    let module = ModuleMetadata {
         module: Reference::Borrowed(contract_environment.module),
         metadata: Reference::Shared(Arc::new(metadata)),
         environment: Reference::Borrowed(contract_environment.environment),
-    })?;
+    };
 
-    // Invoke the needed chunk
-    // This is the first chunk to be called
-    match invoke {
-        InvokeContract::Entry(entry) => {
-            log!(log_level, "Contract {} invoking entry function/chunk {}", contract, entry);
-            vm.invoke_chunk_with_args(entry, parameters.into_iter())?;
-        },
-        InvokeContract::Hook(hook) => {
-            log!(log_level, "Contract {} invoking hook {}", contract, hook);
-            if !vm.invoke_hook_id_with_args(hook, parameters.into_iter())? {
-                log!(log_level, "Invoke contract {} hook {} not found", contract, hook);
-                return Ok((0, max_gas, ExitValue::Error(ExitError::UnknownHook)))
-            }
-        },
-        InvokeContract::Chunk(chunk, allow_executions) => {
-            if !contract_environment.module.is_callable_chunk(chunk as usize) {
-                log!(log_level, "Invoke contract {} chunk {} not found", contract, chunk);
-                return Ok((0, max_gas, ExitValue::Error(ExitError::InvalidEntry)))
-            }
-
-            log!(log_level, "Contract {} invoking function/chunk {} (allow executions: {})", contract, chunk, allow_executions);
-            vm.invoke_chunk_with_args(chunk, parameters.into_iter())?;
-            chain_state.executions.allow_executions = allow_executions;
-        }
+    // Binding failures are ordinary contract failures so malformed scheduled
+    // calls and event callbacks cannot abort block application.
+    if let Err(e) = prepare_vm(&mut vm, chain_state, module, invoke, parameters, log_level, contract.as_ref()) {
+        log!(log_level, "Invoke contract {} failed before execution: {:#}", contract, e);
+        return Ok((0, max_gas, ExitValue::Error(e)));
     }
 
     let context = vm.context_mut();
@@ -225,13 +253,31 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
 
     // insert the chain state separetly to avoid to give the S type
     context.insert_mut(chain_state);
+
+    if legacy {
+        context.insert(LegacyStorage::default());
+    }
+
     // insert the storage through our wrapper
     // so it can be easily mocked
     // insert the storage through our wrapper so it can be easily mocked
     context.insert_ref(contract_environment.provider);
 
     // We need to handle the result of the VM
-    let res = vm.run().await;
+    // SAFETY: trusted natives retain runtime roots only in LegacyStorage.
+    // Both completion and cancellation clear them before this scope drops its heap.
+    let res = unsafe {
+        vm.run_with_scope(|context, heap, result| {
+        if let Some(storage) = context.take::<LegacyStorage>().filter(|_| result.is_some()) {
+            let state = context.get_mut::<ChainState>()
+                .expect("chain state initialized");
+
+            original_storage = storage.finish(heap, state)
+                .map_err(VMError::from)?;
+        } // cancellation: drop references only
+
+        Ok(())
+    }) }.await;
 
     // Gas usage is already capped by the VM context gas limit, which may have
     // been increased by contract-funded gas injections.
@@ -239,26 +285,31 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
 
     let exit_code = match res {
         Ok(res) => {
-            log!(log_level, "Invoke contract {} from {} result: {:#}", contract, caller.get_hash(), res);
             // If the result return 0 as exit code, it means that everything went well
             let exit_code = match res.as_u64().ok() {
                 Some(v) => ExitValue::ExitCode(v),
                 None => {
                     if contract_environment.version >= ContractVersion::V1 {
-                        // We must verify that it is serializable (json & binary)
-                        // and not too big (> MAX_ENTRY_SIZE_BYTES)
-                        let bytes = data_size_in_bytes(&res);
-                        if !res.is_json_serializable() || !res.is_serializable() || bytes > CONTRACT_MAX_PAYLOAD_SIZE {
+                        if res.calculate_depth(MAX_VALUE_DEPTH).is_err() {
+                            log!(log_level, "Invoke contract {} returned a payload exceeding depth {}", contract, MAX_VALUE_DEPTH);
+                            ExitValue::Error(ExitError::InvalidEntryPayloadReturn)
+                        } else if !res.is_json_serializable() || !res.is_serializable() {
                             log!(log_level, "Invoke contract {} returned a non serializable value: {:#}", contract, res);
                             ExitValue::Error(ExitError::InvalidEntryPayloadReturn)
                         } else {
-                            let cost = CONTRACT_PAYLOAD_FEE_PER_BYTE * bytes as u64;
-                            debug!("Invoke contract {} returned payload of size {} bytes, costing {} gas", contract, bytes, cost);
-                            match context.increase_gas_usage(cost) {
-                                Ok(()) => ExitValue::Payload(res),
-                                Err(e) => {
-                                    log!(log_level, "Invoke contract {} cannot pay payload gas cost: {:#}", contract, e);
-                                    ExitValue::Error(e.into())
+                            let bytes = data_size_in_bytes(&res);
+                            if bytes > CONTRACT_MAX_PAYLOAD_SIZE {
+                                log!(log_level, "Invoke contract {} returned a payload of size {} bytes, exceeding the maximum allowed size of {} bytes", contract, bytes, CONTRACT_MAX_PAYLOAD_SIZE);
+                                ExitValue::Error(ExitError::InvalidEntryPayloadReturn)
+                            } else {
+                                let cost = CONTRACT_PAYLOAD_FEE_PER_BYTE * bytes as u64;
+                                debug!("Invoke contract {} returned payload of size {} bytes, costing {} gas", contract, bytes, cost);
+                                match context.increase_gas_usage(cost) {
+                                    Ok(()) => ExitValue::Payload(res),
+                                    Err(e) => {
+                                        log!(log_level, "Invoke contract {} cannot pay payload gas cost: {:#}", contract, e);
+                                        ExitValue::Error(EnvironmentError::from(e).into())
+                                    }
                                 }
                             }
                         }
@@ -277,6 +328,11 @@ pub(crate) async fn run_virtual_machine<'a, 'ty, P: for<'x> ContractProvider<'x>
         }
     };
 
+    if legacy && !exit_code.is_success() {
+        // Keep only original shared child mutations when normal result validation fails.
+        context.get_mut::<ChainState>().expect("chain state initialized").changes.caches = original_storage;
+    }
+
     let gas_usage = context.current_gas_usage();
     let vm_max_gas = context.get_gas_limit();
     log!(log_level, "Contract {} execution finished: gas used {}, gas limit {}, exit {:?}", contract, gas_usage, vm_max_gas, exit_code);
@@ -293,9 +349,8 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
     contract: Cow<'a, Hash>,
     // TODO: rework it
     deposits: Option<(&'a IndexMap<Hash, ContractDeposit>, &HashMap<&Hash, DecompressedDepositCt>)>,
-    parameters: impl DoubleEndedIterator<Item = ValueCell> + ExactSizeIterator,
+    parameters: impl DoubleEndedIterator<Item = OwnedValue> + ExactSizeIterator,
     gas_sources: IndexMap<Source, u64>,
-    max_gas: u64,
     invoke: InvokeContract,
     permission: Cow<'a, InterContractPermission>,
     post_execution: bool,
@@ -306,8 +361,17 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         .map_err(ContractStateError::State)?;
     let block_version = chain_state.block_version;
 
+    let max_gas = sum_gas_sources(&gas_sources)?;
+    if max_gas > MAX_GAS_USAGE_PER_TX {
+        return Err(ContractError::GasOverflow.into());
+    }
+
+    if gas_sources.is_empty() {
+        return Err(ContractError::InvalidGasSources.into());
+    }
+
     if block_version >= BlockVersion::V7 {
-        validate_delayed_gas_sources(&caller, contract.as_ref(), &gas_sources, max_gas)?;
+        validate_gas_sources(&caller, contract.as_ref(), &gas_sources)?;
     }
 
     // Total used gas by the VM
@@ -362,15 +426,7 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         debug!("real used gas after allowance: {}", used_gas);
     }
 
-    // The remaining gas is refunded to the sender
-    // if used gas is above tx max gas, we don't
-    // refund any gas to user
-    let mut refund_gas = if refund_gas_usage > max_gas {
-        0
-    } else {
-        max_gas - refund_gas_usage
-    };
-
+    let executor = caller.get_hash();
     // In case of success, used_gas <= vm_max_gas
     if is_success {
         let mut changes = chain_state.changes;
@@ -389,7 +445,17 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
             };
 
             // Refund only based on the extra max gas
-            refund_extra_gas_injections(state, gas_injections, max_gas, injection_refund_gas_usage, vm_max_gas, &mut logs, &mut changes.caches).await?;
+            refund_extra_gas_injections(
+                state,
+                gas_injections,
+                max_gas,
+                injection_refund_gas_usage,
+                vm_max_gas,
+                &mut logs,
+                &mut changes.caches,
+                &mut changes.tracker,
+                &executor,
+            ).await?;
         }
 
         state.merge_contract_changes(
@@ -398,13 +464,13 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         ).await
             .map_err(ContractStateError::State)?;
 
-        if !gas_sources.is_empty() {
-            // Refund the whole extra gas injections
-            refund_gas_sources(state, gas_sources, used_gas, max_gas).await?;
-
-            debug!("After refunding gas sources, used gas: {}, refund gas: {}, set refund to 0", used_gas, refund_gas);
-            refund_gas = 0;
-        }
+        // Historically, only scheduled calls and callbacks used the source refund path.
+        // From V7 they fund new reservations directly from the contract balance.
+        let source_usage = match &caller {
+            ContractCaller::Scheduled(..) | ContractCaller::EventCallback(..) => used_gas,
+            ContractCaller::Transaction(..) | ContractCaller::Impersonate(..) => refund_gas_usage,
+        };
+        refund_gas_sources(state, gas_sources, source_usage, &mut logs, &executor).await?;
 
         // Post contract execution hook
         if post_execution {
@@ -415,11 +481,14 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
         // Otherwise, something was wrong, we delete the outputs made by the contract
         logs.clear();
 
-        if !gas_sources.is_empty() {
-            refund_gas_sources(state, gas_sources, used_gas, max_gas).await?;
+        if block_version < BlockVersion::V6 {
+            let storage = chain_state.changes.caches;
+            state.merge_contract_storage(storage).await
+                .map_err(ContractStateError::State)?;
+        }
 
-            debug!("After refunding gas sources, used gas: {}, refund gas: {}, set refund to 0", used_gas, refund_gas);
-            refund_gas = 0;
+        if !gas_sources.is_empty() {
+            refund_gas_sources(state, gas_sources, used_gas, &mut logs, &executor).await?;
         }
 
         // But, if we got any gas injection, fully consume it despite the error returned
@@ -433,7 +502,6 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
 
             // We consume only what was used above the original max gas
             charge_gas_injections(state, gas_injections, extra_used_gas, &mut logs).await?;
-            refund_gas = 0;
         }
 
         // decompressed deposits may be empty because we only have plaintext deposits
@@ -457,12 +525,9 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
     state.set_modules_cache(modules).await
         .map_err(ContractStateError::State)?;
 
-    let (burned_gas, fee_gas) = handle_gas(&caller, state, used_gas, refund_gas).await?;
-    debug!("used gas: {}, refund gas: {}, burned gas: {}, gas fee: {}", used_gas, refund_gas, burned_gas, fee_gas);
-
-    if refund_gas > 0 {
-        logs.push(ContractLog::RefundGas { amount: refund_gas });
-    }
+    // The source map already settled the unused gas.
+    let (burned_gas, fee_gas) = handle_gas(&caller, state, used_gas, 0).await?;
+    debug!("used gas: {}, burned gas: {}, gas fee: {}", used_gas, burned_gas, fee_gas);
 
     // Push the exit value to the outputs
     match exit_value.clone() {
@@ -501,23 +566,20 @@ pub async fn invoke_contract<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blo
     })
 }
 
-fn sum_gas_sources(gas_sources: &IndexMap<Source, u64>) -> Result<u64, ContractError> {
+pub(crate) fn sum_gas_sources(gas_sources: &IndexMap<Source, u64>) -> Result<u64, ContractError> {
     gas_sources.values()
         .try_fold(0u64, |sum, gas| sum.checked_add(*gas))
         .ok_or(ContractError::GasOverflow)
 }
 
-fn validate_delayed_gas_sources(
+fn validate_gas_sources(
     caller: &ContractCaller<'_>,
     contract: &Hash,
     gas_sources: &IndexMap<Source, u64>,
-    max_gas: u64,
 ) -> Result<(), ContractError> {
     match caller {
         ContractCaller::Scheduled(_, scheduled_contract) => {
             if scheduled_contract.as_ref() != contract
-                || gas_sources.is_empty()
-                || sum_gas_sources(gas_sources)? != max_gas
                 || gas_sources.iter().any(|(source, gas)| {
                     *gas == 0 || match source {
                         Source::Contract(source_contract) => source_contract != contract,
@@ -531,7 +593,6 @@ fn validate_delayed_gas_sources(
         },
         ContractCaller::EventCallback(_, _) => {
             if gas_sources.len() != 1
-                || sum_gas_sources(gas_sources)? != max_gas
                 || gas_sources.iter().any(|(source, gas)| {
                     *gas == 0 || match source {
                         Source::ContractBalance(source_contract) => source_contract != contract,
@@ -543,11 +604,23 @@ fn validate_delayed_gas_sources(
                 return Err(ContractError::InvalidGasSources);
             }
         },
-        ContractCaller::Transaction(_, _)
-        | ContractCaller::System
-        | ContractCaller::Impersonate(_) => {
-            if !gas_sources.is_empty() {
+        ContractCaller::Transaction(_, _) => {
+            if gas_sources.len() != 1 {
                 return Err(ContractError::InvalidGasSources);
+            }
+        },
+        ContractCaller::Impersonate(key) => {
+            if gas_sources.len() != 1 {
+                return Err(ContractError::InvalidGasSources);
+            }
+
+            let Some((source, _)) = gas_sources.first() else {
+                return Err(ContractError::InvalidGasSources);
+            };
+
+            match source {
+                Source::AccountBalance(account) | Source::Account(account) if account == key.as_ref() => {},
+                _ => return Err(ContractError::InvalidGasSources),
             }
         }
     }
@@ -556,29 +629,15 @@ fn validate_delayed_gas_sources(
 }
 
 // We need to refund the unused scheduled gas sources.
-// The provided max gas must equal the sum of all sources.
 pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: BlockchainApplyState<'a, 'ty, P, E>>(
     state: &mut B,
     gas_sources: IndexMap<Source, u64>,
     used_gas: u64,
-    tx_max_gas: u64,
+    logs: &mut Vec<ContractLog>,
+    executor: &Hash,
 ) -> Result<(), ContractStateError<E>> {
     let total_sources = sum_gas_sources(&gas_sources)?;
-    if total_sources != tx_max_gas {
-        return Err(ContractError::GasOverflow.into());
-    }
-
-    let gas_refund = tx_max_gas.saturating_sub(used_gas);
-
-    // Refund proportionally to the scheduled gas sources
-    // examples:
-    // available: 1000
-    // source 1: 200
-    // source 2: 200
-    // used: 1200
-    // refund 1: 100
-    // refund 2: 100
-    let target_refund = gas_refund.min(total_sources);
+    let target_refund = total_sources.saturating_sub(used_gas);
     if target_refund == 0 {
         return Ok(());
     }
@@ -598,6 +657,7 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
     // remaining capacity so the total refund is exact and no source is overpaid.
     let mut remaining_refund = target_refund.checked_sub(total_refunded)
         .ok_or(ContractError::GasOverflow)?;
+
     for (_, refund_amount, gas) in refunds.iter_mut() {
         if remaining_refund == 0 {
             break;
@@ -610,6 +670,7 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
         remaining_refund -= extra;
     }
 
+    // Validate all recipients before issuing refunds or logging a partial payout.
     for (source, refund_amount, _) in refunds.iter() {
         if *refund_amount == 0 {
             continue;
@@ -630,14 +691,15 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
         }
     }
 
+    // Refund the gas to the sources
     for (source, refund_amount, _) in refunds.into_iter() {
         if refund_amount == 0 {
             continue;
         }
 
-        match source {
+        match &source {
             Source::Contract(contract) | Source::ContractBalance(contract) => {
-                let (versioned_state, balance) = state.get_contract_balance_for_gas(&contract).await
+                let (versioned_state, balance) = state.get_contract_balance_for_gas(contract).await
                     .map_err(ContractStateError::State)?;
 
                 versioned_state.mark_updated();
@@ -645,15 +707,19 @@ pub async fn refund_gas_sources<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: 
                 *balance = balance.checked_add(refund_amount)
                     .ok_or(ContractError::BalanceOverflow)?;
                 debug!("Refund {} XEL to contract {} for gas fee", refund_amount, contract);
+
             },
             Source::Account(account) | Source::AccountBalance(account) => {
                 debug!("Refund {} XEL to account {} for gas fee", refund_amount, account.as_address(state.is_mainnet()));
-                let balance = state.get_receiver_balance(Cow::Owned(account), Cow::Owned(XELIS_ASSET)).await
+                let balance = state.get_receiver_balance(Cow::Owned(account.clone()), Cow::Owned(XELIS_ASSET)).await
                     .map_err(ContractStateError::State)?;
 
                 *balance += refund_amount;
+                state.get_contract_tracker_mut().track_gas_refund(executor, account, refund_amount)?;
             }
         }
+
+        logs.push(ContractLog::RefundGas { amount: refund_amount, source });
     }
 
     Ok(())
@@ -669,6 +735,8 @@ pub async fn refund_extra_gas_injections<'a, 'ty, P: for<'x> ContractProvider<'x
     vm_max_gas: u64,
     outputs: &mut ContractLogs,
     caches: &mut HashMap<Hash, ContractCache>,
+    tracker: &mut ContractEventTracker,
+    executor: &Hash,
 ) -> Result<(), ContractStateError<E>> {
     let gas_paid_by_invoke = max_gas.max(used_gas);
     let mut gas_refund_left = vm_max_gas.checked_sub(gas_paid_by_invoke)
@@ -715,10 +783,10 @@ pub async fn refund_extra_gas_injections<'a, 'ty, P: for<'x> ContractProvider<'x
     }
 
     for (source, refund, consumed) in refunds {
-        match source {
+        match &source {
             Source::Contract(contract) | Source::ContractBalance(contract) => {
                 if refund > 0 {
-                    let cache = caches.get_mut(&contract)
+                    let cache = caches.get_mut(contract)
                         .ok_or(ContractError::ContractCache)?;
 
                     let (state, balance) = cache.balances.get_mut(&XELIS_ASSET)
@@ -735,19 +803,24 @@ pub async fn refund_extra_gas_injections<'a, 'ty, P: for<'x> ContractProvider<'x
                 debug!("Contract {} refunded {}, consumed {}", contract, refund, consumed);
 
                 if consumed > 0 {
-                    outputs.push(ContractLog::GasInjection { contract, amount: consumed });
+                    outputs.push(ContractLog::GasInjection { contract: contract.clone(), amount: consumed });
                 }
             },
             Source::Account(account) | Source::AccountBalance(account) => {
                 if refund > 0 {
                     debug!("Refund {} XEL to account {} for gas fee", refund, account.as_address(state.is_mainnet()));
 
-                    let balance = state.get_receiver_balance(Cow::Owned(account), Cow::Owned(XELIS_ASSET)).await
+                    let balance = state.get_receiver_balance(Cow::Owned(account.clone()), Cow::Owned(XELIS_ASSET)).await
                         .map_err(ContractStateError::State)?;
 
                     *balance += refund;
+                    tracker.track_gas_refund(executor, account, refund)?;
                 }
             }
+        }
+
+        if refund > 0 {
+            outputs.push(ContractLog::GasInjectionRefund { amount: refund, source });
         }
     }
 
@@ -846,11 +919,12 @@ pub async fn handle_gas<'a, 'ty, P: for<'x> ContractProvider<'x>, E, B: Blockcha
     if refund_gas > 0 {
         // If we have some funds to refund, we add it to the sender balance
         // But to prevent any front running, we add to the sender balance by considering him as a receiver.
-        if let ContractCaller::Transaction(_, tx) = caller {
+        if let ContractCaller::Transaction(hash, tx) = caller {
             let balance = state.get_receiver_balance(Cow::Borrowed(tx.get_source()), Cow::Owned(XELIS_ASSET)).await
                 .map_err(ContractStateError::State)?;
 
             *balance += Scalar::from(refund_gas);
+            state.get_contract_tracker_mut().track_gas_refund(hash, tx.get_source(), refund_gas)?;
         }
     }
 

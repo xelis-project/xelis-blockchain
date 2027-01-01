@@ -111,11 +111,13 @@ impl TransactionBuilderState {
         self.balances.contains_key(asset)
     }
 
-    pub async fn from_tx(storage: &EncryptedStorage, transaction: &Transaction, mainnet: bool) -> Result<Self, WalletError> {
+    // Reconstruct the post-spend balances and next nonce at finalization.
+    pub async fn from_tx(storage: &EncryptedStorage, transaction: &Transaction, wallet: &Wallet) -> Result<Self, WalletError> {
         let mut state = Self::new(
-            mainnet,
+            wallet.get_network().is_mainnet(),
             transaction.get_reference().clone(),
-            transaction.get_nonce(),
+            // We increment the nonce because the transaction has already been created and we want to prepare the next one
+            transaction.get_nonce().checked_add(1).ok_or(WalletError::NonceGeneration)?,
             Some(transaction.get_fee_limit()),
         );
 
@@ -123,9 +125,11 @@ impl TransactionBuilderState {
 
         for (asset, ct) in ciphertexts {
             let (mut balance, _) = storage.get_unconfirmed_balance_for(asset).await?;
-            let balance_ct = balance.ciphertext.computable()?;
-
-            *balance_ct -= ct;
+            let spent = wallet.decrypt_ciphertext_with(ct.clone(), Some(balance.amount)).await?
+                .ok_or(WalletError::CiphertextDecode)?;
+            balance.amount = balance.amount.checked_sub(spent).ok_or(WalletError::CiphertextDecode)?;
+            *balance.ciphertext.computable()? -= ct;
+            balance.topoheight = balance.topoheight.max(state.reference.topoheight);
             state.add_balance(asset.clone(), balance);
         }
 
@@ -160,6 +164,11 @@ impl TransactionBuilderState {
         if let Some(tx) = tx.into() {
             let tx_hash = tx.hash();
 
+            let rpc_tx = RPCTransaction::from_tx(tx, Cow::Borrowed(&tx_hash), tx.size(), None, self.mainnet);
+            let provider = decoder::StorageDecoderProvider::new(wallet, storage);
+
+            let entry = decoder::decode_transaction(&provider, &wallet.get_address(), &rpc_tx, wallet.get_history_scan(), |_| ready(Ok(()))).await?;
+
             storage.set_tx_cache(TxCache {
                 reference: self.reference.clone(),
                 nonce: self.nonce,
@@ -167,10 +176,7 @@ impl TransactionBuilderState {
                 assets: self.balances.keys().cloned().collect(),
             });
 
-            let rpc_tx = RPCTransaction::from_tx(tx, Cow::Borrowed(&tx_hash), tx.size(), None, self.mainnet);
-            let provider = decoder::StorageDecoderProvider::new(wallet, storage);
-
-            if let Some(entry) = decoder::decode_transaction(&provider, &wallet.get_address(), &rpc_tx, wallet.get_history_scan(), |_| ready(Ok(()))).await? {
+            if let Some(entry) = entry {
                 let pending = TransactionPending {
                     hash: tx.hash(),
                     timestamp: get_current_time_in_millis(),

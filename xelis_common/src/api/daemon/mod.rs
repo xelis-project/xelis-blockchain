@@ -14,7 +14,7 @@ use serde::{
     Serializer,
     ser::SerializeSeq
 };
-use xelis_vm::ValueCell;
+use xelis_vm::OwnedValue;
 use crate::{
     account::{CiphertextCache, Nonce, VersionedBalance, VersionedNonce},
     block::{Algorithm, BlockVersion, TopoHeight, EXTRA_NONCE_SIZE, deserialize_extra_nonce_hex},
@@ -824,9 +824,9 @@ pub struct GetContractTransactionsParams<'a> {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ContractDataEntry {
     /// Contract storage key.
-    pub key: ValueCell,
+    pub key: OwnedValue,
     /// Contract storage value.
-    pub value: ValueCell,
+    pub value: OwnedValue,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -1109,6 +1109,14 @@ pub struct GetContractScheduledExecutionsAtTopoHeightParams {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GetContractScheduledExecutionParams<'a> {
+    /// Contract hash.
+    pub contract: Cow<'a, Hash>,
+    /// Topoheight at which the execution is planned.
+    pub execution_topoheight: TopoHeight,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct GetContractOutputsParams<'a> {
     /// Address used by this field.
     pub address: Cow<'a, Address>,
@@ -1125,6 +1133,9 @@ pub struct GetContractsOutputsResult<'a> {
     /// Contract executions.
     #[schemars(with = "Vec<KV<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>>")]
     pub executions: HashMap<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>,
+    /// Total gas refunded to the account per execution hash, in atomic XELIS units.
+    #[serde(default)]
+    pub refunds: HashMap<Hash, u64>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -1138,7 +1149,7 @@ pub struct GetContractDataParams<'a> {
     /// Contract hash.
     pub contract: Cow<'a, Hash>,
     /// Key used by this field.
-    pub key: Cow<'a, ValueCell>
+    pub key: Cow<'a, OwnedValue>
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -1146,7 +1157,7 @@ pub struct HasContractDataParams<'a> {
     /// Contract hash.
     pub contract: Cow<'a, Hash>,
     /// Key used by this field.
-    pub key: Cow<'a, ValueCell>
+    pub key: Cow<'a, OwnedValue>
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -1154,7 +1165,7 @@ pub struct GetContractDataAtTopoHeightParams<'a> {
     /// Contract hash.
     pub contract: Cow<'a, Hash>,
     /// Key used by this field.
-    pub key: Cow<'a, ValueCell>,
+    pub key: Cow<'a, OwnedValue>,
     /// Topoheight at which to fetch contract data.
     pub topoheight: TopoHeight
 }
@@ -1201,7 +1212,7 @@ pub struct SimulateContractInvokeParams<'a> {
     /// It can only be a entry id
     pub entry_id: u16,
     /// The parameters to call the contract
-    pub parameters: Cow<'a, Vec<ValueCell>>,
+    pub parameters: Cow<'a, Vec<OwnedValue>>,
     /// The permission of this contract call
     /// It is used to restrict access to certain inter-contracts.
     #[serde(default)]
@@ -1252,16 +1263,6 @@ pub struct GetP2pBlockPropagationParams<'a> {
     /// Whether incoming propagation entries are included.
     #[serde(default = "default_true_value")]
     pub incoming: bool,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-pub struct RegisteredExecution<'a> {
-    /// Hash of the caller for the registered execution
-    pub execution_hash: Cow<'a, Hash>,
-    /// Contract hash that is invoked
-    pub execution_contract: Cow<'a, Hash>,
-    /// Topoheight at which the execution is scheduled
-    pub execution_topoheight: TopoHeight,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -1445,6 +1446,9 @@ pub struct ContractTransfersEvent<'a> {
     /// Contract executions.
     #[schemars(with = "Vec<KV<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>>")]
     pub executions: HashMap<ContractTransfersEntryKey<'a>, ContractTransfersEntry<'a>>,
+    /// Total gas refunded to the account per execution hash, in atomic XELIS units.
+    #[serde(default)]
+    pub refunds: HashMap<Hash, u64>,
     /// Block topoheight in which this transfer happened
     pub topoheight: TopoHeight,
 }
@@ -1475,7 +1479,7 @@ pub struct ContractEvent<'a> {
     /// the actual event_id fired
     pub event_id: u64,
     /// event data
-    pub data: Cow<'a, ValueCell>
+    pub data: Cow<'a, OwnedValue>
 }
 
 /// Value of NotifyEvent::PeerConnected

@@ -51,7 +51,7 @@ use xelis_common::{
     utils::format_xelis,
     versioned::VersionedState
 };
-use xelis_vm::{Environment, ValueCell};
+use xelis_vm::{Environment, Module, OwnedValue};
 use crate::core::{
     blockchain::{ContractEnvironments, tx_kb_size_rounded},
     state::verify_fee,
@@ -229,7 +229,7 @@ impl<'s, 'b, P: ApplicableChainStateProvider> BlockchainVerificationState<'b, Bl
     async fn get_contract_module_with_environment(
         &self,
         hash: &'b Hash
-    ) -> Result<(&xelis_vm::Module, &Environment<ContractMetadata>), BlockchainError> {
+    ) -> Result<(&Module, &Environment<ContractMetadata>), BlockchainError> {
         self.inner.get_contract_module_with_environment(hash).await
     }
 }
@@ -270,6 +270,10 @@ impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainApplyState<'b, 'ty,
 
 #[async_trait]
 impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainContractState<'b, 'ty, P, BlockchainError> for ApplicableChainState<'s, 'b, P> {
+    fn get_contract_tracker_mut(&mut self) -> &mut ContractEventTracker {
+        &mut self.contract_manager.tracker
+    }
+
     async fn set_contract_logs(
         &mut self,
         caller: ContractCaller<'b>,
@@ -313,7 +317,7 @@ impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainContractState<'b, '
                 match deposit {
                     ContractDeposit::Public(amount) => match cache.balances.entry(asset.clone()) {
                         Entry::Occupied(mut o) => match o.get_mut() {
-                            Some((mut state, balance)) => {
+                            Some((state, balance)) => {
                                 state.mark_updated();
                                 *balance = balance.checked_add(*amount)
                                     .ok_or(BlockchainError::ContractError(ContractError::BalanceOverflow))?;
@@ -414,9 +418,8 @@ impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainContractState<'b, '
         };
 
         Ok(match cache.balances.entry(XELIS_ASSET) {
-            Entry::Occupied(e) => e.into_mut()
-                .as_mut()
-                .ok_or_else(|| BlockchainError::NoContractBalance)?,
+            // A cached miss is equivalent to finding no balance in storage.
+            Entry::Occupied(e) => e.into_mut().get_or_insert((VersionedState::New, 0)),
             Entry::Vacant(e) => {
                 debug!("loading gas balance for contract {} at maximum topoheight {}", contract, self.inner.topoheight);
                 let (mut state, balance) = self.inner.provider.get_contract_balance_at_maximum_topoheight(contract, &XELIS_ASSET, self.inner.topoheight).await?
@@ -442,6 +445,19 @@ impl<'s, 'b, 'ty, P: ApplicableChainStateProvider> BlockchainContractState<'b, '
             );
         }
 
+        Ok(())
+    }
+
+    async fn merge_contract_storage(&mut self, caches: HashMap<Hash, ContractCache>) -> Result<(), BlockchainError> {
+        for (contract, changes) in caches {
+            if let Some(cache) = self.contract_manager.caches.get_mut(&contract) {
+                for (key, entry) in changes.storage {
+                    if let (Some((_, value)), Some(Some((_, current)))) = (entry, cache.storage.get_mut(&key)) {
+                        *current = value;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -652,7 +668,6 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
         &self.contract_manager.tracker
     } 
 
-    // Get the contract outputs for TX
     pub fn get_contract_logs_for_tx(&self, tx_hash: &Hash) -> Option<&ContractLogs> {
         self.contract_manager.logs.get(tx_hash)
     }
@@ -676,6 +691,10 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
     // Execute all the callback events registered during contract executions
     async fn execute_callback_events(&mut self, caller: &Hash) -> Result<(), BlockchainError> {
         debug!("executing callback events after processing execution {}", caller);
+
+        // A listener is triggered at most once per event during a VM call
+        // (Transaction, Scheduled Execution): a new VM call can trigger it again
+        self.contract_manager.events_fired.clear();
 
         while let Some(event) = self.contract_manager.events.pop_front() {
             debug!("executing event callback {} for contract {}", event.event_id, event.contract);
@@ -718,25 +737,44 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
             };
 
             for (listener_contract, mut callback) in callbacks {
+                // A listener that re-registered after being executed during this VM call
+                // must wait for the next VM call: put it back so it stays registered.
+                // This also prevents a callback from re-registering and emitting
+                // the same event to loop inside the block.
+                let fired_key = (event.contract.clone(), event.event_id, listener_contract.clone());
+                if self.contract_manager.events_fired.contains(&fired_key) {
+                    debug!("event callback of {} already triggered in this VM call, keeping it for the next ones", listener_contract);
+                    self.contract_manager.events_listeners.entry(contract_key.clone())
+                        .or_insert_with(Vec::new)
+                        .push((listener_contract, callback));
+                    continue;
+                }
+
+                // The registration is consumed: the listener may register again
+                self.contract_manager.caches.entry(listener_contract.clone())
+                    .or_default()
+                    .mark_event_listener_consumed(event.contract.clone(), event.event_id);
+
                 debug!("processing event callback of {}", listener_contract);
                 if self.block_version >= BlockVersion::V7
                     && !self.collateralize_legacy_event_callback(&listener_contract, &mut callback).await?
                 {
                     warn!(
-                        "skipping unfunded or invalid legacy event callback of {} with max gas {}",
+                        "skipping unfunded or invalid legacy event callback of {}",
                         listener_contract,
-                        callback.max_gas,
                     );
                     continue;
                 }
+
+                // Only an executed callback counts: a skipped one cannot loop
+                self.contract_manager.events_fired.insert(fired_key);
 
                 self.process_execution(
                     Cow::Owned(listener_contract.clone()),
                     ContractCaller::EventCallback(Cow::Owned(caller.clone()), Cow::Owned(event.contract.clone())),
                     callback.gas_sources,
-                    callback.max_gas,
                     callback.chunk_id,
-                    event.params.iter().map(|v| v.deep_clone()),
+                    event.params.iter().map(|v| v.clone()),
                     // disable the post hook execution to prevent stack overflow
                     false,
                 ).await?;
@@ -763,7 +801,7 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
             return Ok(false);
         };
 
-        if gas == 0 || gas != callback.max_gas {
+        if gas == 0 {
             return Ok(false);
         }
 
@@ -807,16 +845,10 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
             return Ok(true);
         }
 
-        let mut total_sources = 0u64;
         let mut has_legacy_account_source = false;
         let mut contract_refunds = HashMap::<Hash, u64>::new();
 
-        for (source, gas) in execution.gas_sources.iter() {
-            total_sources = match total_sources.checked_add(*gas) {
-                Some(total) => total,
-                None => return Ok(false),
-            };
-
+        for (source, gas) in execution.gas_sources() {
             match source {
                 Source::Account(_) => {
                     has_legacy_account_source = true;
@@ -835,10 +867,6 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
                 },
                 Source::ContractBalance(_) => return Ok(false),
             }
-        }
-
-        if total_sources != execution.max_gas {
-            return Ok(false);
         }
 
         if !has_legacy_account_source {
@@ -868,16 +896,19 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
         contract: Cow<'b, Hash>,
         caller: ContractCaller<'b>,
         gas_sources: IndexMap<Source, u64>,
-        max_gas: u64,
         chunk_id: u16,
-        params: impl DoubleEndedIterator<Item = ValueCell> + ExactSizeIterator,
+        params: impl DoubleEndedIterator<Item = OwnedValue> + ExactSizeIterator,
         post_hook: bool,
     ) -> Result<(), BlockchainError> {
         debug!("processing scheduled execution of contract {} with caller {}", contract, caller.get_hash());
 
         if !self.load_contract_module(contract.clone()).await? {
             warn!("failed to load contract module for scheduled execution of contract {} with caller {}", contract, caller.get_hash());
-            vm::refund_gas_sources(self, gas_sources, 0, max_gas).await?;
+            let mut logs = ContractLogs::default();
+            vm::refund_gas_sources(self, gas_sources, 0, &mut logs, &caller.get_hash()).await?;
+            if !logs.is_empty() {
+                self.set_contract_logs(caller, logs).await?;
+            }
 
             return Ok(());
         }
@@ -889,7 +920,6 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
             None,
             params,
             gas_sources,
-            max_gas,
             InvokeContract::Chunk(chunk_id, false),
             Cow::Owned(InterContractPermission::All),
             post_hook,
@@ -931,13 +961,13 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
                     continue;
                 }
 
+                let (hash, contract, chunk_id, params, _, gas_sources) = execution.into_parts();
                 self.process_execution(
-                    Cow::Owned(execution.contract.clone()),
-                    ContractCaller::Scheduled(Cow::Owned(execution.hash.as_ref().clone()), Cow::Owned(execution.contract.clone())),
-                    execution.gas_sources,
-                    execution.max_gas,
-                    execution.chunk_id,
-                    execution.params.into_iter(),
+                    Cow::Owned(contract.clone()),
+                    ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(contract)),
+                    gas_sources,
+                    chunk_id,
+                    params.into_iter(),
                     true,
                 ).await?;
             }
@@ -975,13 +1005,13 @@ impl<'s, 'b, P: ApplicableChainStateProvider> ApplicableChainState<'s, 'b, P> {
                 continue;
             }
 
+            let (hash, contract, chunk_id, params, _, gas_sources) = execution.into_parts();
             self.process_execution(
-                Cow::Owned(execution.contract.clone()),
-                ContractCaller::Scheduled(Cow::Owned(execution.hash.as_ref().clone()), Cow::Owned(execution.contract.clone())),
-                execution.gas_sources,
-                execution.max_gas,
-                execution.chunk_id,
-                execution.params.into_iter(),
+                Cow::Owned(contract.clone()),
+                ContractCaller::Scheduled(Cow::Owned(hash.as_ref().clone()), Cow::Owned(contract)),
+                gas_sources,
+                chunk_id,
+                params.into_iter(),
                 true,
             ).await?;
         }
@@ -1046,7 +1076,7 @@ mod tests {
         network::Network,
         versioned::VersionedState,
     };
-    use xelis_vm::Primitive;
+    use xelis_vm::{Primitive, PrimitiveInteger};
 
     use crate::core::storage::MemoryStorage;
 
@@ -1060,7 +1090,7 @@ mod tests {
                 RETURN
             "#,
         );
-        assembler.add_constant(Primitive::U64(exit_code).into());
+        assembler.add_constant(Primitive::Integer(PrimitiveInteger::U64(exit_code)).into());
 
         ContractModule {
             version: ContractVersion::V1,
@@ -1144,6 +1174,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_listener_is_consumed_and_triggered_once_per_vm_call() {
+        let storage = MemoryStorage::new(Network::Devnet, 1);
+        let environments = HashMap::from([(
+            ContractVersion::V1,
+            Arc::new(build_environment::<MemoryStorage>(ContractVersion::V1).build()),
+        )]);
+        let block_hash = Hash::new([1u8; 32]);
+        let miner = KeyPair::new().get_public_key().compress();
+        let block_header = BlockHeader::new(
+            BlockVersion::V3,
+            0,
+            0,
+            IndexSet::new(),
+            [0u8; EXTRA_NONCE_SIZE],
+            miner,
+            IndexSet::new(),
+        );
+        let block = Block::new(block_header, Vec::new());
+
+        let mut state = ApplicableChainState::new(
+            &storage,
+            &environments,
+            0,
+            1,
+            BlockVersion::V3,
+            &block_hash,
+            &block,
+            false,
+            0,
+            0,
+            Level::Info,
+        );
+
+        let emitter = Hash::new([2u8; 32]);
+        let listener = Hash::new([3u8; 32]);
+        state.inner.contracts.insert(
+            Cow::Owned(emitter.clone()),
+            Some((VersionedState::New, Some(Cow::Owned(module_returning(1))))),
+        );
+        state.inner.contracts.insert(
+            Cow::Owned(listener.clone()),
+            Some((VersionedState::New, Some(Cow::Owned(module_returning(0))))),
+        );
+
+        let key = (emitter.clone(), 7);
+        let registration = || vec![(
+            listener.clone(),
+            EventCallbackRegistration::new(0, 1_000, Source::Contract(listener.clone())),
+        )];
+
+        state.contract_manager.events.push_back(CallbackEvent {
+            contract: emitter.clone(),
+            event_id: 7,
+            params: Vec::new(),
+        });
+        state.contract_manager.events_listeners.insert(key.clone(), registration());
+
+        let caller = Hash::new([4u8; 32]);
+        state.execute_callback_events(&caller)
+            .await
+            .expect("execute callback event");
+
+        // The registration is consumed: the listener is allowed to register again
+        let cache = state.contract_manager.caches.get(&listener)
+            .expect("listener cache");
+        assert!(cache.events_consumed.contains(&key));
+        assert!(!cache.events_listeners.contains(&key));
+
+        // New VM call in the same block: the listener registered again
+        // (twice here to simulate a registration made from its own callback)
+        // and the same event is emitted twice
+        state.contract_manager.events_listeners.insert(key.clone(), registration().into_iter().chain(registration()).collect());
+        for _ in 0..2 {
+            state.contract_manager.events.push_back(CallbackEvent {
+                contract: emitter.clone(),
+                event_id: 7,
+                params: Vec::new(),
+            });
+        }
+        state.execute_callback_events(&caller)
+            .await
+            .expect("execute callback event again");
+
+        // Triggered once per VM call
+        let executions = state.contract_manager.logs.get(&Cow::Owned(caller))
+            .expect("callback logs")
+            .iter()
+            .filter(|log| matches!(log, ContractLog::ExitCode(_)))
+            .count();
+        assert_eq!(executions, 2);
+
+        // The registration made after being triggered is kept for the next VM calls
+        let listeners = state.contract_manager.events_listeners.get(&key)
+            .expect("registration kept");
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].0, listener);
+    }
+
+    #[tokio::test]
     async fn missing_event_callback_module_refunds_reserved_gas() {
         let storage = MemoryStorage::new(Network::Devnet, 1);
         let environments = HashMap::from([(
@@ -1209,10 +1338,73 @@ mod tests {
             *balance
         };
         assert_eq!(refunded, 1_000);
-        assert!(
-            state.contract_manager.logs.get(&Cow::Owned(caller)).is_none(),
-            "missing module should not emit callback logs"
+        let logs = state.contract_manager.logs.get(&Cow::Owned(caller)).expect("refund logs");
+        assert!(matches!(logs.as_slice(), [
+            ContractLog::RefundGas { amount: 1_000, source: Source::Contract(hash) },
+        ] if hash == &listener));
+        assert!(state.get_contract_tracker().aggregated_gas_refunds.is_empty());
+    }
+
+    #[test]
+    fn refunds_are_grouped_by_recipient_and_caller() {
+        let storage = MemoryStorage::new(Network::Devnet, 1);
+        let environments = HashMap::new();
+        let account = KeyPair::new().get_public_key().compress();
+        let block_hash = Hash::new([1; 32]);
+        let header = BlockHeader::new(
+            BlockVersion::V7, 0, 0, IndexSet::new(), [0; EXTRA_NONCE_SIZE],
+            account.clone(), IndexSet::new(),
         );
+        let block = Block::new(header, Vec::new());
+        let mut state = ApplicableChainState::new(
+            &storage, &environments, 0, 1, BlockVersion::V7, &block_hash, &block,
+            false, 0, 0, Level::Info,
+        );
+        let other = KeyPair::new().get_public_key().compress();
+        let caller = Hash::new([2; 32]);
+        let second = Hash::new([3; 32]);
+        let tracker = state.get_contract_tracker_mut();
+        tracker.track_gas_refund(&caller, &account, 10).unwrap();
+        tracker.track_gas_refund(&caller, &other, 20).unwrap();
+        tracker.track_gas_refund(&caller, &account, 30).unwrap();
+        tracker.track_gas_refund(&second, &account, 50).unwrap();
+        assert!(tracker.track_gas_refund(&caller, &account, u64::MAX).is_err());
+
+        let refunds = &tracker.aggregated_gas_refunds;
+        assert_eq!(refunds.len(), 2);
+        assert_eq!(refunds[&account][&caller], 40);
+        assert_eq!(refunds[&account][&second], 50);
+        assert_eq!(refunds[&other][&caller], 20);
+    }
+
+    #[tokio::test]
+    async fn missing_module_exposes_account_refund_under_its_caller() {
+        let storage = MemoryStorage::new(Network::Devnet, 1);
+        let environments = HashMap::new();
+        let account = KeyPair::new().get_public_key().compress();
+        let block_hash = Hash::new([1; 32]);
+        let header = BlockHeader::new(
+            BlockVersion::V7, 0, 0, IndexSet::new(), [0; EXTRA_NONCE_SIZE],
+            account.clone(), IndexSet::new(),
+        );
+        let block = Block::new(header, Vec::new());
+        let mut state = ApplicableChainState::new(
+            &storage, &environments, 0, 1, BlockVersion::V7, &block_hash, &block,
+            false, 0, 0, Level::Info,
+        );
+        let contract = Hash::new([2; 32]);
+        let caller = Hash::new([3; 32]);
+        state.inner.contracts.insert(Cow::Owned(contract.clone()), Some((VersionedState::New, None)));
+        state.process_execution(
+            Cow::Borrowed(&contract),
+            ContractCaller::Scheduled(Cow::Borrowed(&caller), Cow::Borrowed(&contract)),
+            [(Source::AccountBalance(account.clone()), 1_000)].into(),
+            0, Vec::new().into_iter(), false,
+        ).await.unwrap();
+
+        let credits = &state.get_contract_tracker().aggregated_gas_refunds;
+        assert_eq!(credits[&account][&caller], 1_000);
+        assert!(state.get_contract_tracker().aggregated_transfers.is_empty());
     }
 
     #[tokio::test]
@@ -1269,6 +1461,12 @@ mod tests {
             )],
         );
 
+        // A prior balance query cached the absence of XELIS for this listener.
+        state.contract_manager.caches.entry(listener.clone())
+            .or_default()
+            .balances
+            .insert(XELIS_ASSET, None);
+
         let unfunded_caller = Hash::new([4u8; 32]);
         state.execute_callback_events(&unfunded_caller)
             .await
@@ -1279,9 +1477,10 @@ mod tests {
         );
 
         {
-            let (_, balance) = state.get_contract_balance_for_gas(&listener)
+            let (version, balance) = state.get_contract_balance_for_gas(&listener)
                 .await
                 .expect("listener balance");
+            assert_eq!((*version, *balance), (VersionedState::New, 0));
             *balance = 1_000;
         }
 
@@ -1399,19 +1598,23 @@ mod tests {
         let contract = Hash::new([2u8; 32]);
         let legacy_account = KeyPair::new().get_public_key().compress();
         let execution_hash = Arc::new(Hash::new([3u8; 32]));
-        let legacy_execution = ScheduledExecution {
-            hash: execution_hash,
-            contract: contract.clone(),
-            chunk_id: 0,
-            params: Vec::new(),
-            max_gas: 1_000,
-            kind: ScheduledExecutionKind::TopoHeight(1),
-            gas_sources: [
+        let legacy_execution = ScheduledExecution::try_new(
+            execution_hash,
+            contract.clone(),
+            0,
+            Vec::new(),
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 1, registration_topoheight: 0 },
+            [
                 (Source::Account(legacy_account), 600),
                 (Source::Contract(contract.clone()), 400),
             ].into(),
-        };
+        ).unwrap();
 
+        // Refunds must also work when the source has a cached missing balance.
+        state.contract_manager.caches.entry(contract.clone())
+            .or_default()
+            .balances
+            .insert(XELIS_ASSET, None);
         assert!(
             !state.prepare_scheduled_execution_for_v7(&legacy_execution)
                 .await
@@ -1430,15 +1633,14 @@ mod tests {
             "the independently backed contract portion must be returned exactly once"
         );
 
-        let wrong_domain_execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([5u8; 32])),
-            contract: contract.clone(),
-            chunk_id: 0,
-            params: Vec::new(),
-            max_gas: 250,
-            kind: ScheduledExecutionKind::TopoHeight(1),
-            gas_sources: [(Source::ContractBalance(contract.clone()), 250)].into(),
-        };
+        let wrong_domain_execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([5u8; 32])),
+            contract.clone(),
+            0,
+            Vec::new(),
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 1, registration_topoheight: 0 },
+            [(Source::ContractBalance(contract.clone()), 250)].into(),
+        ).unwrap();
         assert!(
             !state.prepare_scheduled_execution_for_v7(&wrong_domain_execution)
                 .await
@@ -1458,15 +1660,14 @@ mod tests {
         );
 
         let marked_account = KeyPair::new().get_public_key().compress();
-        let v7_execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([4u8; 32])),
+        let v7_execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([4u8; 32])),
             contract,
-            chunk_id: 0,
-            params: Vec::new(),
-            max_gas: 1_000,
-            kind: ScheduledExecutionKind::TopoHeight(1),
-            gas_sources: [(Source::AccountBalance(marked_account), 1_000)].into(),
-        };
+            0,
+            Vec::new(),
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 1, registration_topoheight: 0 },
+            [(Source::AccountBalance(marked_account), 1_000)].into(),
+        ).unwrap();
         assert!(
             state.prepare_scheduled_execution_for_v7(&v7_execution)
                 .await
@@ -1522,24 +1723,22 @@ mod tests {
 
         let failed_hash = Arc::new(Hash::new([4u8; 32]));
         let successful_hash = Arc::new(Hash::new([5u8; 32]));
-        let failed_execution = ScheduledExecution {
-            hash: failed_hash.clone(),
-            contract: failed_contract.clone(),
-            chunk_id: 0,
-            params: Vec::new(),
-            max_gas: 1_000,
-            kind: ScheduledExecutionKind::BlockEnd,
-            gas_sources: [(Source::Contract(failed_contract.clone()), 1_000)].into(),
-        };
-        let successful_execution = ScheduledExecution {
-            hash: successful_hash.clone(),
-            contract: successful_contract.clone(),
-            chunk_id: 0,
-            params: Vec::new(),
-            max_gas: 1_000,
-            kind: ScheduledExecutionKind::BlockEnd,
-            gas_sources: [(Source::Contract(successful_contract.clone()), 1_000)].into(),
-        };
+        let failed_execution = ScheduledExecution::try_new(
+            failed_hash.clone(),
+            failed_contract.clone(),
+            0,
+            Vec::new(),
+            ScheduledExecutionKind::BlockEnd,
+            [(Source::Contract(failed_contract.clone()), 1_000)].into(),
+        ).unwrap();
+        let successful_execution = ScheduledExecution::try_new(
+            successful_hash.clone(),
+            successful_contract.clone(),
+            0,
+            Vec::new(),
+            ScheduledExecutionKind::BlockEnd,
+            [(Source::Contract(successful_contract.clone()), 1_000)].into(),
+        ).unwrap();
 
         state.contract_manager.executions.executions.insert(failed_hash.clone(), failed_execution);
         state.contract_manager.executions.executions.insert(successful_hash.clone(), successful_execution);

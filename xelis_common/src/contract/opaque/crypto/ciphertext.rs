@@ -1,15 +1,16 @@
 use std::hash::Hasher;
 
-use anyhow::Context as AnyhowContext;
+use matriochka::{OptionExt, ResultExt};
 use curve25519_dalek::Scalar;
 use xelis_vm::{
-    impl_opaque,
-    traits::{DynHash, Serializable},
+    RuntimeValue,
+    Heap,
+    traits::{DynHash, DynSerializable},
     VMContext,
     FnInstance,
     FnParams,
     FnReturnType,
-    Primitive,
+    EnvironmentError,
     SysCallResult
 };
 use crate::{
@@ -29,109 +30,101 @@ use crate::{
         Address,
         elgamal::*
     },
-    serializer::{Serializer, Writer}
+    serializer::{Error as SerializationError, Serializer, Writer},
 };
 
-impl Serializable for CiphertextCache {
-    fn serialize(&self, buffer: &mut Vec<u8>) -> usize {
-        let mut writer = Writer::new(buffer);
-        writer.write_u8(CIPHERTEXT_OPAQUE_ID);
-        self.write(&mut writer);
-        writer.total_write()
+impl DynSerializable for CiphertextCache {
+    fn serialize(&self, buffer: &mut Vec<u8>) -> Result<usize, SerializationError> {
+        let start = buffer.len();
+        let mut writer = Writer::new(&mut *buffer);
+        CIPHERTEXT_OPAQUE_ID.write(&mut writer)?;
+        self.write(&mut writer)?;
+        Ok(buffer.len() - start)
     }
 
-    fn is_serializable(&self) -> bool {
-        true
-    }
-
-    fn get_size(&self) -> usize {
-        RISTRETTO_COMPRESSED_SIZE + RISTRETTO_COMPRESSED_SIZE
+    fn get_size(&self) -> Result<usize, SerializationError> {
+        Ok(RISTRETTO_COMPRESSED_SIZE + RISTRETTO_COMPRESSED_SIZE)
     }
 }
 
 impl DynHash for CiphertextCache {
     fn dyn_hash(&self, state: &mut dyn Hasher) {
-        state.write(&self.to_bytes());
-    }
-
-    fn is_hashable(&self) -> bool {
-        true
+        state.write(&self.compress().as_ref().to_bytes());
     }
 }
 
-impl_opaque!(
-    "Ciphertext",
-    CiphertextCache,
-    display,
-    json
-);
+pub fn ciphertext_mul_plaintext(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let value = params.remove(0)
+            .as_u64(heap)?;
 
-pub fn ciphertext_mul_plaintext(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
-    let value = params.remove(0)
-        .as_u64()?;
+        let computable = zelf.computable()
+            .context("Ciphertext not computable")?;
 
-    let computable = zelf.computable()
-        .context("Ciphertext not computable")?;
+        *computable = &*computable * Scalar::from(value);
 
-    *computable = &*computable * Scalar::from(value);
-
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_div_plaintext(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
-    let value = params.remove(0)
-        .as_u64()?;
+pub fn ciphertext_div_plaintext(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let value = params.remove(0)
+            .as_u64(heap)?;
 
-    if value == 0 {
-        return Err(anyhow::anyhow!("Division by zero").into());
-    }
+        if value == 0 {
+            return Err(EnvironmentError::DivisionByZero);
+        }
 
-    let computable = zelf.computable()
-        .context("Ciphertext not computable")?;
+        let computable = zelf.computable()
+            .context("Ciphertext not computable")?;
 
-    *computable = &*computable * Scalar::from(value).invert();
+        *computable = &*computable * Scalar::from(value).invert();
 
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_add_plaintext(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
-    let value = params.remove(0)
-        .as_u64()?;
+pub fn ciphertext_add_plaintext(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let value = params.remove(0)
+            .as_u64(heap)?;
 
-    let mut computable = zelf.computable()
-        .context("Ciphertext not computable")?;
+        let mut computable = zelf.computable()
+            .context("Ciphertext not computable")?;
 
-    computable += Scalar::from(value);
+        computable += Scalar::from(value);
 
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_sub_plaintext(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
-    let value = params.remove(0)
-        .as_u64()?;
+pub fn ciphertext_sub_plaintext(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let value = params.remove(0)
+            .as_u64(heap)?;
 
-    let mut computable = zelf.computable()
-        .context("Ciphertext not computable")?;
+        let mut computable = zelf.computable()
+            .context("Ciphertext not computable")?;
 
-    computable -= Scalar::from(value);
+        computable -= Scalar::from(value);
 
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_generate(_: FnInstance, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let amount = params.remove(1)
-        .into_owned()
+pub fn ciphertext_generate(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let amount = params.remove(1).into_owned(heap)?
         .as_u64()?;
-    let address: Address = params.remove(0)
-        .into_owned()
+    let address: Address = params.remove(0).into_owned(heap)?
         .into_opaque_type()?;
 
     let key = address.get_public_key()
@@ -155,15 +148,13 @@ pub fn ciphertext_generate(_: FnInstance, mut params: FnParams, metadata: &Modul
     let opening = PedersenOpening::from_scalar(scalar);
 
     let ciphertext = CiphertextCache::Decompressed(None, key.encrypt_with_opening(amount, &opening));
-    Ok(SysCallResult::Return(Primitive::Opaque(ciphertext.into()).into()))
+    Ok(SysCallResult::Return(RuntimeValue::Opaque(ciphertext.into()).into()))
 }
 
-pub fn ciphertext_from(_: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let handle: OpaqueRistrettoPoint = params.remove(1)
-        .into_owned()
+pub fn ciphertext_from(_: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let handle: OpaqueRistrettoPoint = params.remove(1).into_owned(heap)?
         .into_opaque_type()?;
-    let commitment: OpaqueRistrettoPoint = params.remove(0)
-        .into_owned()
+    let commitment: OpaqueRistrettoPoint = params.remove(0).into_owned(heap)?
         .into_opaque_type()?;
 
     let ciphertext = match (handle, commitment) {
@@ -188,108 +179,112 @@ pub fn ciphertext_from(_: FnInstance, mut params: FnParams, _: &ModuleMetadata<'
         }
     };
 
-    Ok(SysCallResult::Return(Primitive::Opaque(ciphertext.into()).into()))
+    Ok(SysCallResult::Return(RuntimeValue::Opaque(ciphertext.into()).into()))
 }
 
-pub fn ciphertext_add_ct(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
+pub fn ciphertext_add_ct(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let other: CiphertextCache = params.remove(0).into_owned(heap)?
+            .into_opaque_type()?;
 
-    let other: CiphertextCache = params.remove(0)
-        .into_owned()
-        .into_opaque_type()?;
+        let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
 
-    let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let ct_computable = ct.computable()
+            .context("Self not computable")?;
+        let other_computable = other.take_ciphertext()
+            .context("Ciphertext not computable")?;
 
-    let ct_computable = ct.computable()
-        .context("Self not computable")?;
-    let other_computable = other.take_ciphertext()
-        .context("Ciphertext not computable")?;
+        *ct_computable += other_computable;
 
-    *ct_computable += other_computable;
-
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_sub_ct(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
+pub fn ciphertext_sub_ct(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let other: CiphertextCache = params.remove(0).into_owned(heap)?
+            .into_opaque_type()?;
 
-    let other: CiphertextCache = params.remove(0)
-        .into_owned()
-        .into_opaque_type()?;
+        let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
 
-    let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let ct_computable = ct.computable()
+            .context("Self not computable")?;
+        let other_computable = other.take_ciphertext()
+            .context("Ciphertext not computable")?;
 
-    let ct_computable = ct.computable()
-        .context("Self not computable")?;
-    let other_computable = other.take_ciphertext()
-        .context("Ciphertext not computable")?;
+        *ct_computable -= other_computable;
 
-    *ct_computable -= other_computable;
-
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_add_scalar(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
+pub fn ciphertext_add_scalar(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let scalar: OpaqueScalar = params.remove(0).into_owned(heap)?
+            .into_opaque_type()?;
 
-    let scalar: OpaqueScalar = params.remove(0)
-        .into_owned()
-        .into_opaque_type()?;
+        let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
 
-    let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let ct_computable = ct.computable()
+            .context("Self not computable")?;
 
-    let ct_computable = ct.computable()
-        .context("Self not computable")?;
+        *ct_computable += scalar.0;
 
-    *ct_computable += scalar.0;
-
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_sub_scalar(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
+pub fn ciphertext_sub_scalar(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, heap| {
+        let scalar: OpaqueScalar = params.remove(0).into_owned(heap)?
+            .into_opaque_type()?;
 
-    let scalar: OpaqueScalar = params.remove(0)
-        .into_owned()
-        .into_opaque_type()?;
+        let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
 
-    let ct: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let ct_computable = ct.computable()
+            .context("Self not computable")?;
 
-    let ct_computable = ct.computable()
-        .context("Self not computable")?;
+        *ct_computable -= scalar.0;
 
-    *ct_computable -= scalar.0;
-
-    Ok(SysCallResult::None)
+        Ok(SysCallResult::None)
+    })
 }
 
-pub fn ciphertext_zero(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
+pub fn ciphertext_zero(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let ciphertext = CiphertextCache::Decompressed(Some(CompressedCiphertext::zero()), Ciphertext::zero());
-    Ok(SysCallResult::Return(Primitive::Opaque(ciphertext.into()).into()))
+    Ok(SysCallResult::Return(RuntimeValue::Opaque(ciphertext.into()).into()))
 }
 
-pub fn ciphertext_commitment(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
-    let commitment = zelf.decompressed()
-        .context("Ciphertext not decompressed")?
-        .commitment()
-        .as_point()
-        .clone();
+pub fn ciphertext_commitment(zelf: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, _heap| {
+        let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let commitment = zelf.decompressed()
+            .context("Ciphertext not decompressed")?
+            .commitment()
+            .as_point()
+            .clone();
 
-    Ok(SysCallResult::Return(OpaqueRistrettoPoint::Decompressed(None, commitment).into()))
+        Ok(SysCallResult::Return(OpaqueRistrettoPoint::Decompressed(None, commitment).into()))
+    })
 }
 
-pub fn ciphertext_handle(zelf: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut zelf = zelf?;
-    let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
-    let handle = zelf.decompressed()
-        .context("Ciphertext not decompressed")?
-        .handle()
-        .as_point()
-        .clone();
+pub fn ciphertext_handle(zelf: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let zelf = zelf?;
+    heap.with_value(zelf, |zelf, _heap| {
+        let zelf: &mut CiphertextCache = zelf.as_opaque_type_mut()?;
+        let handle = zelf.decompressed()
+            .context("Ciphertext not decompressed")?
+            .handle()
+            .as_point()
+            .clone();
 
-    Ok(SysCallResult::Return(OpaqueRistrettoPoint::Decompressed(None, handle).into()))
+        Ok(SysCallResult::Return(OpaqueRistrettoPoint::Decompressed(None, handle).into()))
+    })
 }
 
 #[cfg(test)]
@@ -298,6 +293,9 @@ mod tests {
         collections::hash_map::DefaultHasher,
         hash::Hasher,
     };
+
+    use crate::contract::{EQ_32_BYTES_GAS, HASH_32_BYTES_GAS, POINT_COMPRESSION_GAS_COST};
+    use xelis_vm::{OpaqueValue, OwnedValue};
 
     use super::*;
 
@@ -315,5 +313,32 @@ mod tests {
 
         assert_eq!(opaque_hash(&first), opaque_hash(&second));
         assert_ne!(opaque_hash(&first), opaque_hash(&third));
+    }
+
+    #[test]
+    fn ciphertext_opaque_costs_include_uncached_compression() {
+        let compressed = CiphertextCache::Compressed(CompressedCiphertext::zero());
+        let uncached = CiphertextCache::Decompressed(None, Ciphertext::zero());
+        let cached = CiphertextCache::Decompressed(Some(CompressedCiphertext::zero()), Ciphertext::zero());
+
+        for value in [&compressed, &cached] {
+            let mut context = VMContext::with_gas_limit(1_000);
+            value.pre_hash_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), 2 * HASH_32_BYTES_GAS);
+            value.pre_eq_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), 2 * (HASH_32_BYTES_GAS + EQ_32_BYTES_GAS));
+        }
+
+        let mut context = VMContext::with_gas_limit(100_000);
+        uncached.pre_hash_cost(&mut context).unwrap();
+        assert_eq!(context.current_gas_usage(), 2 * (HASH_32_BYTES_GAS + POINT_COMPRESSION_GAS_COST));
+        assert!(uncached.pre_hash_cost(&mut VMContext::with_gas_limit(1_000)).is_err());
+
+        let compressed = OwnedValue::Opaque(compressed.into());
+        let uncached = OwnedValue::Opaque(uncached.into());
+        assert!(compressed.equals(&compressed.clone(), &mut VMContext::with_gas_limit(1_000)).unwrap());
+        assert!(compressed.equals(&uncached, &mut VMContext::with_gas_limit(1_000)).is_err());
+        assert!(uncached.equals(&compressed, &mut VMContext::with_gas_limit(1_000)).is_err());
+        assert!(uncached.equals(&compressed, &mut VMContext::with_gas_limit(100_000)).unwrap());
     }
 }

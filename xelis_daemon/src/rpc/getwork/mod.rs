@@ -21,7 +21,8 @@ use log::{debug, error, trace, warn};
 use lru::LruCache;
 use serde::Serialize;
 use xelis_common::{
-    tokio::{sync::Mutex, time::sleep},
+    serializer::Serializer,
+    tokio::{sync::{Mutex, RwLock}, task::JoinHandle, time::sleep},
     api::daemon::{
         GetBlockTemplateResult,
         GetMinerWorkResult,
@@ -42,7 +43,6 @@ use xelis_common::{
         server::websocket::{WebSocketHandler, WebSocketSessionShared},
         InternalRpcError
     },
-    serializer::Serializer,
     time::{get_current_time_in_millis, TimestampMillis},
     tokio::spawn_task
 };
@@ -76,6 +76,23 @@ pub enum BlockResult {
 
 pub type SharedGetWorkServer<S> = Arc<GetWorkServer<S>>;
 
+// Keep the latest hash and its cached header under the same lock.
+struct MiningJobs {
+    cache: LruCache<Hash, (BlockHeader, Difficulty)>,
+    latest: Option<Hash>,
+}
+
+impl MiningJobs {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self { cache: LruCache::new(capacity), latest: None }
+    }
+
+    fn insert(&mut self, hash: Hash, header: BlockHeader, difficulty: Difficulty) {
+        self.cache.put(hash.clone(), (header, difficulty));
+        self.latest = Some(hash);
+    }
+}
+
 pub struct GetWorkServer<S: Storage> {
     // Contains all miners connected to the getwork server
     // The key is the session, and the value is the representation of a miner statistics
@@ -84,9 +101,7 @@ pub struct GetWorkServer<S: Storage> {
     // all potential jobs sent to miners
     // we can keep them in cache up to STABLE_LIMIT blocks
     // so even a late miner have a chance to not be orphaned and be included in chain
-    mining_jobs: Mutex<LruCache<Hash, (BlockHeader, Difficulty)>>,
-    // last header hash used for job
-    last_header_hash: Mutex<Option<Hash>>,
+    mining_jobs: RwLock<MiningJobs>,
     // used only when a new TX is received in mempool
     last_notify: AtomicU64,
     // used to know if we can notify miners again
@@ -100,6 +115,8 @@ pub struct GetWorkServer<S: Storage> {
     notify_job_concurrency: usize,
     // Check miner heartbeat every N ms, if a miner doesn't send a heartbeat in this time, we disconnect it
     check_heartbeat: bool,
+    // Retain the notifier so shutdown can cancel it and release its server reference.
+    notifier_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl<S: Storage> GetWorkServer<S> {
@@ -107,21 +124,37 @@ impl<S: Storage> GetWorkServer<S> {
         let server = Arc::new(Self {
             miners: Mutex::new(HashMap::new()),
             blockchain,
-            mining_jobs: Mutex::new(LruCache::new(NonZeroUsize::new(128).expect("Non zero mining jobs cache"))),
-            last_header_hash: Mutex::new(None),
+            mining_jobs: RwLock::new(MiningJobs::new(NonZeroUsize::new(128).expect("Non zero mining jobs cache"))),
             last_notify: AtomicU64::new(0),
             is_job_dirty: AtomicBool::new(false),
             notify_rate_limit_ms,
             notify_job_concurrency,
-            check_heartbeat
+            check_heartbeat,
+            notifier_task: Mutex::new(None),
         });
 
         if notify_rate_limit_ms > 0 {
             let zelf = Arc::clone(&server);
-            spawn_task("getwork-notifier", zelf.task_notifier());
+            let task = spawn_task("getwork-notifier", zelf.task_notifier());
+            // The server has not been published yet; nobody else can lock this field.
+            *server.notifier_task.try_lock().expect("new notifier task mutex is unlocked") = Some(task);
         }
 
         server
+    }
+
+    pub async fn stop(&self) {
+        let mut notifier = self.notifier_task.lock().await;
+        if let Some(task) = notifier.as_mut() {
+            task.abort();
+            if let Err(e) = task.await {
+                if !e.is_cancelled() {
+                    error!("Error while joining GetWork notifier: {}", e);
+                }
+            }
+            // Keep the handle until joining completes, including if stop is cancelled.
+            *notifier = None;
+        }
     }
 
     // check if the last notify is older than the rate limit
@@ -178,17 +211,15 @@ impl<S: Storage> GetWorkServer<S> {
     async fn send_new_job(&self, session: &WebSocketSessionShared<Self>, key: &PublicKey) -> Result<(), anyhow::Error> {
         debug!("Sending new job to miner");
         let (version, mut job, height, difficulty) = {
-            debug!("locking last header hashfor new job");
-            let mut hash = self.last_header_hash.lock().await;
+            debug!("locking mining jobs for new job");
+            let mut mining_jobs = self.mining_jobs.write().await;
 
             // if we have a job in cache, and we are rate limited, we can send it
             // otherwise, we generate a new job
-            if let Some(hash) = hash.as_ref() {
+            if let Some(hash) = mining_jobs.latest.as_ref() {
                 debug!("job found in cache, sending it");
-                let mining_jobs = self.mining_jobs.lock().await;
-                debug!("mining jobs locked for new job");
 
-                let (header, diff) = mining_jobs.peek(hash)
+                let (header, diff) = mining_jobs.cache.peek(hash)
                     .ok_or(InternalRpcError::InternalError("No mining job found".into()))?;
 
                 let job = MinerWork::new(header.get_work_hash(), get_current_time_in_millis());
@@ -214,13 +245,7 @@ impl<S: Storage> GetWorkServer<S> {
 
                 // save the mining job, and set it as last job
                 let header_work_hash = job.get_header_work_hash();
-                *hash = Some(header_work_hash.clone());
-                {
-                    debug!("job found in cache, sending it");
-                    let mut mining_jobs = self.mining_jobs.lock().await;
-                    debug!("mining jobs locked for new job");
-                    mining_jobs.put(header_work_hash.clone(), (header, difficulty));
-                }
+                mining_jobs.insert(header_work_hash.clone(), header, difficulty);
 
                 (version, job, height, difficulty)
             }
@@ -235,7 +260,7 @@ impl<S: Storage> GetWorkServer<S> {
         let topoheight = self.blockchain.get_topo_height().await;
 
         debug!("Sending job to new miner");
-        session.send_json(Response::NewJob(GetMinerWorkResult { algorithm, miner_work: job.to_hex(), height, topoheight, difficulty })).await
+        session.send_json(Response::NewJob(GetMinerWorkResult { algorithm, miner_work: job.to_hex()?, height, topoheight, difficulty })).await
             .context("error while sending block template")?;
         debug!("Job sent to miner");
 
@@ -300,7 +325,7 @@ impl<S: Storage> GetWorkServer<S> {
             let rpc = self.blockchain.get_rpc().read().await;
             if let Some(rpc) = rpc.as_ref() {
                 let value = GetBlockTemplateResult {
-                    template: header.to_hex(),
+                    template: header.to_hex()?,
                     algorithm,
                     height,
                     topoheight,
@@ -314,17 +339,10 @@ impl<S: Storage> GetWorkServer<S> {
         // save the header used for job in cache
         let header_work_hash = job.get_header_work_hash();
         {
-            debug!("locking last header hash for notify new job");
-            let mut last_header_hash = self.last_header_hash.lock().await;
-            debug!("last header hash locked for notify new job");
-            *last_header_hash = Some(header_work_hash.clone());
-        }
-
-        {
             debug!("locking mining jobs for notify new job");
-            let mut mining_jobs = self.mining_jobs.lock().await;
+            let mut mining_jobs = self.mining_jobs.write().await;
             debug!("mining jobs locked for notify new job");
-            mining_jobs.put(header_work_hash.clone(), (header, difficulty));
+            mining_jobs.insert(header_work_hash.clone(), header, difficulty);
         }
 
         if !miners_empty {
@@ -347,7 +365,14 @@ impl<S: Storage> GetWorkServer<S> {
 
                         job.set_miner(Cow::Owned(key));
                         rng().fill(job.get_extra_nonce());
-                        let template = job.to_hex();
+                        let template = match job.to_hex() {
+                            Ok(template) => template,
+                            Err(e) => {
+                                warn!("Error while serializing job for {}: {}", miner, e);
+                                failed_sessions.lock().await.push(addr);
+                                return;
+                            }
+                        };
 
                         if let Err(e) = addr.send_json(Response::NewJob(GetMinerWorkResult { algorithm, miner_work: template, height, topoheight, difficulty })).await {
                             warn!("Error while notifying {} about new job: {}", miner, e);
@@ -383,8 +408,8 @@ impl<S: Storage> GetWorkServer<S> {
 
         let mut miner_header;
         {
-            let mining_jobs = self.mining_jobs.lock().await;
-            if let Some((header, _)) = mining_jobs.peek(job.get_header_work_hash()) {
+            let mining_jobs = self.mining_jobs.read().await;
+            if let Some((header, _)) = mining_jobs.cache.peek(job.get_header_work_hash()) {
                 // job is found in cache, clone it and put miner data inside
                 miner_header = header.clone();
                 if !miner_header.apply_miner_work(job) {
@@ -439,15 +464,16 @@ impl<S: Storage> GetWorkServer<S> {
             BlockResult::Accepted(hash) => {
                 debug!("Miner {} found block {}!", miner, hash);
                 miner.add_new_accepted_block(hash);
-
+                drop(miners);
                 session.send_json(Response::BlockAccepted).await?;
             },
             BlockResult::Rejected(err) => {
                 debug!("Miner {} sent an invalid block", miner);
                 miner.mark_rejected_block();
-
+                let key = miner.get_public_key().clone();
+                drop(miners);
                 session.send_json(Response::BlockRejected(err.to_string())).await?;
-                self.send_new_job(session, miner.get_public_key()).await?;
+                self.send_new_job(session, &key).await?;
             }
         };
 

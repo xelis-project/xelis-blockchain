@@ -1,3 +1,4 @@
+use xelis_vm::{Opaque, ValueError};
 use std::{
     fmt::{Display, Formatter},
     hash::{Hash, Hasher},
@@ -6,8 +7,18 @@ use std::{
 };
 use crate::{
     api::{DataElement, ValueType, DataValue},
-    serializer::{Serializer, Writer, Reader, ReaderError},
     config::{PREFIX_ADDRESS, TESTNET_PREFIX_ADDRESS},
+    contract::{v2_opaque_cost, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS},
+    serializer::{
+        DecodeError,
+        Error as SerializationError,
+        Readable,
+        Reader,
+        ReaderError,
+        Serializer,
+        Writable,
+        Writer,
+    },
     transaction::EXTRA_DATA_LIMIT_SIZE
 };
 use super::{
@@ -33,8 +44,16 @@ pub enum AddressType {
 
 /// A XELIS address represented as a Bech32 encoded string.
 /// It contains a public key and an address type (normal or data).
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Opaque)]
 #[schemars(with = "String")]
+#[opaque(
+    name = "Address",
+    eq_cost = v2_opaque_cost(context, EQ_32_BYTES_GAS),
+    hash_cost = v2_opaque_cost(context, HASH_32_BYTES_GAS),
+    serializable,
+    json,
+    validate = self.is_normal().then_some(()).ok_or(ValueError::InvalidOpaqueTypeMismatch),
+)]
 pub struct Address {
     mainnet: bool,
     addr_type: AddressType,
@@ -120,12 +139,12 @@ impl Address {
 
     // Compress the address to a byte array
     // We don't use Serializer trait to avoid storing mainnet bool
-    fn compress(&self) -> Vec<u8> {
+    fn compress(&self) -> Result<Vec<u8>, SerializationError> {
         let mut buffer = Vec::new();
         let mut writer = Writer::new(&mut buffer);
-        self.key.write(&mut writer);
-        self.addr_type.write(&mut writer);
-        buffer
+        self.key.write(&mut writer)?;
+        self.addr_type.write(&mut writer)?;
+        Ok(buffer)
     }
 
     // Read the address from a byte array
@@ -148,7 +167,7 @@ impl Address {
 
     // Returns the address as a string (human readable format)
     pub fn as_string(&self) -> Result<String, Bech32Error> {
-        let bits = convert_bits(&self.compress(), 8, 5, true)?;
+        let bits = convert_bits(&self.compress()?, 8, 5, true)?;
         let hrp = if self.is_mainnet() {
             PREFIX_ADDRESS
         } else {
@@ -185,22 +204,26 @@ impl Address {
 }
 
 impl Serializer for Address {
-    fn write(&self, writer: &mut Writer) {
-        self.mainnet.write(writer);
-        self.key.write(writer);
-        self.addr_type.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            self.mainnet.write(writer)?;
+            self.key.write(writer)?;
+            self.addr_type.write(writer)
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Address, ReaderError> {
-        let mainnet = bool::read(reader)?;
-        let key = PublicKey::read(reader)?;
-        let addr_type = AddressType::read(reader)?;
-        let addr = Address::new(mainnet, addr_type, key);
-        Ok(addr)
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Address, ReaderError> {
+        reader.read_with_context(|reader| {
+            let mainnet = bool::read(reader)?;
+            let key = PublicKey::read(reader)?;
+            let addr_type = AddressType::read(reader)?;
+            let addr = Address::new(mainnet, addr_type, key);
+            Ok(addr)
+        })
     }
 
     fn size(&self) -> usize {
-        self.compress().size()
+        1 + self.key.size() + self.addr_type.size()
     }
 }
 
@@ -224,34 +247,36 @@ impl Into<AddressType> for Address {
 }
 
 impl Serializer for AddressType {
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            AddressType::Normal => {
-                writer.write_u8(0);
-            },
-            AddressType::Data(data) => {
-                writer.write_u8(1);
-                data.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                AddressType::Normal => 0u8.write(writer),
+                AddressType::Data(data) => {
+                    1u8.write(writer)?;
+                    data.write(writer)
+                }
             }
-        };
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<AddressType, ReaderError> {
-        let _type = match reader.read_u8()? {
-            0 => AddressType::Normal,
-            1 => {
-                let read = reader.total_read();
-                let addr_type = AddressType::Data(DataElement::read(reader)?);
-                if reader.total_read() - read > EXTRA_DATA_LIMIT_SIZE {
-                    debug!("Invalid data in integrated address, maximum size reached");
-                    return Err(ReaderError::InvalidSize)
-                }
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<AddressType, ReaderError> {
+        reader.read_with_context(|reader| {
+            let _type = match u8::read(reader)? {
+                0 => AddressType::Normal,
+                1 => {
+                    let read = reader.total_read();
+                    let addr_type = AddressType::Data(DataElement::read(reader)?);
+                    if reader.total_read() - read > EXTRA_DATA_LIMIT_SIZE {
+                        debug!("Invalid data in integrated address, maximum size reached");
+                        return Err(SerializationError::new(DecodeError::InvalidSize).context(format!("integrated address data occupies {} bytes; maximum is {EXTRA_DATA_LIMIT_SIZE}", reader.total_read() - read)))
+                    }
 
-                addr_type
-            },
-            _ => return Err(ReaderError::InvalidValue)
-        };
-        Ok(_type)
+                    addr_type
+                },
+                tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown address type tag {tag}")))
+            };
+            Ok(_type)
+        })
     }
 
     fn size(&self) -> usize {
@@ -287,9 +312,33 @@ impl Display for Address {
 
 #[cfg(test)]
 mod tests {
+    use crate::contract::{ContractVersion, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS};
     use crate::crypto::{KeyPair, NORMAL_ADDRESS_LEN};
+    use xelis_vm::{OpaqueValue, VMContext};
 
     use super::{Address, AddressType};
+
+    #[test]
+    fn address_opaque_costs_are_charged_only_in_v2() {
+        let (pub_key, _) = KeyPair::new().split();
+        let address = Address::new(false, AddressType::Normal, pub_key.compress());
+        for (version, hash_cost, eq_cost) in [
+            (None, 0, 0),
+            (Some(ContractVersion::V0), 0, 0),
+            (Some(ContractVersion::V1), 0, 0),
+            (Some(ContractVersion::V2), HASH_32_BYTES_GAS, EQ_32_BYTES_GAS),
+        ] {
+            let mut context = VMContext::with_gas_limit(1_000);
+            if let Some(version) = version {
+                context.insert(version);
+            }
+
+            address.pre_hash_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), hash_cost);
+            address.pre_eq_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), hash_cost + eq_cost);
+        }
+    }
 
     #[test]
     fn test_serde() {

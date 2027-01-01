@@ -11,12 +11,14 @@ use crate::{
         ExecutionsChanges,
         ChainStateChanges,
         ChainState,
+        ContractEventTracker,
         ContractLogs,
         ContractProvider,
         InterContractPermission,
         ContractMetadata,
         ContractModule,
-        ContractVersion
+        ContractVersion,
+        ContractCache
     },
     crypto::{
         elgamal::{
@@ -156,6 +158,8 @@ pub struct ContractEnvironment<'a, 'ty: 'a, P: ContractProvider<'ty>> {
 
 #[async_trait]
 pub trait BlockchainContractState<'a, 'ty, P: ContractProvider<'ty>, E> {
+    fn get_contract_tracker_mut(&mut self) -> &mut ContractEventTracker;
+
     /// Track the contract logs
     async fn set_contract_logs(
         &mut self,
@@ -188,6 +192,10 @@ pub trait BlockchainContractState<'a, 'ty, P: ContractProvider<'ty>, E> {
         changes: ChainStateChanges,
         executions_changes: ExecutionsChanges,
     ) -> Result<(), E>;
+
+    /// Apply only retained child mutations from a failed legacy execution.
+    /// Entries already exist; their version metadata and other cache fields stay unchanged.
+    async fn merge_contract_storage(&mut self, caches: HashMap<Hash, ContractCache>) -> Result<(), E>;
 
     /// Retrieve the contract balance used to pay gas
     async fn get_contract_balance_for_gas<'b>(

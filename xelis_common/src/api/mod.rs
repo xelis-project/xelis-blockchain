@@ -9,10 +9,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use bulletproofs::RangeProof;
-use xelis_vm::ValueCell;
+use xelis_vm::OwnedValue;
 use crate::{
     account::Nonce,
-    contract::{ContractLog, ScheduledExecutionKindLog, ExitError},
+    contract::{ContractLog, ScheduledExecution, ScheduledExecutionKind, ScheduledExecutionKindLog, Source, ExitError},
     crypto::{
         elgamal::{CompressedCommitment, CompressedHandle},
         proofs::CiphertextValidityProof,
@@ -341,13 +341,98 @@ pub struct SplitAddressResult {
     pub size: usize
 }
 
+
+/// Who paid the gas of a contract execution.
+/// Whether the gas was reserved up front or not is internal to the chain and not exposed.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", content = "value")]
+pub enum RPCGasSource<'a> {
+    /// Gas paid from the balance of a contract.
+    Contract(Cow<'a, Hash>),
+    /// Gas paid by an account.
+    Account(Cow<'a, Address>),
+}
+
+impl<'a> RPCGasSource<'a> {
+    pub fn from_owned(source: Source, mainnet: bool) -> Self {
+        match source {
+            Source::Contract(contract) | Source::ContractBalance(contract) => RPCGasSource::Contract(Cow::Owned(contract)),
+            Source::Account(account) | Source::AccountBalance(account) => RPCGasSource::Account(Cow::Owned(account.as_address(mainnet))),
+        }
+    }
+
+    pub fn from_source(source: &'a Source, mainnet: bool) -> Self {
+        match source {
+            Source::Contract(contract) | Source::ContractBalance(contract) => RPCGasSource::Contract(Cow::Borrowed(contract)),
+            Source::Account(account) | Source::AccountBalance(account) => RPCGasSource::Account(Cow::Owned(account.as_address(mainnet))),
+        }
+    }
+}
+
+impl<'a> From<RPCGasSource<'a>> for Source {
+    fn from(source: RPCGasSource<'a>) -> Self {
+        match source {
+            RPCGasSource::Contract(contract) => Source::ContractBalance(contract.into_owned()),
+            RPCGasSource::Account(address) => Source::AccountBalance(address.into_owned().to_public_key()),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GasSourceEntry<'a> {
+    pub key: Cow<'a, RPCGasSource<'a>>,
+    pub value: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RPCScheduledExecution<'a> {
+    /// Hash identifying this scheduled execution.
+    pub hash: Hash,
+    /// Contract to execute.
+    pub contract: Hash,
+    /// Contract chunk to invoke.
+    pub chunk_id: u16,
+    /// Arguments passed to the chunk.
+    pub params: Vec<OwnedValue>,
+    /// Maximum gas available for this execution.
+    pub max_gas: u64,
+    /// When the execution runs.
+    pub kind: ScheduledExecutionKind,
+    /// Ordered pairs of gas source and contributed amount.
+    pub gas_sources: Vec<GasSourceEntry<'a>>,
+}
+
+impl RPCScheduledExecution<'static> {
+    pub fn from_owned(execution: ScheduledExecution, mainnet: bool) -> Self {
+        let max_gas = execution.max_gas();
+        let (hash, contract, chunk_id, params, kind, gas_sources) = execution.into_parts();
+        Self {
+            hash: (*hash).clone(),
+            contract,
+            chunk_id,
+            params,
+            max_gas,
+            kind,
+            gas_sources: gas_sources.into_iter()
+                .map(|(key, value)| GasSourceEntry {
+                    key: Cow::Owned(RPCGasSource::from_owned(key, mainnet)),
+                    value,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[serde(tag = "type", content = "value")]
 pub enum RPCContractLog<'a> {
     RefundGas {
         /// Amount of gas refunded.
-        amount: u64
+        amount: u64,
+        /// Account or contract receiving the refund.
+        source: RPCGasSource<'a>
     },
     Transfer {
         /// Contract that emitted the transfer.
@@ -396,8 +481,14 @@ pub enum RPCContractLog<'a> {
     GasInjection {
         /// Contract from which gas is injected.
         contract: Cow<'a, Hash>,
-        /// Gas amount injected.
+        /// Amount of injected gas consumed.
         amount: u64,
+    },
+    GasInjectionRefund {
+        /// Amount of unused injected gas returned.
+        amount: u64,
+        /// Account or contract receiving the refund.
+        source: RPCGasSource<'a>,
     },
     ScheduledExecution {
         /// Contract that scheduled the execution.
@@ -409,7 +500,7 @@ pub enum RPCContractLog<'a> {
     },
     ExitPayload {
         /// Payload returned by the contract.
-        payload: Cow<'a, ValueCell>,
+        payload: Cow<'a, OwnedValue>,
     },
     TransferPayload {
         /// Contract that emitted the transfer.
@@ -421,7 +512,7 @@ pub enum RPCContractLog<'a> {
         /// Destination address that received the transfer.
         destination: Cow<'a, Address>,
         /// Payload attached to the transfer.
-        payload: Cow<'a, ValueCell>,
+        payload: Cow<'a, OwnedValue>,
     },
     ExitError {
         /// Error returned by the contract.
@@ -438,7 +529,14 @@ pub enum RPCContractLog<'a> {
 impl<'a> RPCContractLog<'a> {
     pub fn from_owned(output: ContractLog, mainnet: bool) -> Self {
         match output {
-            ContractLog::RefundGas { amount } => RPCContractLog::RefundGas { amount: amount },
+            ContractLog::RefundGas { amount, source } => RPCContractLog::RefundGas {
+                amount,
+                source: RPCGasSource::from_owned(source, mainnet),
+            },
+            ContractLog::GasInjectionRefund { amount, source } => RPCContractLog::GasInjectionRefund {
+                amount,
+                source: RPCGasSource::from_owned(source, mainnet),
+            },
             ContractLog::Transfer { contract, amount, asset, destination } => RPCContractLog::Transfer {
                 contract: Cow::Owned(contract),
                 amount,
@@ -491,7 +589,14 @@ impl<'a> RPCContractLog<'a> {
 
     pub fn from_log(output: &'a ContractLog, mainnet: bool) -> Self {
         match output {
-            ContractLog::RefundGas { amount } => RPCContractLog::RefundGas { amount: *amount },
+            ContractLog::RefundGas { amount, source } => RPCContractLog::RefundGas {
+                amount: *amount,
+                source: RPCGasSource::from_source(source, mainnet),
+            },
+            ContractLog::GasInjectionRefund { amount, source } => RPCContractLog::GasInjectionRefund {
+                amount: *amount,
+                source: RPCGasSource::from_source(source, mainnet),
+            },
             ContractLog::Transfer { contract, amount, asset, destination } => RPCContractLog::Transfer {
                 contract: Cow::Borrowed(contract),
                 amount: *amount,
@@ -545,7 +650,14 @@ impl<'a> RPCContractLog<'a> {
 impl<'a> From<RPCContractLog<'a>> for ContractLog {
     fn from(output: RPCContractLog<'a>) -> Self {
         match output {
-            RPCContractLog::RefundGas { amount } => ContractLog::RefundGas { amount },
+            RPCContractLog::RefundGas { amount, source } => ContractLog::RefundGas {
+                amount,
+                source: source.into(),
+            },
+            RPCContractLog::GasInjectionRefund { amount, source } => ContractLog::GasInjectionRefund {
+                amount,
+                source: source.into(),
+            },
             RPCContractLog::Transfer { contract, amount, asset, destination } => ContractLog::Transfer {
                 contract: contract.into_owned(),
                 amount,
@@ -609,4 +721,30 @@ fn default_true_value() -> bool {
 // same here
 fn default_false_value() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{from_value, json, to_value};
+    use crate::crypto::KeyPair;
+    use super::{ContractLog, Hash, RPCContractLog, Source};
+
+    #[test]
+    fn gas_injection_refund_json_round_trip() {
+        let account = KeyPair::new().get_public_key().compress();
+        let contract = Hash::new([1; 32]);
+        for mainnet in [false, true] {
+            for (source, expected) in [
+                (Source::Account(account.clone()), json!({"type": "account", "value": account.as_address(mainnet)})),
+                (Source::Contract(contract.clone()), json!({"type": "contract", "value": contract})),
+            ] {
+                let log = ContractLog::GasInjectionRefund { amount: 70, source };
+                let value = to_value(RPCContractLog::from_log(&log, mainnet)).unwrap();
+                assert_eq!(value, json!({"type": "gas_injection_refund", "value": {"amount": 70, "source": expected}}));
+                assert_eq!(to_value(RPCContractLog::from_owned(log, mainnet)).unwrap(), value);
+                let decoded: RPCContractLog<'static> = from_value(value.clone()).unwrap();
+                assert_eq!(to_value(RPCContractLog::from_owned(decoded.into(), mainnet)).unwrap(), value);
+            }
+        }
+    }
 }

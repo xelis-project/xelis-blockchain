@@ -58,7 +58,7 @@ impl Miner {
 
     pub fn mark_rejected_block(&mut self) {
         self.blocks_rejected += 1;
-        self.last_invalid_block += get_current_time_in_millis();
+        self.last_invalid_block = get_current_time_in_millis();
     }
 }
 

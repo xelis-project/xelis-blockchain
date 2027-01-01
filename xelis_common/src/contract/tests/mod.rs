@@ -5,7 +5,8 @@ use silex_builder::EnvironmentBuilder;
 use silex_compiler::Compiler;
 use silex_lexer::Lexer;
 use silex_parser::Parser;
-use xelis_vm::{Module, Primitive, ValueCell};
+use xelis_vm::{Heap, PrimitiveInteger, Module, Primitive, OwnedValue};
+use super::{export_contract_parameters, export_contract_value};
 
 use crate::{
     asset::{AssetData, AssetOwner, MaxSupplyMode},
@@ -15,12 +16,13 @@ use crate::{
         ContractMetadata,
         ContractModule,
         ContractVersion,
+        ExitError,
         InterContractPermission,
         Source,
         vm::{self, ContractCaller, ContractStateError, InvokeContract}
     },
-    crypto::Hash,
-    transaction::{mock::MockChainState, verify::BlockchainContractState},
+    crypto::{Hash, KeyPair, PublicKey},
+    transaction::{mock::{MockAccount, MockChainState}, verify::BlockchainContractState},
     versioned::VersionedState
 };
 
@@ -31,6 +33,32 @@ mod btree;
 mod permission;
 mod inter_calls;
 mod asset;
+
+fn add_zero_xelis_account(chain_state: &mut MockChainState) -> PublicKey {
+    let keypair = KeyPair::new();
+    let source = keypair.get_public_key().compress();
+    chain_state.accounts.insert(source.clone(), MockAccount {
+        balances: [(XELIS_ASSET, keypair.get_public_key().encrypt(0u64))].into_iter().collect(),
+        nonce: 0,
+    });
+    source
+}
+
+#[test]
+fn native_value_exports_enforce_depth_per_value() {
+    let nested = |depth| {
+        (0..depth).fold(OwnedValue::from(1u64), |value, _| OwnedValue::Object(vec![value]))
+    };
+    let mut heap = unsafe { Heap::new() };
+
+    for (depth, accepted) in [(16, true), (17, false)] {
+        let value = heap.import_owned(nested(depth));
+        assert_eq!(export_contract_value(value.into(), &mut heap).is_ok(), accepted);
+
+        let parameters = heap.import_owned(OwnedValue::Object(vec![nested(depth)]));
+        assert_eq!(export_contract_parameters(parameters.into(), &mut heap).is_ok(), accepted);
+    }
+}
 
 /// Compiles the given contract code into a Module
 #[track_caller]
@@ -84,14 +112,14 @@ pub fn create_contract(state: &mut MockChainState, code: &str, version: Contract
 pub async fn deploy_contract(state: &mut MockChainState, code: &str, version: ContractVersion) -> anyhow::Result<(Hash, vm::ExecutionResult)> {
     let contract_hash = create_contract(state, code, version)?;
 
+    let payer = add_zero_xelis_account(state);
     let execution = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         state,
         Cow::Owned(contract_hash.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        100000,
+        [(Source::Account(payer), 100000)].into(),
         InvokeContract::Hook(0),
         Cow::Owned(Default::default()),
         true,
@@ -105,7 +133,7 @@ pub async fn invoke_contract(
     state: &mut MockChainState,
     contract: &Hash,
     entry: InvokeContract,
-    params: Vec<ValueCell>,
+    params: Vec<OwnedValue>,
 ) -> Result<vm::ExecutionResult, ContractStateError<anyhow::Error>> {
     invoke_contract_with_permission(
         state,
@@ -120,17 +148,17 @@ pub async fn invoke_contract_with_permission<'a>(
     state: &mut MockChainState,
     contract: &Hash,
     entry: InvokeContract,
-    params: Vec<ValueCell>,
+    params: Vec<OwnedValue>,
     permission: InterContractPermission,
 ) -> Result<vm::ExecutionResult, ContractStateError<anyhow::Error>> {
+    let payer = add_zero_xelis_account(state);
     vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         state,
         Cow::Owned(contract.clone()),
         None,
         params.into_iter(),
-        IndexMap::new(),
-        1_000_000,
+        [(Source::Account(payer), 1_000_000)].into(),
         entry,
         Cow::Owned(permission),
         true,
@@ -150,14 +178,14 @@ async fn test_execute_simple_contract() {
     let contract_hash = create_contract(&mut chain_state, code, ContractVersion::V1).expect("create contract");
 
     // Invoke the contract with entry point 0
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract_hash),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        10000,
+        [(Source::Account(payer), 10000)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -184,14 +212,14 @@ async fn test_contract_with_computation() {
     let contract_hash = create_contract(&mut chain_state, code, ContractVersion::V1).expect("compile contract");
 
     // Invoke the contract
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract_hash.clone()),
         None,
         std::iter::empty(),
-        IndexMap::new(),
-        10000,
+        [(Source::Account(payer), 10000)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -217,18 +245,18 @@ async fn test_contract_with_parameters() {
 
     // Invoke the contract with parameters (10 and 20)
     let params = vec![
-        Primitive::U64(10).into(),
-        Primitive::U64(20).into(),
+        Primitive::Integer(PrimitiveInteger::U64(10)).into(),
+        Primitive::Integer(PrimitiveInteger::U64(20)).into(),
     ];
 
+    let payer = add_zero_xelis_account(&mut chain_state);
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Impersonate(Cow::Owned(payer.clone())),
         &mut chain_state,
         Cow::Owned(contract_hash),
         None,
         params.into_iter(),
-        IndexMap::new(),
-        10000,
+        [(Source::Account(payer), 10000)].into(),
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -263,13 +291,12 @@ async fn test_refund_with_gas_sources() {
 
     // Invoke the contract
     let result = vm::invoke_contract(
-        ContractCaller::System,
+        ContractCaller::Scheduled(Cow::Owned(Hash::zero()), Cow::Borrowed(&contract_hash)),
         &mut chain_state,
         Cow::Owned(contract_hash.clone()),
         None,
         std::iter::empty(),
         gas_sources,
-        10000,
         InvokeContract::Entry(0),
         Cow::Owned(Default::default()),
         true,
@@ -277,6 +304,8 @@ async fn test_refund_with_gas_sources() {
 
     let execution = result.expect("contract execution failed");
     assert!(execution.is_success(), "contract should return success");
+
+    assert_eq!(execution.vm_max_gas, 10_000, "both gas sources must contribute to the VM limit");
 
     // Calculate expected fee gas and burned gas
     let burned_gas = execution.used_gas * TX_GAS_BURN_PERCENT / 100;
@@ -318,4 +347,70 @@ async fn test_refund_with_gas_sources() {
     );
 
     assert_eq!(chain_state.contract_caches.len(), 3);
+}
+
+#[tokio::test]
+async fn native_point_return_preserves_instance_reference() {
+    let code = r#"
+        entry main() {
+            let point = RistrettoPoint::identity();
+            let returned = point.add_scalar(Scalar::ONE);
+            returned.sub_scalar(Scalar::ONE);
+            if !point.is_identity() {
+                return 1
+            }
+            return 0
+        }
+    "#;
+    let mut state = MockChainState::new();
+    let contract = create_contract(&mut state, code, ContractVersion::V1).unwrap();
+    let result = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![]).await.unwrap();
+    assert!(result.is_success(), "{:?}", result);
+}
+
+
+#[tokio::test]
+async fn native_runtime_results_roundtrip() {
+    let code = r#"
+        entry main() -> bytes {
+            let hash = Hash::max();
+            assert(Hash::from_array(hash.to_array()) == hash);
+            assert(Hash::from_bytes(hash.to_bytes()) == hash);
+            assert(Hash::from_hex(hash.to_hex()) == hash);
+            let scalar = Scalar::from_u64(7);
+            assert(Scalar::from_bytes(scalar.to_bytes()).unwrap() == scalar);
+            let block = Block::current();
+            assert(block.transactions_hashes().len() == block.transactions().len());
+            assert(get_deposits().len() == 0);
+            return hash.to_bytes()
+        }
+    "#;
+    let mut state = MockChainState::new();
+    let contract = create_contract(&mut state, code, ContractVersion::V1).unwrap();
+    let result = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![]).await.unwrap();
+    let vm::ExitValue::Payload(value) = result.exit_value else {
+        panic!("expected a payload from native runtime values");
+    };
+    assert_eq!(value, OwnedValue::Bytes(vec![u8::MAX; 32]));
+}
+
+#[tokio::test]
+async fn entry_return_payload_enforces_depth_limit() {
+    let code = r#"
+        entry main(value: any[]) -> any[] {
+            let payload: any[] = [];
+            payload.push(value);
+            return payload
+        }
+    "#;
+    let mut state = MockChainState::new();
+    let contract = create_contract(&mut state, code, ContractVersion::V1).unwrap();
+    let nested = (0..15).fold(OwnedValue::from(1u64), |value, _| OwnedValue::Object(vec![value]));
+
+    let valid = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![nested.clone()]).await.unwrap();
+    let payload = OwnedValue::Object(vec![nested]);
+    assert!(matches!(valid.exit_value, vm::ExitValue::Payload(value) if value == payload));
+
+    let invalid = invoke_contract(&mut state, &contract, InvokeContract::Entry(0), vec![payload]).await.unwrap();
+    assert!(matches!(invalid.exit_value, vm::ExitValue::Error(ExitError::InvalidEntryPayloadReturn)));
 }

@@ -12,6 +12,7 @@ mod error;
 mod event_callback;
 mod version;
 mod chain_state;
+mod legacy_storage;
 
 #[cfg(test)]
 pub mod tests;
@@ -23,12 +24,16 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
-use anyhow::Context as AnyhowContext;
+use matriochka::{Error, OptionExt, ResultExt};
 use curve25519_dalek::Scalar;
-use indexmap::IndexMap;
 use log::{debug, log};
 use silex_builder::{EnvironmentBuilder, xstd::*};
 use xelis_vm::{
+    RuntimeValue,
+    RuntimeMap,
+    Heap,
+    StackValue,
+    PrimitiveInteger,
     VMContext,
     EnvironmentError,
     FnInstance,
@@ -36,11 +41,10 @@ use xelis_vm::{
     FnReturnType,
     FnType,
     FunctionHandler,
-    OpaqueWrapper,
     Primitive,
     SysCallResult,
     Type,
-    ValueCell,
+    OwnedValue,
     Environment,
 };
 use crate::{
@@ -49,11 +53,15 @@ use crate::{
     config::{
         COST_PER_ASSET,
         COST_PER_SCHEDULED_EXECUTION,
+        COST_PER_EVENT_LISTENER,
+        EVENT_LISTENER_MIN_GAS,
         FEE_PER_ACCOUNT_CREATION,
         FEE_PER_BYTE_OF_EVENT_DATA,
+        FEE_PER_BYTE_STORED_CONTRACT,
         FEE_PER_READ_CONTRACT,
         FEE_PER_STORE_CONTRACT,
         MAX_GAS_USAGE_PER_TX,
+        MAX_VALUE_DEPTH,
         XELIS_ASSET,
         CONTRACT_MAX_PAYLOAD_SIZE,
         CONTRACT_PAYLOAD_FEE_PER_BYTE,
@@ -87,6 +95,24 @@ pub use event_callback::*;
 pub use version::*;
 pub use chain_state::*;
 
+fn export_contract_value(value: StackValue, heap: &mut Heap) -> Result<OwnedValue, EnvironmentError> {
+    value.as_ref(heap).calculate_depth(heap, MAX_VALUE_DEPTH)?;
+    Ok(heap.export(value)?)
+}
+
+fn export_contract_parameters(value: StackValue, heap: &mut Heap) -> Result<Vec<OwnedValue>, EnvironmentError> {
+    // Arguments are encoded individually, without the runtime array wrapper.
+    for parameter in value.as_ref(heap).as_vec()? {
+        let tmp = parameter.as_ref(heap);
+        tmp.calculate_depth(heap, MAX_VALUE_DEPTH)?;
+        if !tmp.is_serializable(heap) || !tmp.is_json_serializable(heap) {
+            return Err(EnvironmentError::InvalidCallbackParameters);
+        }
+    }
+
+    Ok(heap.export(value)?.into_vec()?)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferOutput {
     // The destination key for the transfer
@@ -107,17 +133,22 @@ pub struct CallbackEvent {
     // Event id
     pub event_id: u64,
     // Params to call the callback
-    pub params: Vec<ValueCell>,
+    pub params: Vec<OwnedValue>,
 }
 
 macro_rules! async_handler {
     ($func: expr) => {
-        move |a, b, c, d| {
-          Box::pin($func(a, b, c, d))
+        move |a, b, c, d, e| {
+          Box::pin($func(a, b, c, d, e))
         }
     };
 }
 
+// Native handlers below are trusted VM extensions. Runtime values stay in the
+// current execution and its local futures; only OwnedValue and portable opaque
+// payloads enter host caches, storage, events, and scheduled calls. Values
+// imported into the heap are owned trees, so they cannot introduce cycles.
+// These invariants justify the unchecked native registrations below.
 // Build the environment for the contract
 pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVersion) -> EnvironmentBuilder<'static, ContractMetadata> {
     debug!("Building environment for contract");
@@ -141,10 +172,10 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
     env.register_hook("constructor", vec![], Some(Type::U64));
 
     env.get_mut_function("println", None)
-        .set_on_call(FunctionHandler::Sync(println_fn));
+        .set_on_call(unsafe { FunctionHandler::sync_unchecked(println_fn) });
 
     env.get_mut_function("debug", None)
-        .set_on_call(FunctionHandler::Sync(debug_fn));
+        .set_on_call(unsafe { FunctionHandler::sync_unchecked(debug_fn) });
 
     // Opaque type but we provide getters
     // All opaque types not allowed as entry input
@@ -206,8 +237,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "current",
             tx_type.clone(),
             vec![],
-            FunctionHandler::Sync(transaction),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(transaction) },
+            10,
             Some(Type::Optional(Box::new(tx_type.clone()))),
             "Returns the current transaction when execution was started by a transaction."
         );
@@ -215,8 +246,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "nonce",
             Some(tx_type.clone()),
             vec![],
-            FunctionHandler::Sync(transaction_nonce),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(transaction_nonce) },
+            10,
             Some(Type::U64),
             "Returns the transaction nonce."
         );
@@ -224,8 +255,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "hash",
             Some(tx_type.clone()),
             vec![],
-            FunctionHandler::Sync(transaction_hash),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(transaction_hash) },
+            10,
             Some(hash_type.clone()),
             "Returns the transaction hash."
         );
@@ -233,8 +264,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "source",
             Some(tx_type.clone()),
             vec![],
-            FunctionHandler::Sync(transaction_source),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(transaction_source) },
+            10,
             Some(address_type.clone()),
             "Returns the source address of the transaction."
         );
@@ -242,8 +273,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "fee",
             Some(tx_type.clone()),
             vec![],
-            FunctionHandler::Sync(transaction_fee),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(transaction_fee) },
+            10,
             Some(Type::U64),
             "Returns the transaction fee in atomic units."
         );
@@ -251,8 +282,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "signature",
             Some(tx_type.clone()),
             vec![],
-            FunctionHandler::Sync(transaction_signature),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(transaction_signature) },
+            10,
             Some(signature_type.clone()),
             "Returns the transaction signature."
         );
@@ -265,8 +296,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "current",
             block_type.clone(),
             vec![],
-            FunctionHandler::Sync(block_current),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_current) },
+            10,
             Some(block_type.clone()),
             "Returns the current block context."
         );
@@ -274,8 +305,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "nonce",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_nonce),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_nonce) },
+            10,
             Some(Type::U64),
             "Returns the block nonce."
         );
@@ -283,8 +314,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "timestamp",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_timestamp),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_timestamp) },
+            10,
             Some(Type::U64),
             "Returns the block timestamp."
         );
@@ -292,8 +323,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "height",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_height),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_height) },
+            10,
             Some(Type::U64),
             "Returns the block height."
         );
@@ -301,8 +332,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "extra_nonce",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_extra_nonce),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_extra_nonce) },
+            10,
             Some(Type::Bytes),
             "Returns the block extra nonce bytes."
         );
@@ -310,8 +341,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "hash",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_hash),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_hash) },
+            10,
             Some(hash_type.clone()),
             "Returns the block hash."
         );
@@ -319,8 +350,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "miner",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_miner),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_miner) },
+            10,
             Some(address_type.clone()),
             "Returns the miner address for the block."
         );
@@ -328,8 +359,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "version",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_version),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_version) },
+            10,
             Some(Type::U8),
             "Returns the block version."
         );
@@ -337,8 +368,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "tips",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_tips),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(block_tips) },
+            10,
             Some(Type::Array(Box::new(hash_type.clone()))),
             "Returns the block tip hashes."
         );
@@ -346,8 +377,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "transactions_hashes",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_transactions_hashes),
-            50,
+            unsafe { FunctionHandler::sync_unchecked(block_transactions_hashes) },
+            100,
             Some(Type::Array(Box::new(hash_type.clone()))),
             "Returns the hashes of the transactions included in the block."
         );
@@ -355,8 +386,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "transactions",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_transactions),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(block_transactions) },
+            500,
             Some(Type::Array(Box::new(tx_type.clone()))),
             "Returns the transactions included in the block."
         );
@@ -364,8 +395,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "transactions_count",
             Some(block_type.clone()),
             vec![],
-            FunctionHandler::Sync(block_transactions_count),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(block_transactions_count) },
+            2,
             Some(Type::U32),
             "Returns the number of transactions in the block."
         );
@@ -378,8 +409,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "new",
             storage_type.clone(),
             vec![],
-            FunctionHandler::Sync(storage),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(storage) },
+            10,
             Some(storage_type.clone()),
             "Creates a persistent storage handle for the current contract."
         );
@@ -387,8 +418,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "load",
             Some(storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Async(async_handler!(storage_load::<P>)),
-            FEE_PER_READ_CONTRACT,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(storage_load::<P>)) },
+            FEE_PER_READ_CONTRACT * 2,
             Some(Type::Optional(Box::new(Type::Any))),
             "Loads a value from contract storage by key."
         );
@@ -396,8 +427,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "has",
             Some(storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Async(async_handler!(storage_has::<P>)),
-            FEE_PER_READ_CONTRACT,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(storage_has::<P>)) },
+            FEE_PER_READ_CONTRACT * 2,
             Some(Type::Bool),
             "Returns whether contract storage contains the key."
         );
@@ -405,8 +436,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "store",
             Some(storage_type.clone()),
             vec![("key", Type::Any), ("value", Type::Any)],
-            FunctionHandler::Async(async_handler!(storage_store::<P>)),
-            FEE_PER_STORE_CONTRACT,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(storage_store::<P>)) },
+            FEE_PER_STORE_CONTRACT * 2,
             Some(Type::Optional(Box::new(Type::Any))),
             "Stores a value in contract storage and returns the previous value, if any."
         );
@@ -414,8 +445,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "delete",
             Some(storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Async(async_handler!(storage_delete::<P>)),
-            FEE_PER_STORE_CONTRACT,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(storage_delete::<P>)) },
+            FEE_PER_STORE_CONTRACT * 2,
             Some(Type::Optional(Box::new(Type::Any))),
             "Deletes a value from contract storage and returns the previous value, if any."
         );
@@ -428,8 +459,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "new",
             read_only_storage_type.clone(),
             vec![("contract", hash_type.clone())],
-            FunctionHandler::Async(async_handler!(read_only_storage::<P>)),
-            15,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(read_only_storage::<P>)) },
+            30,
             Some(Type::Optional(Box::new(read_only_storage_type.clone()))),
             "Opens read-only storage for another contract by hash, if available."
         );
@@ -437,8 +468,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "load",
             Some(read_only_storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Async(async_handler!(read_only_storage_load::<P>)),
-            50,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(read_only_storage_load::<P>)) },
+            100,
             Some(Type::Optional(Box::new(Type::Any))),
             "Loads a value from another contract's read-only storage by key."
         );
@@ -446,8 +477,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "has",
             Some(read_only_storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Async(async_handler!(read_only_storage_has::<P>)),
-            25,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(read_only_storage_has::<P>)) },
+            50,
             Some(Type::Bool),
             "Returns whether another contract's read-only storage contains the key."
         );
@@ -462,8 +493,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "new",
             memory_storage_type.clone(),
             vec![("shared", Type::Bool)],
-            FunctionHandler::Sync(memory_storage),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(memory_storage) },
+            10,
             Some(memory_storage_type.clone()),
             "Creates a temporary memory storage handle, shared or local."
         );
@@ -471,8 +502,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "load",
             Some(memory_storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Sync(memory_storage_load::<P>),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(memory_storage_load::<P>) },
+            10,
             Some(Type::Optional(Box::new(Type::Any))),
             "Loads a value from temporary memory storage by key."
         );
@@ -480,8 +511,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "has",
             Some(memory_storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Sync(memory_storage_has::<P>),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(memory_storage_has::<P>) },
+            10,
             Some(Type::Bool),
             "Returns whether temporary memory storage contains the key."
         );
@@ -489,8 +520,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "store",
             Some(memory_storage_type.clone()),
             vec![("key", Type::Any), ("value", Type::Any)],
-            FunctionHandler::Sync(memory_storage_store::<P>),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(memory_storage_store::<P>) },
+            10,
             Some(Type::Optional(Box::new(Type::Any))),
             "Stores a value in temporary memory storage and returns the previous value, if any."
         );
@@ -498,8 +529,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "delete",
             Some(memory_storage_type.clone()),
             vec![("key", Type::Any)],
-            FunctionHandler::Sync(memory_storage_delete::<P>),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(memory_storage_delete::<P>) },
+            10,
             Some(Type::Optional(Box::new(Type::Any))),
             "Deletes a value from temporary memory storage and returns the previous value, if any."
         );
@@ -511,8 +542,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "is_mainnet",
             Some(address_type.clone()),
             vec![],
-            FunctionHandler::Sync(address_is_mainnet),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(address_is_mainnet) },
+            10,
             Some(Type::Bool),
             "Returns whether the address targets mainnet."
         );
@@ -520,8 +551,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_bytes",
             Some(address_type.clone()),
             vec![],
-            FunctionHandler::Sync(address_to_bytes),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(address_to_bytes) },
+            10,
             Some(Type::Bytes),
             "Serializes the address to bytes."
         );
@@ -529,8 +560,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_point",
             Some(address_type.clone()),
             vec![],
-            FunctionHandler::Sync(address_to_point),
-            10,
+            unsafe { FunctionHandler::sync_unchecked(address_to_point) },
+            20,
             Some(ristretto_type.clone()),
             "Returns the address public key as a Ristretto point."
         );
@@ -538,8 +569,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_string",
             Some(address_type.clone()),
             vec![],
-            FunctionHandler::Sync(address_to_string),
-            100,
+            unsafe { FunctionHandler::sync_unchecked(address_to_string) },
+            200,
             Some(Type::String),
             "Encodes the address as a string."
         );
@@ -547,8 +578,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_string",
             address_type.clone(),
             vec![("address", Type::String)],
-            FunctionHandler::Sync(address_from_string),
-            350,
+            unsafe { FunctionHandler::sync_unchecked(address_from_string) },
+            700,
             Some(address_type.clone()),
             "Parses an address from its string representation."
         );
@@ -558,8 +589,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("bytes", Type::Bytes),
             ],
-            FunctionHandler::Sync(address_from_bytes),
-            75,
+            unsafe { FunctionHandler::sync_unchecked(address_from_bytes) },
+            150,
             Some(address_type.clone()),
             "Deserializes an address from bytes."
         );
@@ -571,8 +602,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_bytes",
             Some(hash_type.clone()),
             vec![],
-            FunctionHandler::Sync(hash_to_bytes_fn),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(hash_to_bytes_fn) },
+            10,
             Some(Type::Bytes),
             "Serializes the hash to bytes."
         );
@@ -580,8 +611,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_array",
             Some(hash_type.clone()),
             vec![],
-            FunctionHandler::Sync(hash_to_array_fn),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(hash_to_array_fn) },
+            10,
             Some(Type::Array(Box::new(Type::U8))),
             "Returns the hash bytes as a u8 array."
         );
@@ -589,8 +620,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_u256",
             Some(hash_type.clone()),
             vec![],
-            FunctionHandler::Sync(hash_to_u256_fn),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(hash_to_u256_fn) },
+            10,
             Some(Type::U256),
             "Interprets the hash as a u256 value."
         );
@@ -598,8 +629,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_hex",
             Some(hash_type.clone()),
             vec![],
-            FunctionHandler::Sync(hash_to_hex_fn),
-            20,
+            unsafe { FunctionHandler::sync_unchecked(hash_to_hex_fn) },
+            40,
             Some(Type::String),
             "Encodes the hash as a hexadecimal string."
         );
@@ -607,8 +638,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_bytes",
             hash_type.clone(),
             vec![("bytes", Type::Bytes)],
-            FunctionHandler::Sync(hash_from_bytes_fn),
-            75,
+            unsafe { FunctionHandler::sync_unchecked(hash_from_bytes_fn) },
+            610,
             Some(hash_type.clone()),
             "Creates a hash from bytes."
         );
@@ -616,8 +647,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_array",
             hash_type.clone(),
             vec![("bytes", Type::Array(Box::new(Type::U8)))],
-            FunctionHandler::Sync(hash_from_array_fn),
-            75,
+            unsafe { FunctionHandler::sync_unchecked(hash_from_array_fn) },
+            1_040,
             Some(hash_type.clone()),
             "Creates a hash from a u8 array."
         );
@@ -625,8 +656,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_u256",
             hash_type.clone(),
             vec![("value", Type::U256)],
-            FunctionHandler::Sync(hash_from_u256_fn),
-            75,
+            unsafe { FunctionHandler::sync_unchecked(hash_from_u256_fn) },
+            630,
             Some(hash_type.clone()),
             "Creates a hash from a u256 value."
         );
@@ -634,8 +665,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_hex",
             hash_type.clone(),
             vec![("hex", Type::String)],
-            FunctionHandler::Sync(hash_from_hex_fn),
-            75,
+            unsafe { FunctionHandler::sync_unchecked(hash_from_hex_fn) },
+            150,
             Some(hash_type.clone()),
             "Parses a hash from a hexadecimal string."
         );
@@ -643,8 +674,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "blake3",
             hash_type.clone(),
             vec![("input", Type::Bytes)],
-            FunctionHandler::Sync(blake3_fn),
-            3000,
+            unsafe { FunctionHandler::sync_unchecked(blake3_fn) },
+            6_000,
             Some(hash_type.clone()),
             "Computes the BLAKE3 hash of the input bytes."
         );
@@ -652,8 +683,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "sha3",
             hash_type.clone(),
             vec![("input", Type::Bytes)],
-            FunctionHandler::Sync(sha3_fn),
-            7500,
+            unsafe { FunctionHandler::sync_unchecked(sha3_fn) },
+            2_450,
             Some(hash_type.clone()),
             "Computes the SHA3 hash of the input bytes."
         );
@@ -661,8 +692,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "zero",
             hash_type.clone(),
             vec![],
-            FunctionHandler::Sync(hash_zero_fn),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(hash_zero_fn) },
+            2,
             Some(hash_type.clone()),
             "Returns the all-zero hash."
         );
@@ -670,8 +701,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "max",
             hash_type.clone(),
             vec![],
-            FunctionHandler::Sync(hash_max_fn),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(hash_max_fn) },
+            2,
             Some(hash_type.clone()),
             "Returns the maximum hash value."
         );
@@ -684,8 +715,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "new",
             random_type.clone(),
             vec![],
-            FunctionHandler::Sync(random_fn),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_fn) },
+            10,
             Some(random_type.clone()),
             "Creates a deterministic random generator for this execution."
         );
@@ -693,8 +724,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next_u8",
             Some(random_type.clone()),
             vec![],
-            FunctionHandler::Sync(random_u8),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_u8) },
+            10,
             Some(Type::U8),
             "Generates the next deterministic random u8."
         );
@@ -702,8 +733,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next_u16",
             Some(random_type.clone()),
             vec![],
-            FunctionHandler::Sync(random_u16),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_u16) },
+            960,
             Some(Type::U16),
             "Generates the next deterministic random u16."
         );
@@ -711,8 +742,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next_u32",
             Some(random_type.clone()),
             vec![],
-            FunctionHandler::Sync(random_u32),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_u32) },
+            10,
             Some(Type::U32),
             "Generates the next deterministic random u32."
         );
@@ -720,8 +751,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next_u64",
             Some(random_type.clone()),
             vec![],
-            FunctionHandler::Sync(random_u64),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_u64) },
+            10,
             Some(Type::U64),
             "Generates the next deterministic random u64."
         );
@@ -729,8 +760,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next_u128",
             Some(random_type.clone()),
             vec![],
-            FunctionHandler::Sync(random_u128),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_u128) },
+            960,
             Some(Type::U128),
             "Generates the next deterministic random u128."
         );
@@ -738,8 +769,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next_u256",
             Some(random_type.clone()),
             vec![],
-            FunctionHandler::Sync(random_u256),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_u256) },
+            1_010,
             Some(Type::U256),
             "Generates the next deterministic random u256."
         );
@@ -747,8 +778,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next_bool",
             Some(random_type.clone()),
             vec![],
-            FunctionHandler::Sync(random_bool),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(random_bool) },
+            960,
             Some(Type::Bool),
             "Generates the next deterministic random boolean."
         );
@@ -760,8 +791,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_by_id",
             asset_type.clone(),
             vec![("id", Type::U64)],
-            FunctionHandler::Async(async_handler!(asset_get_by_id::<P>)),
-            1000,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(asset_get_by_id::<P>)) },
+            2_000,
             Some(Type::Optional(Box::new(asset_type.clone()))),
             "Returns an asset by local id, if it exists."
         );
@@ -775,8 +806,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("decimals", Type::U8),
                 ("max_supply", max_supply_type.clone()),
             ],
-            FunctionHandler::Async(async_handler!(asset_create::<P>)),
-            2500,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(asset_create::<P>)) },
+            5_000,
             Some(Type::Optional(Box::new(asset_type.clone()))),
             "Creates a new asset owned by the current contract."
         );
@@ -784,8 +815,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_by_hash",
             asset_type.clone(),
             vec![("hash", hash_type.clone())],
-            FunctionHandler::Async(async_handler!(asset_get_by_hash::<P>)),
-            500,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(asset_get_by_hash::<P>)) },
+            1_000,
             Some(Type::Optional(Box::new(asset_type.clone()))),
             "Returns an asset by hash, if it exists."
         );
@@ -793,8 +824,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_max_supply",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_max_supply),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_max_supply) },
+            10,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns the configured maximum supply for the asset, if any."
         );
@@ -802,8 +833,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_supply",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Async(async_handler!(asset_get_supply::<P>)),
-            15,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(asset_get_supply::<P>)) },
+            30,
             Some(Type::U64),
             "Returns the current circulating supply for the asset."
         );
@@ -811,8 +842,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_name",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_name),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_name) },
+            10,
             Some(Type::String),
             "Returns the self-declared asset name."
         );
@@ -820,8 +851,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_ticker",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_ticker),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_ticker) },
+            10,
             Some(Type::String),
             "Returns the asset ticker."
         );
@@ -829,8 +860,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_hash",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_hash),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_hash) },
+            10,
             Some(hash_type.clone()),
             "Returns the asset hash."
         );
@@ -838,8 +869,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_owner",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_owner),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_owner) },
+            10,
             Some(Type::Optional(Box::new(hash_type.clone()))),
             "Returns the current owner contract hash for the asset, if any."
         );
@@ -847,8 +878,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_creator_id",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_creator_id),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_creator_id) },
+            10,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns the creator contract id for the asset, if any."
         );
@@ -856,8 +887,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_creator",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_creator),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_creator) },
+            10,
             Some(Type::Optional(Box::new(hash_type.clone()))),
             "Returns the creator contract hash for the asset, if any."
         );
@@ -865,8 +896,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "mint",
             Some(asset_type.clone()),
             vec![("amount", Type::U64)],
-            FunctionHandler::Async(async_handler!(asset_mint::<P>)),
-            500,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(asset_mint::<P>)) },
+            1_000,
             Some(Type::Bool),
             "Mints new supply to the current contract when the asset permits it."
         );
@@ -874,8 +905,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "is_read_only",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_is_read_only),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_is_read_only) },
+            10,
             Some(Type::Bool),
             "Returns whether the current contract can only read this asset."
         );
@@ -883,8 +914,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "is_mintable",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_is_mintable),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_is_mintable) },
+            10,
             Some(Type::Bool),
             "Returns whether the asset supply can still be minted."
         );
@@ -892,8 +923,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_contract_hash",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_contract_hash),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_contract_hash) },
+            10,
             Some(Type::Optional(Box::new(hash_type.clone()))),
             "Returns the contract hash that owns the asset, if any."
         );
@@ -901,8 +932,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_id",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_contract_id),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_contract_id) },
+            10,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns the contract id that owns the asset, if any."
         );
@@ -910,8 +941,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "transfer_ownership",
             Some(asset_type.clone()),
             vec![("contract", hash_type.clone())],
-            FunctionHandler::Async(async_handler!(asset_transfer_ownership::<P>)),
-            250,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(asset_transfer_ownership::<P>)) },
+            500,
             Some(Type::Bool),
             "Transfers asset ownership to another contract when allowed."
         );
@@ -923,8 +954,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_max_supply",
             Some(max_supply_type.clone()),
             vec![],
-            FunctionHandler::Sync(max_supply_mode_get_max_supply),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(max_supply_mode_get_max_supply) },
+            10,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns the maximum supply encoded in this mode, if any."
         );
@@ -933,8 +964,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "is_mintable",
             Some(max_supply_type.clone()),
             vec![],
-            FunctionHandler::Sync(max_supply_mode_is_mintable),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(max_supply_mode_is_mintable) },
+            10,
             Some(Type::Bool),
             "Returns whether this max supply mode allows minting."
         );
@@ -949,8 +980,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("data", Type::Bytes),
                 ("point", ristretto_type.clone()),
             ],
-            FunctionHandler::Sync(signature_verify_fn),
-            500,
+            unsafe { FunctionHandler::sync_unchecked(signature_verify_fn) },
+            350_000,
             Some(Type::Bool),
             "Verifies the signature against the data and public key point."
         );
@@ -958,8 +989,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_bytes",
             signature_type.clone(),
             vec![("bytes", Type::Bytes)],
-            FunctionHandler::Sync(signature_from_bytes_fn),
-            75,
+            unsafe { FunctionHandler::sync_unchecked(signature_from_bytes_fn) },
+            1_500,
             Some(signature_type.clone()),
             "Deserializes a signature from bytes."
         );
@@ -973,8 +1004,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", Type::U64)
             ],
-            FunctionHandler::Sync(ciphertext_add_plaintext),
-            1500,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_add_plaintext) },
+            158_000,
             None,
             "Adds a plaintext value to the ciphertext in place."
         );
@@ -984,8 +1015,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", Type::U64)
             ],
-            FunctionHandler::Sync(ciphertext_sub_plaintext),
-            1500,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_sub_plaintext) },
+            158_000,
             None,
             "Subtracts a plaintext value from the ciphertext in place."
         );
@@ -995,8 +1026,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", Type::U64)
             ],
-            FunctionHandler::Sync(ciphertext_mul_plaintext),
-            2000,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_mul_plaintext) },
+            315_000,
             None,
             "Multiplies the ciphertext by a plaintext value in place."
         );
@@ -1006,8 +1037,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", Type::U64)
             ],
-            FunctionHandler::Sync(ciphertext_div_plaintext),
-            7500,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_div_plaintext) },
+            372_000,
             None,
             "Divides the ciphertext by a plaintext value in place."
         );
@@ -1018,8 +1049,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("address", address_type.clone()),
                 ("amount", Type::U64)
             ],
-            FunctionHandler::Sync(ciphertext_generate),
-            2500,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_generate) },
+            355_000,
             Some(ciphertext_type.clone()),
             "Generates a ciphertext for an address and plaintext amount."
         );
@@ -1029,8 +1060,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "commitment",
             Some(ciphertext_type.clone()),
             vec![],
-            FunctionHandler::Sync(ciphertext_commitment),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_commitment) },
+            630,
             Some(ristretto_type.clone()),
             "Returns the ciphertext commitment point."
         );
@@ -1040,8 +1071,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "handle",
             Some(ciphertext_type.clone()),
             vec![],
-            FunctionHandler::Sync(ciphertext_handle),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_handle) },
+            630,
             Some(ristretto_type.clone()),
             "Returns the ciphertext handle point."
         );
@@ -1051,8 +1082,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "zero",
             ciphertext_type.clone(),
             vec![],
-            FunctionHandler::Sync(ciphertext_zero),
-            10,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_zero) },
+            520,
             Some(ciphertext_type.clone()),
             "Returns a zero ciphertext."
         );
@@ -1068,8 +1099,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "is_identity",
             Some(ristretto_type.clone()),
             vec![],
-            FunctionHandler::Sync(ristretto_is_identity),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_is_identity) },
+            10,
             Some(Type::Bool),
             "Returns whether the point is the identity."
         );
@@ -1079,8 +1110,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "identity",
             ristretto_type.clone(),
             vec![],
-            FunctionHandler::Sync(ristretto_identity),
-            50,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_identity) },
+            100,
             Some(ristretto_type.clone()),
             "Returns the identity Ristretto point."
         );
@@ -1092,8 +1123,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(ristretto_add_scalar),
-            14_000,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_add_scalar) },
+            28_000,
             Some(ristretto_type.clone()),
             "Returns this point plus the scalar multiplied by the base point."
         );
@@ -1104,8 +1135,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(ristretto_sub_scalar),
-            14_000,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_sub_scalar) },
+            138_000,
             Some(ristretto_type.clone()),
             "Returns this point minus the scalar multiplied by the base point."
         );
@@ -1116,8 +1147,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", ristretto_type.clone())
             ],
-            FunctionHandler::Sync(ristretto_add),
-            5000,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_add) },
+            10_000,
             Some(ristretto_type.clone()),
             "Returns the sum of this point and another point."
         );
@@ -1128,8 +1159,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", ristretto_type.clone())
             ],
-            FunctionHandler::Sync(ristretto_sub),
-            6000,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_sub) },
+            23_000,
             Some(ristretto_type.clone()),
             "Returns this point minus another point."
         );
@@ -1140,8 +1171,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(ristretto_mul_scalar),
-            20_000,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_mul_scalar) },
+            40_000,
             Some(ristretto_type.clone()),
             "Returns this point multiplied by a scalar."
         );
@@ -1152,8 +1183,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(ristretto_div_scalar),
-            23_000,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_div_scalar) },
+            195_000,
             Some(ristretto_type.clone()),
             "Returns this point divided by a non-zero scalar."
         );
@@ -1162,8 +1193,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_bytes",
             ristretto_type.clone(),
             vec![("bytes", Type::Bytes)],
-            FunctionHandler::Sync(ristretto_from_bytes),
-            1500,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_from_bytes) },
+            3_000,
             Some(ristretto_type.clone()),
             "Deserializes a Ristretto point from bytes."
         );
@@ -1172,8 +1203,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_bytes",
             Some(ristretto_type.clone()),
             vec![],
-            FunctionHandler::Sync(ristretto_to_bytes),
-            1500,
+            unsafe { FunctionHandler::sync_unchecked(ristretto_to_bytes) },
+            3_000,
             Some(Type::Bytes),
             "Serializes the Ristretto point to bytes."
         );
@@ -1189,8 +1220,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_u64",
             scalar_type.clone(),
             vec![("value", Type::U64)],
-            FunctionHandler::Sync(scalar_from_u64),
-            25,
+            unsafe { FunctionHandler::sync_unchecked(scalar_from_u64) },
+            490,
             Some(scalar_type.clone()),
             "Creates a scalar from a u64 value."
         );
@@ -1200,8 +1231,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "invert",
             Some(scalar_type.clone()),
             vec![],
-            FunctionHandler::Sync(scalar_invert),
-            2500,
+            unsafe { FunctionHandler::sync_unchecked(scalar_invert) },
+            57_000,
             Some(scalar_type.clone()),
             "Returns the multiplicative inverse of the scalar."
         );
@@ -1211,8 +1242,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "is_zero",
             Some(scalar_type.clone()),
             vec![],
-            FunctionHandler::Sync(scalar_is_zero),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(scalar_is_zero) },
+            2,
             Some(Type::Bool),
             "Returns whether the scalar is zero."
         );
@@ -1222,8 +1253,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "mul_base",
             Some(scalar_type.clone()),
             vec![],
-            FunctionHandler::Sync(scalar_mul_base),
-            2500,
+            unsafe { FunctionHandler::sync_unchecked(scalar_mul_base) },
+            152_000,
             Some(ristretto_type.clone()),
             "Returns the scalar multiplied by the base point."
         );
@@ -1234,8 +1265,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(scalar_add),
-            2000,
+            unsafe { FunctionHandler::sync_unchecked(scalar_add) },
+            800,
             Some(scalar_type.clone()),
             "Returns the sum of this scalar and another scalar."
         );
@@ -1246,8 +1277,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(scalar_sub),
-            2000,
+            unsafe { FunctionHandler::sync_unchecked(scalar_sub) },
+            800,
             Some(scalar_type.clone()),
             "Returns this scalar minus another scalar."
         );
@@ -1258,8 +1289,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(scalar_mul),
-            4000,
+            unsafe { FunctionHandler::sync_unchecked(scalar_mul) },
+            1_140,
             Some(scalar_type.clone()),
             "Returns this scalar multiplied by another scalar."
         );
@@ -1270,8 +1301,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("value", scalar_type.clone())
             ],
-            FunctionHandler::Sync(scalar_div),
-            6000,
+            unsafe { FunctionHandler::sync_unchecked(scalar_div) },
+            58_000,
             Some(scalar_type.clone()),
             "Returns this scalar divided by a non-zero scalar."
         );
@@ -1280,8 +1311,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "from_bytes",
             scalar_type.clone(),
             vec![("bytes", Type::Bytes)],
-            FunctionHandler::Sync(scalar_from_bytes),
-            150,
+            unsafe { FunctionHandler::sync_unchecked(scalar_from_bytes) },
+            300,
             Some(Type::Optional(Box::new(scalar_type.clone()))),
             "Deserializes a scalar from bytes, if valid."
         );
@@ -1290,8 +1321,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "to_bytes",
             Some(scalar_type.clone()),
             vec![],
-            FunctionHandler::Sync(scalar_to_bytes),
-            50,
+            unsafe { FunctionHandler::sync_unchecked(scalar_to_bytes) },
+            100,
             Some(Type::Bytes),
             "Serializes the scalar to bytes."
         );
@@ -1304,8 +1335,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "new",
             transcript_type.clone(),
             vec![("label", Type::Bytes)],
-            FunctionHandler::Sync(transcript_new),
-            500,
+            unsafe { FunctionHandler::sync_unchecked(transcript_new) },
+            1_000,
             Some(transcript_type.clone()),
             "Creates a transcript with the given label."
         );
@@ -1315,8 +1346,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "challenge_scalar",
             Some(transcript_type.clone()),
             vec![("label", Type::Bytes)],
-            FunctionHandler::Sync(transcript_challenge_scalar),
-            750,
+            unsafe { FunctionHandler::sync_unchecked(transcript_challenge_scalar) },
+            1_500,
             Some(scalar_type.clone()),
             "Derives a challenge scalar from the transcript with the given label."
         );
@@ -1329,8 +1360,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("label", Type::Bytes),
                 ("n", Type::U32),
             ],
-            FunctionHandler::Sync(transcript_challenge_bytes),
-            700,
+            unsafe { FunctionHandler::sync_unchecked(transcript_challenge_bytes) },
+            1_400,
             Some(Type::Bytes),
             "Derives challenge bytes from the transcript with the given label and length."
         );
@@ -1343,8 +1374,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("label", Type::Bytes),
                 ("message", Type::Bytes),
             ],
-            FunctionHandler::Sync(transcript_append_message),
-            500,
+            unsafe { FunctionHandler::sync_unchecked(transcript_append_message) },
+            1_000,
             None,
             "Appends labeled bytes to the transcript."
         );
@@ -1357,8 +1388,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("label", Type::Bytes),
                 ("point", ristretto_type.clone()),
             ],
-            FunctionHandler::Sync(transcript_append_point),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(transcript_append_point) },
+            500,
             None,
             "Appends a labeled Ristretto point to the transcript."
         );
@@ -1370,8 +1401,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("label", Type::Bytes),
                 ("point", ristretto_type.clone()),
             ],
-            FunctionHandler::Sync(transcript_validate_and_append_point),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(transcript_validate_and_append_point) },
+            1_700,
             None,
             "Validates and appends a labeled Ristretto point to the transcript."
         );
@@ -1384,8 +1415,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("label", Type::Bytes),
                 ("scalar", scalar_type.clone()),
             ],
-            FunctionHandler::Sync(transcript_append_scalar),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(transcript_append_scalar) },
+            1_400,
             None,
             "Appends a labeled scalar to the transcript."
         );
@@ -1405,8 +1436,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("source_handle", ristretto_type.clone()),
                 ("transcript", transcript_type.clone()),
             ],
-            FunctionHandler::Sync(ciphertext_validity_proof_verify),
-            150_000,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_validity_proof_verify) },
+            480_000,
             Some(Type::Bool),
             "Verifies that the ciphertext handles match the commitment and public keys. It is up to the caller to ensure all inputs are passed into the transcript."
         );
@@ -1424,8 +1455,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("commitment", ristretto_type.clone()),
                 ("transcript", transcript_type.clone()),
             ],
-            FunctionHandler::Sync(commitment_eq_proof_verify),
-            150_000,
+            unsafe { FunctionHandler::sync_unchecked(commitment_eq_proof_verify) },
+            510_000,
             Some(Type::Bool),
             "Verifies equality between a ciphertext commitment and a plain commitment. It is up to the caller to ensure all inputs are passed into the transcript."
         );
@@ -1443,8 +1474,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 // Proof bits
                 ("n", Type::U8),
             ],
-            FunctionHandler::Sync(range_proof_verify_single),
-            1_500_000,
+            unsafe { FunctionHandler::sync_unchecked(range_proof_verify_single) },
+            750_000,
             Some(Type::Bool),
             "Verifies a range proof for a single commitment. It is up to the caller to ensure all inputs are passed into the transcript."
         );
@@ -1459,8 +1490,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 // Proof bits
                 ("n", Type::U8),
             ],
-            FunctionHandler::Sync(range_proof_verify_multiple),
-            1_515_000,
+            unsafe { FunctionHandler::sync_unchecked(range_proof_verify_multiple) },
+            750_000,
             Some(Type::Bool),
             "Verifies a range proof for multiple commitments. It is up to the caller to ensure all inputs are passed into the transcript."
         );
@@ -1478,8 +1509,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("eq_commitment_proof", commitment_equality_proof_type.clone()),
                 ("range_proof", range_proof_type.clone()),
             ],
-            FunctionHandler::Sync(arbitrary_range_proof_new),
-            500,
+            unsafe { FunctionHandler::sync_unchecked(arbitrary_range_proof_new) },
+            1_040,
             Some(arbitrary_range_proof_type.clone()),
             "Creates an arbitrary range proof wrapper from its components."
         );
@@ -1489,8 +1520,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "max_value",
             Some(arbitrary_range_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(arbitrary_range_proof_max_value),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(arbitrary_range_proof_max_value) },
+            550,
             Some(Type::U64),
             "Returns the maximum value covered by the arbitrary range proof."
         );
@@ -1500,8 +1531,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "delta_commitment",
             Some(arbitrary_range_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(arbitrary_range_proof_delta_commitment),
-            50,
+            unsafe { FunctionHandler::sync_unchecked(arbitrary_range_proof_delta_commitment) },
+            590,
             Some(ristretto_type.clone()),
             "Returns the delta commitment for the arbitrary range proof."
         );
@@ -1511,8 +1542,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "commitment_eq_proof",
             Some(arbitrary_range_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(arbitrary_range_proof_commitment_eq_proof),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(arbitrary_range_proof_commitment_eq_proof) },
+            630,
             Some(commitment_equality_proof_type.clone()),
             "Returns the commitment equality proof inside the arbitrary range proof."
         );
@@ -1522,8 +1553,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "range_proof",
             Some(arbitrary_range_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(arbitrary_range_proof_range_proof),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(arbitrary_range_proof_range_proof) },
+            770,
             Some(range_proof_type.clone()),
             "Returns the range proof inside the arbitrary range proof."
         );
@@ -1537,8 +1568,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("source_ciphertext", ciphertext_type.clone()),
                 ("transcript", transcript_type.clone()),
             ],
-            FunctionHandler::Sync(arbitrary_range_proof_verify),
-            1_600_000,
+            unsafe { FunctionHandler::sync_unchecked(arbitrary_range_proof_verify) },
+            9_950_000,
             Some(Type::Bool),
             "Verifies the arbitrary range proof for the source ciphertext."
         );
@@ -1556,8 +1587,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("eq_commitment_proof", commitment_equality_proof_type.clone()),
                 ("range_proof", range_proof_type.clone()),
             ],
-            FunctionHandler::Sync(ownership_proof_new),
-            500,
+            unsafe { FunctionHandler::sync_unchecked(ownership_proof_new) },
+            1_010,
             Some(ownership_proof_type.clone()),
             "Creates an ownership proof wrapper from its components."
         );
@@ -1567,8 +1598,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "amount",
             Some(ownership_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(ownership_proof_amount),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(ownership_proof_amount) },
+            560,
             Some(Type::U64),
             "Returns the amount claimed by the ownership proof."
         );
@@ -1578,8 +1609,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "commitment",
             Some(ownership_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(ownership_proof_commitment),
-            50,
+            unsafe { FunctionHandler::sync_unchecked(ownership_proof_commitment) },
+            590,
             Some(ristretto_type.clone()),
             "Returns the commitment claimed by the ownership proof."
         );
@@ -1589,8 +1620,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "commitment_eq_proof",
             Some(ownership_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(ownership_proof_commitment_eq_proof),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(ownership_proof_commitment_eq_proof) },
+            620,
             Some(commitment_equality_proof_type.clone()),
             "Returns the commitment equality proof inside the ownership proof."
         );
@@ -1600,8 +1631,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "range_proof",
             Some(ownership_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(ownership_proof_range_proof),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(ownership_proof_range_proof) },
+            770,
             Some(range_proof_type.clone()),
             "Returns the range proof inside the ownership proof."
         );
@@ -1615,8 +1646,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("source_ciphertext", ciphertext_type.clone()),
                 ("transcript", transcript_type.clone()),
             ],
-            FunctionHandler::Sync(ownership_proof_verify),
-            1_600_000,
+            unsafe { FunctionHandler::sync_unchecked(ownership_proof_verify) },
+            5_950_000,
             Some(Type::Bool),
             "Verifies the ownership proof for the source ciphertext."
         );
@@ -1632,8 +1663,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("amount", Type::U64),
                 ("commitment_eq_proof", commitment_equality_proof_type.clone()),
             ],
-            FunctionHandler::Sync(balance_proof_new),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(balance_proof_new) },
+            590,
             Some(balance_proof_type.clone()),
             "Creates a balance proof wrapper from its components."
         );
@@ -1643,8 +1674,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "amount",
             Some(balance_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(balance_proof_amount),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(balance_proof_amount) },
+            540,
             Some(Type::U64),
             "Returns the amount claimed by the balance proof."
         );
@@ -1654,8 +1685,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "commitment_eq_proof",
             Some(balance_proof_type.clone()),
             vec![],
-            FunctionHandler::Sync(balance_proof_commitment_eq_proof),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(balance_proof_commitment_eq_proof) },
+            610,
             Some(commitment_equality_proof_type.clone()),
             "Returns the commitment equality proof inside the balance proof."
         );
@@ -1669,8 +1700,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("source_ciphertext", ciphertext_type.clone()),
                 ("transcript", transcript_type.clone()),
             ],
-            FunctionHandler::Sync(balance_proof_verify),
-            1_600_000,
+            unsafe { FunctionHandler::sync_unchecked(balance_proof_verify) },
+            850_000,
             Some(Type::Bool),
             "Verifies the balance proof for the source ciphertext."
         );
@@ -1684,8 +1715,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("contract", hash_type.clone()),
             ],
-            FunctionHandler::Async(async_handler!(contract_new::<P>)),
-            1500,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(contract_new::<P>)) },
+            3_000,
             Some(Type::Optional(Box::new(contract_type.clone()))),
             "Loads a contract handle by hash, if available."
         );
@@ -1703,8 +1734,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 // Those funds are taken from the current contract
                 ("deposits", Type::Map(Box::new(hash_type.clone()), Box::new(Type::U64))),
             ],
-            FunctionHandler::Async(async_handler!(contract_call::<P>)),
-            750,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(contract_call::<P>)) },
+            1_500,
             Some(Type::Voidable(Box::new(Type::Any))),
             "Calls a callable chunk on this contract and optionally deposits funds."
         );
@@ -1718,8 +1749,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("chunk_id", Type::U16),
                 ("args", Type::Array(Box::new(Type::Any))),
             ],
-            FunctionHandler::Async(async_handler!(contract_delegate)),
-            100,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(contract_delegate)) },
+            200,
             Some(Type::Voidable(Box::new(Type::Any))),
             "Delegates a call to this contract so it runs as the caller's contract."
         );
@@ -1729,8 +1760,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_hash",
             Some(contract_type.clone()),
             vec![],
-            FunctionHandler::Sync(contract_get_hash),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(contract_get_hash) },
+            10,
             Some(hash_type.clone()),
             "Returns this contract hash."
         );
@@ -1749,9 +1780,9 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("use_contract_balance", Type::Bool),
                 ("topoheight", Type::U64),
             ],
-            FunctionHandler::Async(async_handler!(scheduled_execution_new_at_topoheight::<P>)),
+            unsafe { FunctionHandler::async_unchecked(async_handler!(scheduled_execution_new_at_topoheight::<P>)) },
             // Contains the hash computation cost
-            3500,
+            7_000,
             Some(Type::Optional(Box::new(scheduled_execution_type.clone()))),
             "Schedules a callback execution at a specific topoheight."
         );
@@ -1767,9 +1798,9 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("max_gas", Type::U64),
                 ("use_contract_balance", Type::Bool),
             ],
-            FunctionHandler::Async(async_handler!(scheduled_execution_new_at_block_end::<P>)),
+            unsafe { FunctionHandler::async_unchecked(async_handler!(scheduled_execution_new_at_block_end::<P>)) },
             // Contains the hash computation cost
-            3500,
+            7_000,
             Some(Type::Optional(Box::new(scheduled_execution_type.clone()))),
             "Schedules a callback execution at the end of the current block."
         );
@@ -1779,8 +1810,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_hash",
             Some(scheduled_execution_type.clone()),
             vec![],
-            FunctionHandler::Sync(scheduled_execution_get_hash),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(scheduled_execution_get_hash) },
+            10,
             Some(hash_type.clone()),
             "Returns the hash generated for the scheduled execution."
         );
@@ -1790,8 +1821,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_topoheight",
             Some(scheduled_execution_type.clone()),
             vec![],
-            FunctionHandler::Sync(scheduled_execution_get_topoheight),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(scheduled_execution_get_topoheight) },
+            10,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns the topoheight at which the execution is scheduled, if any."
         );
@@ -1801,8 +1832,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_max_gas",
             Some(scheduled_execution_type.clone()),
             vec![],
-            FunctionHandler::Sync(scheduled_execution_get_max_gas),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(scheduled_execution_get_max_gas) },
+            10,
             Some(Type::U64),
             "Returns the maximum gas allowed for the scheduled execution."
         );
@@ -1813,8 +1844,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_pending",
             scheduled_execution_type.clone(),
             vec![("topoheight", Type::Optional(Box::new(Type::U64)))],
-            FunctionHandler::Sync(scheduled_execution_get_pending),
-            1500,
+            unsafe { FunctionHandler::sync_unchecked(scheduled_execution_get_pending) },
+            3_000,
             Some(Type::Optional(Box::new(scheduled_execution_type.clone()))),
             "Returns a pending scheduled execution for the topoheight, if any."
         );
@@ -1830,8 +1861,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("amount", Type::U64),
                 ("use_contract_balance", Type::Bool)
             ],
-            FunctionHandler::Async(async_handler!(scheduled_execution_increase_max_gas::<P>)),
-            500,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(scheduled_execution_increase_max_gas::<P>)) },
+            1_000,
             Some(Type::Bool),
             "Increases the max gas for a pending scheduled execution."
         );
@@ -1844,8 +1875,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_contract_hash",
             None,
             vec![],
-            FunctionHandler::Sync(get_contract_hash),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(get_contract_hash) },
+            10,
             Some(hash_type.clone()),
             "Returns the hash of the currently executing contract."
         );
@@ -1855,8 +1886,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_contract_entry",
             None,
             vec![],
-            FunctionHandler::Sync(get_contract_entry),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(get_contract_entry) },
+            10,
             Some(hash_type.clone()),
             "Returns the initial contract hash used as the entry point."
         );
@@ -1867,8 +1898,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_contract_caller",
             None,
             vec![],
-            FunctionHandler::Sync(get_contract_caller),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(get_contract_caller) },
+            10,
             Some(Type::Optional(Box::new(hash_type.clone()))),
             "Returns the calling contract hash, if any."
         );
@@ -1878,8 +1909,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_deposit_for_asset",
             None,
             vec![("asset", hash_type.clone())],
-            FunctionHandler::Sync(get_deposit_for_asset),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(get_deposit_for_asset) },
+            10,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns the public deposit amount for the given asset, if any."
         );
@@ -1888,8 +1919,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_deposits",
             None,
             vec![],
-            FunctionHandler::Sync(get_deposits),
-            15,
+            unsafe { FunctionHandler::sync_unchecked(get_deposits) },
+            30,
             Some(Type::Map(Box::new(hash_type.clone()), Box::new(Type::U64))),
             "Returns all public deposits received by this invocation."
         );
@@ -1899,8 +1930,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_balance_for_asset",
             None,
             vec![("asset", hash_type.clone())],
-            FunctionHandler::Async(async_handler!(get_balance_for_asset::<P>)),
-            25,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(get_balance_for_asset::<P>)) },
+            50,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns the current contract balance for the given asset, if any."
         );
@@ -1913,8 +1944,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("contract", hash_type.clone()),
                 ("asset", hash_type.clone())
             ],
-            FunctionHandler::Async(async_handler!(get_contract_balance_for_asset::<P>)),
-            250,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(get_contract_balance_for_asset::<P>)) },
+            500,
             Some(Type::Optional(Box::new(Type::U64))),
             "Returns another contract's balance for the given asset, if any."
         );
@@ -1928,8 +1959,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("amount", Type::U64),
                 ("asset", hash_type.clone()),
             ],
-            FunctionHandler::Async(async_handler!(transfer::<P>)),
-            500,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(transfer::<P>)) },
+            1_000,
             Some(Type::Bool),
             "Transfers an asset from the current contract to an account."
         );
@@ -1943,8 +1974,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("amount", Type::U64),
                 ("asset", hash_type.clone()),
             ],
-            FunctionHandler::Async(async_handler!(transfer_contract::<P>)),
-            250,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(transfer_contract::<P>)) },
+            500,
             Some(Type::Bool),
             "Transfers an asset from the current contract to another contract."
         );
@@ -1957,8 +1988,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("amount", Type::U64),
                 ("asset", hash_type.clone()),
             ],
-            FunctionHandler::Async(async_handler!(burn::<P>)),
-            500,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(burn::<P>)) },
+            1_000,
             Some(Type::Bool),
             "Burns an asset amount from the current contract balance."
         );
@@ -1973,8 +2004,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("id", Type::U64),
                 ("data", Type::Any)
             ],
-            FunctionHandler::Sync(rpc_event_fn),
-            250,
+            unsafe { FunctionHandler::sync_unchecked(rpc_event_fn) },
+            500,
             None,
             "Records an RPC event for off-chain applications."
         );
@@ -1987,8 +2018,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("address", address_type.clone()),
                 ("asset", hash_type.clone())
             ],
-            FunctionHandler::Async(async_handler!(get_account_balance_for_asset::<P>)),
-            1000,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(get_account_balance_for_asset::<P>)) },
+            2_000,
             Some(Type::Optional(Box::new(Type::Tuples(vec![Type::U64, ciphertext_type.clone()])))),
             "Returns an account balance ciphertext and fetched topoheight for the asset, if any."
         );
@@ -1998,8 +2029,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_gas_usage",
             None,
             vec![],
-            FunctionHandler::Sync(get_gas_usage),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(get_gas_usage) },
+            2,
             Some(Type::U64),
             "Returns the current gas used by the execution."
         );
@@ -2009,8 +2040,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_gas_limit",
             None,
             vec![],
-            FunctionHandler::Sync(get_gas_limit),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(get_gas_limit) },
+            2,
             Some(Type::U64),
             "Returns the current VM gas limit."
         );
@@ -2021,8 +2052,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "increase_gas_limit",
             None,
             vec![("amount", Type::U64)],
-            FunctionHandler::Async(async_handler!(increase_gas_limit::<P>)),
-            250,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(increase_gas_limit::<P>)) },
+            500,
             Some(Type::Bool),
             "Increases the VM gas limit using current contract funds."
         );
@@ -2032,8 +2063,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_current_topoheight",
             None,
             vec![],
-            FunctionHandler::Sync(get_current_topoheight),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(get_current_topoheight) },
+            2,
             Some(Type::U64),
             "Returns the current execution topoheight."
         );
@@ -2044,8 +2075,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_caller",
             None,
             vec![],
-            FunctionHandler::Sync(get_caller),
-            20,
+            unsafe { FunctionHandler::sync_unchecked(get_caller) },
+            40,
             Some(Type::Optional(Box::new(address_type.clone()))),
             "Returns the caller account address, if any."
         );
@@ -2056,8 +2087,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_cost_per_asset",
             None,
             vec![],
-            FunctionHandler::Sync(get_cost_per_asset),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(get_cost_per_asset) },
+            2,
             Some(Type::U64),
             "Returns the asset creation cost in atomic units."
         );
@@ -2068,8 +2099,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_cost_per_scheduled_execution",
             None,
             vec![],
-            FunctionHandler::Sync(get_cost_per_scheduled_execution),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(get_cost_per_scheduled_execution) },
+            2,
             Some(Type::U64),
             "Returns the scheduled execution cost in atomic units."
         );
@@ -2082,8 +2113,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("contract", hash_type.clone()),
                 ("chunk_id", Type::U16)
             ],
-            FunctionHandler::Sync(is_contract_callable),
-            75,
+            unsafe { FunctionHandler::sync_unchecked(is_contract_callable) },
+            150,
             Some(Type::Bool),
             "Returns whether a contract chunk is callable under current permissions."
         );
@@ -2096,8 +2127,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("hash1", hash_type.clone()),
                 ("hash2", hash_type.clone())
             ],
-            FunctionHandler::Sync(xor_hashes),
-            50,
+            unsafe { FunctionHandler::sync_unchecked(xor_hashes) },
+            100,
             Some(hash_type.clone()),
             "Returns the bytewise XOR of two hashes."
         );
@@ -2109,8 +2140,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "new",
             btree_store_type.clone(),
             vec![("namespace", Type::Bytes)],
-            FunctionHandler::Sync(btree_store_new),
-            5,
+            unsafe { FunctionHandler::sync_unchecked(btree_store_new) },
+            10,
             Some(btree_store_type.clone()),
             "Creates a BTree store for the given namespace."
         );
@@ -2118,8 +2149,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "insert",
             Some(btree_store_type.clone()),
             vec![("key", Type::Bytes), ("value", Type::Any)],
-            FunctionHandler::Async(async_handler!(btree_store_insert::<P>)),
-            100,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(btree_store_insert::<P>)) },
+            200,
             None,
             "Inserts a key and value into the BTree store."
         );
@@ -2130,8 +2161,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get",
             Some(btree_store_type.clone()),
             vec![("key", Type::Bytes)],
-            FunctionHandler::Async(async_handler!(btree_store_get::<P>)),
-            75,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(btree_store_get::<P>)) },
+            150,
             Some(Type::Optional(Box::new(Type::Any))),
             "Returns the value for a unique key in the BTree store, if any."
         );
@@ -2142,8 +2173,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "delete",
             Some(btree_store_type.clone()),
             vec![("key", Type::Bytes)],
-            FunctionHandler::Async(async_handler!(btree_store_delete::<P>)),
-            75,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(btree_store_delete::<P>)) },
+            150,
             Some(Type::Bool),
             "Deletes a unique key from the BTree store."
         );
@@ -2155,8 +2186,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("bias", btree_seek_bias_type.clone()),
                 ("ascending", Type::Bool),
             ],
-            FunctionHandler::Async(async_handler!(btree_store_seek::<P>)),
-            100,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(btree_store_seek::<P>)) },
+            200,
             Some(Type::Tuples(vec![
                 btree_cursor_type.clone(),
                 Type::Optional(Box::new(entry_type.clone())),
@@ -2167,8 +2198,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "len",
             Some(btree_store_type.clone()),
             vec![],
-            FunctionHandler::Async(async_handler!(btree_store_len::<P>)),
-            25,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(btree_store_len::<P>)) },
+            50,
             Some(Type::U64),
             "Returns the number of entries in the BTree store."
         );
@@ -2180,8 +2211,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "next",
             Some(btree_cursor_type.clone()),
             vec![],
-            FunctionHandler::Async(async_handler!(btree_cursor_next::<P>)),
-            15,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(btree_cursor_next::<P>)) },
+            30,
             Some(Type::Optional(Box::new(entry_type.clone()))),
             "Returns the next cursor entry, if any."
         );
@@ -2189,8 +2220,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "delete",
             Some(btree_cursor_type.clone()),
             vec![],
-            FunctionHandler::Async(async_handler!(btree_cursor_delete::<P>)),
-            20,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(btree_cursor_delete::<P>)) },
+            40,
             Some(Type::Bool),
             "Deletes the current cursor entry."
         );
@@ -2207,8 +2238,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("asset", hash_type.clone()),
                 ("payload", Type::Any),
             ],
-            FunctionHandler::Async(async_handler!(transfer_payload::<P>)),
-            550,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(transfer_payload::<P>)) },
+            1_100,
             Some(Type::Bool),
             "Transfers an asset to an account with an attached payload."
         );
@@ -2218,8 +2249,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_decimals",
             Some(asset_type.clone()),
             vec![],
-            FunctionHandler::Sync(asset_get_decimals),
-            3,
+            unsafe { FunctionHandler::sync_unchecked(asset_get_decimals) },
+            6,
             Some(Type::U8),
             "Returns the decimal precision for the asset."
         );
@@ -2234,8 +2265,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 // parameters to give with this event
                 ("args", Type::Array(Box::new(Type::Any))),
             ],
-            FunctionHandler::Sync(emit_event_fn),
-            1000,
+            unsafe { FunctionHandler::sync_unchecked(emit_event_fn) },
+            2_000,
             None,
             "Emits a contract event with arguments for listeners."
         );
@@ -2251,8 +2282,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 // max gas to use when calling the event listener
                 ("max_gas", Type::U64),
             ],
-            FunctionHandler::Async(async_handler!(listen_event_fn::<P>)),
-            5000,
+            unsafe { FunctionHandler::async_unchecked(async_handler!(listen_event_fn::<P>)) },
+            10_000,
             Some(Type::Bool),
             "Registers the current contract as a listener for this contract's event."
         );
@@ -2262,8 +2293,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             "get_xelis_asset",
             None,
             vec![],
-            FunctionHandler::Sync(get_xelis_asset),
-            1,
+            unsafe { FunctionHandler::sync_unchecked(get_xelis_asset) },
+            2,
             Some(hash_type.clone()),
             "Returns the native XELIS asset hash."
         );
@@ -2278,8 +2309,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
                 ("commitment", ristretto_type.clone()),
                 ("handle", ristretto_type.clone()),
             ],
-            FunctionHandler::Sync(ciphertext_from),
-            50,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_from) },
+            1_670,
             Some(ciphertext_type.clone()),
             "Creates a ciphertext from commitment and handle points."
         );
@@ -2291,8 +2322,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("other", ciphertext_type.clone()),
             ],
-            FunctionHandler::Sync(ciphertext_add_ct),
-            9000,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_add_ct) },
+            46_000,
             None,
             "Adds another ciphertext to this ciphertext in place."
         );
@@ -2303,8 +2334,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("other", ciphertext_type.clone()),
             ],
-            FunctionHandler::Sync(ciphertext_sub_ct),
-            9000,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_sub_ct) },
+            46_000,
             None,
             "Subtracts another ciphertext from this ciphertext in place."
         );
@@ -2315,8 +2346,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("scalar", scalar_type.clone()),
             ],
-            FunctionHandler::Sync(ciphertext_add_scalar),
-            14_000,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_add_scalar) },
+            153_000,
             None,
             "Adds a scalar to this ciphertext in place."
         );
@@ -2327,8 +2358,8 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("scalar", scalar_type.clone()),
             ],
-            FunctionHandler::Sync(ciphertext_sub_scalar),
-            14_000,
+            unsafe { FunctionHandler::sync_unchecked(ciphertext_sub_scalar) },
+            153_000,
             None,
             "Subtracts a scalar from this ciphertext in place."
         );
@@ -2342,10 +2373,20 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
             vec![
                 ("bytes", Type::Bytes)
             ],
-            FunctionHandler::Sync(scalar_hash_from_bytes),
-            10000,
+            unsafe { FunctionHandler::sync_unchecked(scalar_hash_from_bytes) },
+            2_550,
             Some(scalar_type.clone()),
             "Hashes bytes into a scalar."
+        );
+
+        env.register_static_function_with_comment(
+            "sha256",
+            hash_type.clone(),
+            vec![("input", Type::Bytes)],
+            unsafe { FunctionHandler::sync_unchecked(sha256_fn) },
+            700,
+            Some(hash_type.clone()),
+            "Computes SHA-256 of the raw input bytes"
         );
     }
 
@@ -2353,17 +2394,17 @@ pub fn build_environment<P: for<'ty> ContractProvider<'ty>>(version: ContractVer
 }
 
 #[inline]
-pub fn provider_from_context<'a, 'ty, 'r, P: ContractProvider<'ty>>(context: &'a VMContext<'ty, 'r>) -> Result<&'a P, anyhow::Error> {
+pub fn provider_from_context<'a, 'ty, 'r, P: ContractProvider<'ty>>(context: &'a VMContext<'ty, 'r>) -> Result<&'a P, Error> {
     context.get::<P>().context("Provider not initialized")
 }
 
 #[inline]
-pub fn state_from_context<'a, 'ty, 'r>(context: &'a mut VMContext<'ty, 'r>) -> Result<&'a mut ChainState<'ty>, anyhow::Error> {
+pub fn state_from_context<'a, 'ty, 'r>(context: &'a mut VMContext<'ty, 'r>) -> Result<&'a mut ChainState<'ty>, Error> {
     context.get_mut::<ChainState>()
         .context("Chain state not initialized")
 }
 
-pub fn from_context<'a, 'ty, 'r, P: ContractProvider<'ty>>(context: &'a mut VMContext<'ty, 'r>) -> Result<(&'a P, &'a mut ChainState<'ty>), anyhow::Error> {
+pub fn from_context<'a, 'ty, 'r, P: ContractProvider<'ty>>(context: &'a mut VMContext<'ty, 'r>) -> Result<(&'a P, &'a mut ChainState<'ty>), Error> {
     let mut datas = context.get_disjoint_mut([&P::id(), &TypeId::of::<ChainState>()]);
 
     let provider: &P = datas[0]
@@ -2383,7 +2424,7 @@ pub fn from_context<'a, 'ty, 'r, P: ContractProvider<'ty>>(context: &'a mut VMCo
 
 // Function helper to get the balance for the given asset
 // This will first check in our current changes, then in the previous execution cache
-pub async fn get_balance_from_cache<'a, 'b: 'a, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash) -> Result<&'a mut Option<(VersionedState, u64)>, anyhow::Error> {
+pub async fn get_balance_from_cache<'a, 'b: 'a, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash) -> Result<&'a mut Option<(VersionedState, u64)>, Error> {
     Ok(match get_cache_for_contract(&mut state.changes.caches, state.global_caches, contract.clone(), state.block_version < BlockVersion::V6).balances.entry(asset.clone()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
@@ -2394,7 +2435,7 @@ pub async fn get_balance_from_cache<'a, 'b: 'a, 'ty, P: ContractProvider<'ty>>(p
 }
 
 // Function helper to get the mutable balance for the given asset
-pub async fn get_mut_balance_for_contract<'a, 'b: 'a, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash) -> Result<&'a mut (VersionedState, u64), anyhow::Error> {
+pub async fn get_mut_balance_for_contract<'a, 'b: 'a, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash) -> Result<&'a mut (VersionedState, u64), Error> {
     Ok(match get_cache_for_contract(&mut state.changes.caches, state.global_caches, contract.clone(), state.block_version < BlockVersion::V6).balances.entry(asset.clone()) {
         Entry::Occupied(entry) => entry.into_mut()
             .get_or_insert((VersionedState::New, 0)),
@@ -2429,12 +2470,12 @@ pub fn get_optional_cache_for_contract<'a>(caches: &'a HashMap<Hash, ContractCac
     }
 }
 
-pub async fn get_balance_from_provider<'ty, P: ContractProvider<'ty>>(provider: &P, topoheight: TopoHeight, contract: &Hash, asset: &Hash) -> Result<Option<(VersionedState, u64)>, anyhow::Error> {
+pub async fn get_balance_from_provider<'ty, P: ContractProvider<'ty>>(provider: &P, topoheight: TopoHeight, contract: &Hash, asset: &Hash) -> Result<Option<(VersionedState, u64)>, Error> {
     let balance = provider.get_contract_balance_for_asset(contract, asset, topoheight).await?;
     Ok(balance.map(|(topoheight, balance)| (VersionedState::FetchedAt(topoheight), balance)))
 }
 
-pub async fn get_optional_asset_from_cache<'a, 'b: 'a, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, asset: Hash) -> Result<&'a mut Option<AssetChanges>, anyhow::Error> {
+pub async fn get_optional_asset_from_cache<'a, 'b: 'a, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, asset: Hash) -> Result<&'a mut Option<AssetChanges>, Error> {
     Ok(match state.changes.assets.entry(asset.clone()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
@@ -2444,28 +2485,28 @@ pub async fn get_optional_asset_from_cache<'a, 'b: 'a, 'ty, P: ContractProvider<
     })
 }
 
-pub fn get_asset_changes_for_hash<'a>(state: &'a ChainState, hash: &'a Hash) -> Result<&'a AssetChanges, anyhow::Error> {
+pub fn get_asset_changes_for_hash<'a>(state: &'a ChainState, hash: &'a Hash) -> Result<&'a AssetChanges, Error> {
     state.changes.assets.get(hash)
         .map(|v| v.as_ref())
         .flatten()
         .context("Asset not found in cache")
 }
 
-pub fn get_asset_changes_for_hash_mut<'a>(state: &'a mut ChainState, hash: &'a Hash) -> Result<&'a mut AssetChanges, anyhow::Error> {
+pub fn get_asset_changes_for_hash_mut<'a>(state: &'a mut ChainState, hash: &'a Hash) -> Result<&'a mut AssetChanges, Error> {
     state.changes.assets.get_mut(hash)
         .map(|v| v.as_mut())
         .flatten()
         .context("Asset not found in cache")
 }
 
-pub async fn get_asset_from_cache<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, asset: Hash) -> Result<&'a mut AssetChanges, anyhow::Error> {
+pub async fn get_asset_from_cache<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, asset: Hash) -> Result<&'a mut AssetChanges, Error> {
     get_optional_asset_from_cache(provider, state, asset).await?
         .as_mut()
         .context("Asset not found for provided hash")
 }
 
 // Record a burn in the asset supply
-pub async fn record_burned_asset<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash, amount: u64) -> Result<(), anyhow::Error> {
+pub async fn record_burned_asset<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash, amount: u64) -> Result<(), Error> {
     log!(state.log_level, "Burning {} of asset {} from contract {}", amount, asset, contract);
     let changes = get_asset_from_cache(provider, state, asset.clone()).await?;
 
@@ -2483,7 +2524,7 @@ pub async fn record_burned_asset<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider
 }
 
 // Check if the contract has enough balance for the given asset and amount
-pub async fn has_enough_balance_for_contract<'ty, P: ContractProvider<'ty>>(provider: &P, state: &mut ChainState<'_>, contract: Hash, asset: Hash, amount: u64) -> Result<bool, anyhow::Error> {
+pub async fn has_enough_balance_for_contract<'ty, P: ContractProvider<'ty>>(provider: &P, state: &mut ChainState<'_>, contract: Hash, asset: Hash, amount: u64) -> Result<bool, Error> {
     let log_level = state.log_level;
     let balance_opt = get_balance_from_cache(provider, state, contract.clone(), asset).await?;
 
@@ -2496,7 +2537,7 @@ pub async fn has_enough_balance_for_contract<'ty, P: ContractProvider<'ty>>(prov
 }
 
 // Record a balance charge for the given contract and asset
-pub async fn record_balance_charge<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash, amount: u64) -> Result<(), anyhow::Error> {
+pub async fn record_balance_charge<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash, amount: u64) -> Result<(), Error> {
     log!(state.log_level, "Charging {} of asset {} from contract {}", amount, asset, contract);
     let (state, balance) = get_mut_balance_for_contract(provider, state, contract, asset).await?;
 
@@ -2508,7 +2549,7 @@ pub async fn record_balance_charge<'a, 'b, 'ty, P: ContractProvider<'ty>>(provid
 }
 
 // Record a balance credit for the given contract and asset
-pub async fn record_balance_credit<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash, amount: u64) -> Result<(), anyhow::Error> {
+pub async fn record_balance_credit<'a, 'b, 'ty, P: ContractProvider<'ty>>(provider: &P, state: &'a mut ChainState<'b>, contract: Hash, asset: Hash, amount: u64) -> Result<(), Error> {
     log!(state.log_level, "Crediting {} of asset {} to contract {}", amount, asset, contract);
     let (state, balance) = get_mut_balance_for_contract(provider, state, contract, asset).await?;
 
@@ -2526,46 +2567,12 @@ pub async fn record_account_balance_credit<'a, 'b>(
     address: Address,
     asset: Hash,
     amount: u64,
-    payload: Option<ValueCell>,
-) -> Result<(), anyhow::Error> {
+    payload: Option<OwnedValue>,
+) -> Result<(), Error> {
     log!(state.log_level, "Transferring {} of asset {} from contract {} to {}{}", amount, asset, from_contract, address, if payload.is_some() { " with payload" } else { "" });
     let key = address.to_public_key();
 
-    // Aggregated transfers for this address
-    // this is easier to apply at the end of the execution
-    match state.changes.tracker.aggregated_transfers.entry(key.clone())
-        .or_insert_with(HashMap::new)
-        .entry(asset.clone())
-    {
-        Entry::Occupied(mut entry) => {
-            *entry.get_mut() = entry.get().checked_add(amount)
-                .context("Overflow while aggregating contract transfer")?;
-        },
-        Entry::Vacant(entry) => {
-            entry.insert(amount);
-        }
-    }
-
-    // The caller hash (either scheduled execution or TX contract call)
-    let caller = state.caller.get_hash()
-        .as_ref()
-        .clone();
-
-    // Detailed transfers from contract to address for better outputs tracking
-    match state.changes.tracker.contracts_transfers.entry((caller, from_contract.clone()))
-        .or_insert_with(HashMap::new)
-        .entry(key.clone())
-        .or_insert_with(HashMap::new)
-        .entry(asset.clone())
-    {
-        Entry::Occupied(mut entry) => {
-            *entry.get_mut() = entry.get().checked_add(amount)
-                .context("Overflow while aggregating contract output")?;
-        },
-        Entry::Vacant(entry) => {
-            entry.insert(amount);
-        }
-    }
+    state.changes.tracker.track_transfer(state.caller.get_hash().into_owned(), &from_contract, &key, &asset, amount)?;
 
     // Add the output
     state.logs.push(match payload {
@@ -2578,7 +2585,7 @@ pub async fn record_account_balance_credit<'a, 'b>(
 
 // Take from the available gas fee and increase the state gas fee allowance
 // this will be reduced from the final used gas to prevent double charging
-pub fn record_gas_allowance<'ty, 'r>(context: &mut VMContext<'ty, 'r>, amount: u64) -> Result<(), anyhow::Error> {
+pub fn record_gas_allowance<'ty, 'r>(context: &mut VMContext<'ty, 'r>, amount: u64) -> Result<(), Error> {
     {
         let current_gas_usage = context.current_gas_usage();
         let current_gas_limit = context.get_gas_limit();
@@ -2598,12 +2605,12 @@ pub fn record_gas_allowance<'ty, 'r>(context: &mut VMContext<'ty, 'r>, amount: u
                 .context("Overflow while reserving gas allowance")?;
 
             if usage_with_allowance > original_gas_limit {
-                return Err(EnvironmentError::Static("gas allowance exceeds original execution gas limit").into())
+                return Err(Error::new(EnvironmentError::Static("gas allowance exceeds original execution gas limit")))
             }
         }
     }
 
-    context.increase_gas_usage(amount)?;
+    context.increase_gas_usage(amount).map_err(Error::new)?;
 
     let state = state_from_context(context)?;
     log!(state.log_level, "Reserving {} gas allowance", amount);
@@ -2613,7 +2620,7 @@ pub fn record_gas_allowance<'ty, 'r>(context: &mut VMContext<'ty, 'r>, amount: u
     Ok(())
 }
 
-pub async fn get_asset_from_provider<'ty, P: ContractProvider<'ty>>(provider: &P, topoheight: TopoHeight, asset: &Hash) -> Result<Option<AssetChanges>, anyhow::Error> {
+pub async fn get_asset_from_provider<'ty, P: ContractProvider<'ty>>(provider: &P, topoheight: TopoHeight, asset: &Hash) -> Result<Option<AssetChanges>, Error> {
     match provider.load_asset_data(asset, topoheight).await? {
         Some((topo, data)) => {
             let (supply_topo, supply) = provider.load_asset_circulating_supply(asset, topoheight).await?;
@@ -2627,16 +2634,16 @@ pub async fn get_asset_from_provider<'ty, P: ContractProvider<'ty>>(provider: &P
     }
 }
 
-fn rpc_event_fn(_: FnInstance, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn rpc_event_fn(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let data = params.remove(1);
     let id = params.remove(0)
-        .as_u64()?;
+        .as_u64(heap)?;
 
     let state: &ChainState = context.get()
         .context("Chain state not found")?;
     log!(state.log_level, "Contract {} registering RPC event {}", metadata.metadata.contract_executor, id);
 
-    let constant = data.into_owned();
+    let constant = export_contract_value(data, heap)?;
 
     let size = constant.size();
     let cost = FEE_PER_BYTE_OF_EVENT_DATA * size as u64;
@@ -2657,23 +2664,23 @@ fn rpc_event_fn(_: FnInstance, mut params: FnParams, metadata: &ModuleMetadata<'
     Ok(SysCallResult::None)
 }
 
-fn emit_event_fn(_: FnInstance, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let args: Vec<ValueCell> = params.remove(1)
-        .into_owned()
-        .to_vec()?
-        .into_iter()
-        .map(|v| v.into_owned())
-        .collect();
+fn emit_event_fn(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let args = export_contract_parameters(params.remove(1), heap)?;
 
     let id = params.remove(0)
-        .as_u64()?;
+        .as_u64(heap)?;
 
     let state = state_from_context(context)?;
-
     if state.block_version >= BlockVersion::V7 {
+        // Parameters are kept in memory until the end of the VM call
+        // and are given to every listener of this event
         let args_size = args.iter()
             .map(|arg| arg.size())
             .sum::<usize>();
+        if args_size > MAX_VALUE_SIZE {
+            return Err(EnvironmentError::Static("event parameters size exceeds allowed limit"))
+        }
+
         context.increase_gas_usage(FEE_PER_BYTE_OF_EVENT_DATA * args_size as u64)?;
     }
 
@@ -2697,17 +2704,25 @@ fn emit_event_fn(_: FnInstance, mut params: FnParams, metadata: &ModuleMetadata<
 // Listen to an event from a contract
 // Once triggered, it will call the given chunk_id with the event parameters
 // with allocated gas and will be removed from the listeners after being called
-async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance<'a>, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let contract = zelf?
-        .as_opaque_type::<OpaqueContract>()?
+        .as_opaque_type::<OpaqueContract>(heap)?
         .hash
         .clone();
 
     let max_gas = params.remove(2)
-        .as_u64()?;
+        .as_u64(heap)?;
 
-    if max_gas == 0 {
-        return Err(EnvironmentError::Static("max_gas must be greater than zero"))
+    // From V7, a registration has a minimum gas and a cost
+    let charge_registration = state_from_context(context)?.block_version >= BlockVersion::V7;
+    let min_gas = if charge_registration {
+        EVENT_LISTENER_MIN_GAS
+    } else {
+        1
+    };
+
+    if max_gas < min_gas {
+        return Err(EnvironmentError::Static("max_gas is below minimum allowed"))
     }
 
     if max_gas > MAX_GAS_USAGE_PER_TX {
@@ -2715,15 +2730,15 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
     }
 
     let chunk_id = params.remove(1)
-        .as_u16()?;
+        .as_u16(heap)?;
 
     // Check if the chunk_id is valid and callable
-    if !metadata.module.is_callable_chunk(chunk_id as _) {
-        return Ok(SysCallResult::Return(Primitive::Null.into()));
+    if !metadata.module.is_callable_chunk(chunk_id as usize) {
+        return Ok(SysCallResult::Return(Primitive::Boolean(false).into()));
     }
 
     let event_id = params.remove(0)
-        .as_u64()?;
+        .as_u64(heap)?;
 
     let (provider, state) = from_context::<P>(context)?;
     let log_level = state.log_level;
@@ -2731,8 +2746,20 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
     let account_source = state.caller.get_source().cloned();
     let block_version = state.block_version;
 
+    let cache = get_cache_for_contract(&mut state.changes.caches, state.global_caches, metadata.metadata.contract_executor.clone(), state.block_version < BlockVersion::V6);
+
+    let key = (contract.clone(), event_id);
+    // Event is already registered in our cache
+    if cache.events_listeners.contains(&key) {
+        return Ok(Primitive::Boolean(false).into());
+    }
+
+    // If our previous registration was consumed in this block, the storage
+    // still reports it until the block is finalized: don't rely on it
+    let consumed = cache.events_consumed.contains(&key);
+
     // check from storage that we're not already registered
-    if provider.has_contract_callback_for_event(
+    if !consumed && provider.has_contract_callback_for_event(
         &contract,
         event_id,
         &metadata.metadata.contract_executor,
@@ -2741,17 +2768,31 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
         return Ok(Primitive::Boolean(false).into());
     }
 
-    let cache = get_cache_for_contract(&mut state.changes.caches, state.global_caches, metadata.metadata.contract_executor.clone(), state.block_version < BlockVersion::V6);
+    // The registration is stored until the event is emitted:
+    // pay its storage (emitter, event id, listener and registration)
+    // and the VM call it will trigger.
+    // Every source variant has the same serialized size, so the cost
+    // is known before choosing which one pays
+    let extra_cost = if charge_registration {
+        let stored_size = contract.size()
+            + event_id.size()
+            + metadata.metadata.contract_executor.size()
+            + EventCallbackRegistration::new(chunk_id, max_gas, Source::Contract(metadata.metadata.contract_executor.clone())).size()
+            + 8; // Preserve the V7 charge for the former serialized max_gas field.
 
-    // Event is already registered in our cache
-    if cache.events_listeners.contains(&(contract.clone(), event_id)) {
-        return Ok(Primitive::Boolean(false).into());
-    }
+        (stored_size as u64).checked_mul(FEE_PER_BYTE_STORED_CONTRACT)
+            .and_then(|cost| cost.checked_add(COST_PER_EVENT_LISTENER))
+            .ok_or(EnvironmentError::GasOverflow)?
+    } else {
+        0
+    };
 
     let source = match account_source {
         Some(source) => {
-            // Transaction calls reserve the callback gas from the transaction gas pool.
+            // Transaction calls reserve the callback gas from the transaction gas pool
+            // and pay the registration as gas
             record_gas_allowance(context, max_gas)?;
+            context.increase_gas_usage(extra_cost)?;
             if block_version >= BlockVersion::V7 {
                 Source::AccountBalance(source)
             } else {
@@ -2766,24 +2807,35 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
                 // Scheduled executions and event callbacks have their own prepaid gas
                 // sources. Do not reallocate that gas and refund it at the same time:
                 // callbacks registered from those contexts are funded by the listener
-                // contract balance instead.
+                // contract balance instead, registration included, so a callback can
+                // re-register itself without having to reserve gas for it.
+                let total_cost = max_gas.checked_add(extra_cost)
+                    .ok_or(EnvironmentError::GasOverflow)?;
+
                 let (provider, state) = from_context::<P>(context)?;
                 if !has_enough_balance_for_contract(
                     provider,
                     state,
                     metadata.metadata.contract_executor.clone(),
                     XELIS_ASSET,
-                    max_gas,
+                    total_cost,
                 ).await? {
                     return Ok(Primitive::Boolean(false).into());
                 }
+
+                // Split the registration cost like any gas fee
+                let burned_part = calculate_burned_extra_cost(extra_cost)?;
+                record_burned_asset(provider, state, metadata.metadata.contract_executor.clone(), XELIS_ASSET, burned_part).await?;
+
+                state.changes.extra_gas_fee = (extra_cost - burned_part).checked_add(state.changes.extra_gas_fee)
+                    .ok_or(EnvironmentError::GasOverflow)?;
 
                 record_balance_charge(
                     provider,
                     state,
                     metadata.metadata.contract_executor.clone(),
                     XELIS_ASSET,
-                    max_gas,
+                    total_cost,
                 ).await?;
 
                 Source::ContractBalance(metadata.metadata.contract_executor.clone())
@@ -2808,37 +2860,37 @@ async fn listen_event_fn<'a, 'ty, 'r, P: ContractProvider<'ty>>(zelf: FnInstance
     Ok(Primitive::Boolean(true).into())
 }
 
-fn get_xelis_asset(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    Ok(SysCallResult::Return(Primitive::Opaque(OpaqueWrapper::new(XELIS_ASSET.clone())).into()))
+fn get_xelis_asset(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    Ok(SysCallResult::Return(RuntimeValue::Opaque(XELIS_ASSET.clone().into()).into()))
 }
 
-fn println_fn(_: FnInstance, params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn println_fn(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let state = state_from_context(context)?;
-    log!(state.log_level, "[{}#{}]: {}", state.entry_contract, metadata.metadata.contract_executor, params[0].as_ref());
+    log!(state.log_level, "[{}#{}]: {}", state.entry_contract, metadata.metadata.contract_executor, params[0].as_ref(heap).display(heap));
 
     Ok(SysCallResult::None)
 }
 
-fn debug_fn(_: FnInstance, params: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn debug_fn(_: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let state = state_from_context(context)?;
-    log!(state.log_level, "{:?}", params[0].as_ref());
+    log!(state.log_level, "{}", params[0].as_ref(heap).display(heap));
 
     Ok(SysCallResult::None)
 }
 
-fn get_contract_hash(_: FnInstance, _: FnParams, metadata: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    Ok(SysCallResult::Return(Primitive::Opaque(OpaqueWrapper::new(metadata.metadata.contract_executor.clone())).into()))
+fn get_contract_hash(_: FnInstance, _: FnParams<'_>, metadata: &ModuleMetadata<'_>, _: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    Ok(SysCallResult::Return(RuntimeValue::Opaque(metadata.metadata.contract_executor.clone().into()).into()))
 }
 
-fn get_contract_entry(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn get_contract_entry(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let state = state_from_context(context)?;
-    Ok(SysCallResult::Return(Primitive::Opaque(OpaqueWrapper::new(state.entry_contract.as_ref().clone())).into()))
+    Ok(SysCallResult::Return(RuntimeValue::Opaque(state.entry_contract.as_ref().clone().into()).into()))
 }
 
-fn get_contract_caller(_: FnInstance, _: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn get_contract_caller(_: FnInstance, _: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     // For inter-contract calls (contract A calls contract B), metadata carries the direct caller.
     if let Some(caller) = metadata.metadata.contract_caller.as_ref() {
-        return Ok(SysCallResult::Return(Primitive::Opaque(OpaqueWrapper::new(caller.clone())).into()));
+        return Ok(SysCallResult::Return(RuntimeValue::Opaque(caller.clone().into()).into()));
     }
 
     // For event callbacks, the emitting contract acts as the logical caller.
@@ -2846,86 +2898,82 @@ fn get_contract_caller(_: FnInstance, _: FnParams, metadata: &ModuleMetadata<'_>
     // that would return the TX hash rather than the contract that emitted the event.
     let state = state_from_context(context)?;
     if let ContractCaller::EventCallback(_, emitting_contract) = &state.caller {
-        return Ok(SysCallResult::Return(Primitive::Opaque(OpaqueWrapper::new(emitting_contract.as_ref().clone())).into()));
+        return Ok(SysCallResult::Return(RuntimeValue::Opaque(emitting_contract.as_ref().clone().into()).into()));
     }
 
-    Ok(SysCallResult::Return(ValueCell::default().into()))
+    Ok(SysCallResult::Return(RuntimeValue::default().into()))
 }
 
-fn get_deposit_for_asset(_: FnInstance, params: FnParams, metadata: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let param = params[0].as_ref();
+fn get_deposit_for_asset(_: FnInstance, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let param = params[0].as_ref(heap);
     let asset: &Hash = param
         .as_opaque_type()
         .context("invalid asset")?;
 
     let value = match metadata.metadata.deposits.get(asset) {
-        Some(ContractDeposit::Public(amount)) => Primitive::U64(*amount).into(),
-        _ => ValueCell::default()
+        Some(ContractDeposit::Public(amount)) => Primitive::Integer(PrimitiveInteger::U64(*amount)).into(),
+        _ => RuntimeValue::default()
     };
 
     Ok(SysCallResult::Return(value.into()))
 }
 
-fn get_deposits(_: FnInstance, _: FnParams, metadata: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let mut map = IndexMap::new();
+fn get_deposits(_: FnInstance, _: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let mut map = RuntimeMap::new();
 
     for (asset, deposit) in metadata.metadata.deposits.iter() {
         if let ContractDeposit::Public(amount) = deposit {
-            let key = Primitive::Opaque(asset.clone().into()).into();
-            let value = Primitive::U64(*amount).into();
-            map.insert(key, value);
+            let key = OwnedValue::Opaque(asset.clone().into());
+            let value = heap.insert(Primitive::Integer(PrimitiveInteger::U64(*amount)).into());
+            map.insert(key, value, context)?;
         }
     }
 
-    Ok(SysCallResult::Return(ValueCell::Map(Box::new(map)).into()))
+    Ok(SysCallResult::Return(RuntimeValue::Map(Box::new(map)).into()))
 }
 
 // Get the current contract balance for the given asset
-async fn get_balance_for_asset<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+async fn get_balance_for_asset<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let (provider, state) = from_context::<P>(context)?;
 
-    let asset: Hash = params.remove(0)
-        .into_owned()
+    let asset: Hash = params.remove(0).into_owned(heap)?
         .into_opaque_type()?;
 
     log!(state.log_level, "Contract {} reading its balance for asset {}", metadata.metadata.contract_executor, asset);
 
-    let balance: ValueCell = get_balance_from_cache(provider, state, metadata.metadata.contract_executor.clone(), asset).await?
-        .map(|(_, v)| Primitive::U64(v).into())
+    let balance: RuntimeValue = get_balance_from_cache(provider, state, metadata.metadata.contract_executor.clone(), asset).await?
+        .map(|(_, v)| Primitive::Integer(PrimitiveInteger::U64(v)).into())
         .unwrap_or_default();
 
     Ok(SysCallResult::Return(balance.into()))
 }
 
 // Get the balance for the given contract and asset
-async fn get_contract_balance_for_asset<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, mut params: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+async fn get_contract_balance_for_asset<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let (provider, state) = from_context::<P>(context)?;
 
-    let asset: Hash = params.remove(1)
-        .into_owned()
+    let asset: Hash = params.remove(1).into_owned(heap)?
         .into_opaque_type()?;
 
-    let contract: Hash = params.remove(0)
-        .into_owned()
+    let contract: Hash = params.remove(0).into_owned(heap)?
         .into_opaque_type()?;
 
     log!(state.log_level, "Reading balance for contract {} and asset {}", contract, asset);
 
-    let balance: ValueCell = get_balance_from_cache(provider, state, contract, asset).await?
-        .map(|(_, v)| Primitive::U64(v).into())
+    let balance: RuntimeValue = get_balance_from_cache(provider, state, contract, asset).await?
+        .map(|(_, v)| Primitive::Integer(PrimitiveInteger::U64(v)).into())
         .unwrap_or_default();
 
     Ok(SysCallResult::Return(balance.into()))
 }
 
-async fn transfer_internal<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, payload: bool) -> Result<bool, EnvironmentError> {
+async fn transfer_internal<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, payload: bool, heap: &mut Heap) -> Result<bool, EnvironmentError> {
     let state = state_from_context(context)?;
     let log_level = state.log_level;
     log!(log_level, "Contract {} transfer called (payload: {})", metadata.metadata.contract_executor, payload);
 
     let payload = if payload {
-        let payload = params.remove(3)
-            .into_owned();
+        let payload = export_contract_value(params.remove(3), heap)?;
 
         if !payload.is_json_serializable() || !payload.is_serializable() {
             log!(log_level, "Payload is not serializable");
@@ -2945,16 +2993,13 @@ async fn transfer_internal<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<
         None
     };
 
-    let asset: Hash = params.remove(2)
-        .into_owned()
+    let asset: Hash = params.remove(2).into_owned(heap)?
         .into_opaque_type()?;
 
-    let amount = params.remove(1)
-        .into_owned()
+    let amount = heap.export(params.remove(1))?
         .to_u64()?;
 
-    let destination: Address = params.remove(0)
-        .into_owned()
+    let destination: Address = params.remove(0).into_owned(heap)?
         .into_opaque_type()?;
 
     log!(log_level, "Contract {} transferring {} of asset {} to {}", metadata.metadata.contract_executor, amount, asset, destination);
@@ -2997,31 +3042,28 @@ async fn transfer_internal<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<
     Ok(true)
 }
 
-async fn transfer<'a, 'ty, 'r, P: ContractProvider<'ty>>(instance: FnInstance<'a>, params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
-    transfer_internal::<P>(instance, params, metadata, context, false).await
+async fn transfer<'a, 'ty, 'r, P: ContractProvider<'ty>>(instance: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    transfer_internal::<P>(instance, params, metadata, context, false, heap).await
         .map(|v| SysCallResult::Return(Primitive::Boolean(v).into()))
 }
 
-async fn transfer_payload<'a, 'ty, 'r, P: ContractProvider<'ty>>(instance: FnInstance<'a>, params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
-    transfer_internal::<P>(instance, params, metadata, context, true).await
+async fn transfer_payload<'a, 'ty, 'r, P: ContractProvider<'ty>>(instance: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    transfer_internal::<P>(instance, params, metadata, context, true, heap).await
         .map(|v| SysCallResult::Return(Primitive::Boolean(v).into()))
 }
 
-async fn transfer_contract<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+async fn transfer_contract<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let state = state_from_context(context)?;
     let log_level = state.log_level;
     log!(log_level, "Contract {} transfer_contract called", metadata.metadata.contract_executor);
 
-    let asset: Hash = params.remove(2)
-        .into_owned()
+    let asset: Hash = params.remove(2).into_owned(heap)?
         .into_opaque_type()?;
 
-    let amount = params.remove(1)
-        .into_owned()
+    let amount = heap.export(params.remove(1))?
         .to_u64()?;
 
-    let destination: Hash = params.remove(0)
-        .into_owned()
+    let destination: Hash = params.remove(0).into_owned(heap)?
         .into_opaque_type()?;
     log!(log_level, "Contract {} transferring {} of asset {} to contract {}", metadata.metadata.contract_executor, amount, asset, destination);
     {
@@ -3056,15 +3098,13 @@ async fn transfer_contract<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<
     Ok(SysCallResult::Return(Primitive::Boolean(true).into()))
 }
 
-async fn burn<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, mut params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+async fn burn<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let (provider, state) = from_context::<P>(context)?;
     let log_level = state.log_level;
 
-    let asset: Hash = params.remove(1)
-        .into_owned()
+    let asset: Hash = params.remove(1).into_owned(heap)?
         .into_opaque_type()?;
-    let amount = params.remove(0)
-        .into_owned()
+    let amount = heap.export(params.remove(0))?
         .to_u64()?;
 
     log!(log_level, "Contract {} burning {} of asset {}", metadata.metadata.contract_executor, amount, asset);
@@ -3091,42 +3131,40 @@ async fn burn<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, mut para
     Ok(SysCallResult::Return(Primitive::Boolean(true).into()))
 }
 
-async fn get_account_balance_for_asset<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, mut params: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+async fn get_account_balance_for_asset<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let (provider, state) = from_context::<P>(context)?;
 
-    let asset: Hash = params.remove(1)
-        .into_owned()
+    let asset: Hash = params.remove(1).into_owned(heap)?
         .into_opaque_type()?;
 
-    let address: Address = params.remove(0)
-        .into_owned()
+    let address: Address = params.remove(0).into_owned(heap)?
         .into_opaque_type()?;
 
     log!(state.log_level, "Reading account {} balance for asset {}", address, asset);
 
     let balance = provider.get_account_balance_for_asset(address.get_public_key(), &asset, state.topoheight).await?
-        .map(|(topoheight, ciphertext)| ValueCell::Object(vec![
-            Primitive::U64(topoheight).into(),
-            Primitive::Opaque(ciphertext.into()).into()
+        .map(|(topoheight, ciphertext)| RuntimeValue::Object(vec![
+            heap.insert(Primitive::Integer(PrimitiveInteger::U64(topoheight)).into()),
+            heap.insert(ciphertext.into())
         ]))
         .unwrap_or_default();
 
     Ok(SysCallResult::Return(balance.into()))
 }
 
-fn get_gas_usage(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn get_gas_usage(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let gas = context.current_gas_usage();
-    Ok(SysCallResult::Return(Primitive::U64(gas).into()))
+    Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U64(gas)).into()))
 }
 
-fn get_gas_limit(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn get_gas_limit(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let gas = context.get_gas_limit();
-    Ok(SysCallResult::Return(Primitive::U64(gas).into()))
+    Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U64(gas)).into()))
 }
 
 // Increase the gas limit using contract balance
-async fn increase_gas_limit<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
-    let amount = params[0].as_u64()?;
+async fn increase_gas_limit<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance<'a>, params: FnParams<'_>, metadata: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    let amount = params[0].as_u64(heap)?;
     let log_level = context.get::<ChainState>()
         .map(|state| state.log_level)
         .context("ChainState not present in Context")?;
@@ -3204,45 +3242,45 @@ async fn increase_gas_limit<'a, 'ty, 'r, P: ContractProvider<'ty>>(_: FnInstance
     Ok(SysCallResult::Return(Primitive::Boolean(true).into()))
 }
 
-fn get_current_topoheight(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn get_current_topoheight(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let state: &ChainState = context.get()
         .context("ChainState not present in Context")?;
 
-    Ok(SysCallResult::Return(Primitive::U64(state.topoheight).into()))
+    Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U64(state.topoheight)).into()))
 }
 
 // Returns the address that called this contract if any
-fn get_caller(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext) -> FnReturnType<ContractMetadata> {
+fn get_caller(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let state: &ChainState = context.get()
         .context("ChainState not present in Context")?;
 
     let mainnet = state.mainnet;
     if let Some(source) = state.caller.get_source() {
         let address = source.as_address(mainnet);
-        return Ok(SysCallResult::Return(Primitive::Opaque(address.into()).into()));
+        return Ok(SysCallResult::Return(RuntimeValue::Opaque(address.into()).into()));
     }
 
     Ok(SysCallResult::Return(Primitive::Null.into()))
 }
 
-fn get_cost_per_asset(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    Ok(SysCallResult::Return(Primitive::U64(COST_PER_ASSET).into()))
+fn get_cost_per_asset(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U64(COST_PER_ASSET)).into()))
 }
 
-fn get_cost_per_scheduled_execution(_: FnInstance, _: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    Ok(SysCallResult::Return(Primitive::U64(COST_PER_SCHEDULED_EXECUTION).into()))
+fn get_cost_per_scheduled_execution(_: FnInstance, _: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, _heap: &mut Heap) -> FnReturnType<ContractMetadata> {
+    Ok(SysCallResult::Return(Primitive::Integer(PrimitiveInteger::U64(COST_PER_SCHEDULED_EXECUTION)).into()))
 }
 
-fn is_contract_callable<'a, 'ty, 'r>(_: FnInstance<'a>, params: FnParams, _: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+fn is_contract_callable<'a, 'ty, 'r>(_: FnInstance<'a>, params: FnParams<'_>, _: &ModuleMetadata<'_>, context: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let state: &ChainState = context.get()
         .context("chain state not found")?;
 
     let contract: &Hash = params[0]
-        .as_ref()
+        .as_ref(heap)
         .as_opaque_type()?;
 
     let chunk_id = params[1]
-        .as_ref()
+        .as_ref(heap)
         .to_u16()?;
 
     let callable = state.permission.allows(contract, chunk_id);
@@ -3250,20 +3288,19 @@ fn is_contract_callable<'a, 'ty, 'r>(_: FnInstance<'a>, params: FnParams, _: &Mo
     Ok(SysCallResult::Return(Primitive::Boolean(callable).into()))
 }
 
-fn xor_hashes<'a, 'ty, 'r>(_: FnInstance<'a>, params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext<'ty, 'r>) -> FnReturnType<ContractMetadata> {
+fn xor_hashes<'a, 'ty, 'r>(_: FnInstance<'a>, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext<'ty, 'r>, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let hash1: &Hash = params[0]
-        .as_ref()
+        .as_ref(heap)
         .as_opaque_type()?;
 
     let hash2: &Hash = params[1]
-        .as_ref()
+        .as_ref(heap)
         .as_opaque_type()?;
-
 
     let mut bytes = [0u8; 32];
     for (out, (a, b)) in bytes.iter_mut().zip(hash1.as_bytes().iter().zip(hash2.as_bytes().iter())) {
         *out = a ^ b;
     }
 
-    Ok(SysCallResult::Return(Primitive::Opaque(Hash::new(bytes).into()).into()))
+    Ok(SysCallResult::Return(RuntimeValue::Opaque(Hash::new(bytes).into()).into()))
 }

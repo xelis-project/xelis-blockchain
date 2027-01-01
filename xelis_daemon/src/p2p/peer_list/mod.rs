@@ -19,9 +19,19 @@ use x25519_dalek::PublicKey;
 use bytes::Bytes;
 use log::{info, debug, trace, error};
 use xelis_common::{
+    serializer::{
+        DecodeError,
+        Error as SerializationError,
+        OptionNonZero,
+        Readable,
+        Reader,
+        ReaderError,
+        Serializer,
+        Writable,
+        Writer,
+    },
     tokio::sync::{mpsc::Sender, RwLock},
     block::TopoHeight,
-    serializer::{Reader, ReaderError, Serializer, Writer},
     time::{get_current_time_in_seconds, TimestampSeconds}
 };
 use crate::{
@@ -30,7 +40,8 @@ use crate::{
         PEER_TEMP_BAN_TIME_ON_CONNECT,
         P2P_PEERLIST_RETRY_AFTER
     },
-    p2p::packet::PacketPeerDisconnected
+    p2p::{packet::PacketPeerDisconnected, PeerEvent},
+    rpc::RpcEvent,
 };
 use super::{
     error::P2pError,
@@ -48,10 +59,8 @@ pub type SharedPeerList = Arc<PeerList>;
 pub struct PeerList {
     // Keep track of all connected peers
     peers: RwLock<HashMap<u64, Arc<Peer>>>,
-    // used to notify the server that a peer disconnected
-    // this is done through a channel to not have to handle generic types
-    // and to be flexible in the future
-    peer_disconnect_channel: Option<Sender<Arc<Peer>>>,
+    // Share the RPC event queue owned by the blockchain.
+    event_sender: Sender<RpcEvent>,
     // We only keep one "peer" per address in case the peer changes multiple
     // times its local port
     cache: DiskCache,
@@ -93,11 +102,11 @@ pub struct PeerListEntry {
 }
 
 impl PeerList {
-    pub fn new(capacity: usize, stream_concurrency: usize, filename: String, peer_disconnect_channel: Option<Sender<Arc<Peer>>>) -> Result<SharedPeerList, P2pError> {
+    pub fn new(capacity: usize, stream_concurrency: usize, filename: String, event_sender: Sender<RpcEvent>) -> Result<SharedPeerList, P2pError> {
         Ok(Arc::new(
             Self {
                 peers: RwLock::new(HashMap::with_capacity(capacity)),
-                peer_disconnect_channel,
+                event_sender,
                 cache: DiskCache::new(filename)?,
                 stream_concurrency,
                 outgoing_peers: AtomicUsize::new(0)
@@ -155,19 +164,22 @@ impl PeerList {
         if notify && peer.shareable() {
             // now remove this peer from all peers that tracked it
             let addr = peer.get_outgoing_address();
-            let packet = Bytes::from(Packet::PeerDisconnected(PacketPeerDisconnected::new(*addr)).to_bytes());
+            let packet = Bytes::from(Packet::PeerDisconnected(PacketPeerDisconnected::new(*addr).into()).to_bytes()?);
 
             // Reference is Copy
             let packet = &packet;
             stream::iter(peers.iter())
                 .for_each_concurrent(self.stream_concurrency, |peer| async move {
-                    trace!("Locking shared peers for {}", peer.get_connection().get_address());
-                    let mut shared_peers = peer.get_peers().lock().await;
-                    trace!("locked shared peers for {}", peer.get_connection().get_address());
+                    let direction = {
+                        trace!("Locking shared peers for {}", peer.get_connection().get_address());
+                        let mut shared_peers = peer.get_peers().write().await;
+                        trace!("locked shared peers for {}", peer.get_connection().get_address());
+                        shared_peers.pop(addr)
+                    };
 
                     // check if it was a common peer (we sent it and we received it)
                     // Because its a common peer, we can expect that he will send us the same packet
-                    if let Some(direction) = shared_peers.pop(addr) {
+                    if let Some(direction) = direction {
                         // If its a outgoing direction, send a packet to notify that the peer disconnected
                         if direction.contains_out() {
                             debug!("Sending PeerDisconnected packet to peer {} for {}", peer.get_outgoing_address(), addr);
@@ -194,10 +206,10 @@ impl PeerList {
         // Update the peerlist entry
         self.update_peer(&peer, true).await?;
 
-        if let Some(peer_disconnect_channel) = &self.peer_disconnect_channel {
+        if peer.shareable() {
             debug!("Notifying server that {} disconnected", peer);
-            if let Err(e) = peer_disconnect_channel.send(peer).await {
-                error!("Error while sending peer disconnect notification: {}", e);
+            if let Err(e) = self.event_sender.try_send(RpcEvent::Peer(PeerEvent::Disconnected(peer))) {
+                error!("Peer disconnect notification skipped because it could not be queued: {}", e);
             }
         }
 
@@ -787,62 +799,71 @@ impl Display for PeerListEntry {
 }
 
 impl Serializer for PeerListEntryState {
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            Self::Whitelist => writer.write_u8(0),
-            Self::Graylist => writer.write_u8(1),
-            Self::Blacklist => writer.write_u8(2)
-        }
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                Self::Whitelist => 0u8.write(writer),
+                Self::Graylist => 1u8.write(writer),
+                Self::Blacklist => 2u8.write(writer)
+            }
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        Ok(match reader.read_u8()? {
-            0 => Self::Whitelist,
-            1 => Self::Graylist,
-            2 => Self::Blacklist,
-            _ => return Err(ReaderError::InvalidValue)
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            Ok(match u8::read(reader)? {
+                0 => Self::Whitelist,
+                1 => Self::Graylist,
+                2 => Self::Blacklist,
+                tag => return Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown peer list state tag {tag}")))
+            })
         })
     }
 }
 
 impl Serializer for PeerListEntry {
-    fn write(&self, writer: &mut Writer) {
-        writer.write_optional_non_zero_u64(self.first_seen);
-        writer.write_optional_non_zero_u64(self.last_seen);
-        writer.write_optional_non_zero_u64(self.last_connection_try);
-        self.fail_count.write(writer);
-        writer.write_optional_non_zero_u16(self.local_port);
-        self.out_success.write(writer);
-        self.temp_ban_until.write(writer);
-        self.state.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            OptionNonZero(self.first_seen).write(writer)?;
+            OptionNonZero(self.last_seen).write(writer)?;
+            OptionNonZero(self.last_connection_try).write(writer)?;
+            self.fail_count.write(writer)?;
+            OptionNonZero(self.local_port).write(writer)?;
+            self.out_success.write(writer)?;
+            self.temp_ban_until.write(writer)?;
+            self.state.write(writer)?;
 
-        writer.write_bool(self.public_key.is_some());
-        if let Some(public_key) = &self.public_key {
-            public_key.as_bytes().write(writer);
-        }
+            self.public_key.is_some().write(writer)?;
+            if let Some(public_key) = &self.public_key {
+                public_key.as_bytes().write(writer)?;
+            }
+            Ok(())
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let first_seen = reader.read_optional_non_zero_u64()?;
-        let last_seen = reader.read_optional_non_zero_u64()?;
-        let last_connection_try = reader.read_optional_non_zero_u64()?;
-        let fail_count = reader.read_u8()?;
-        let local_port = reader.read_optional_non_zero_u16()?;
-        let out_success = reader.read_bool()?;
-        let temp_ban_until = Option::read(reader)?;
-        let state = PeerListEntryState::read(reader)?;
-        let public_key = Option::<[u8; 32]>::read(reader)?.map(PublicKey::from);
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            let first_seen = OptionNonZero::<u64>::read(reader)?.0;
+            let last_seen = OptionNonZero::<u64>::read(reader)?.0;
+            let last_connection_try = OptionNonZero::<u64>::read(reader)?.0;
+            let fail_count = u8::read(reader)?;
+            let local_port = OptionNonZero::<u16>::read(reader)?.0;
+            let out_success = bool::read(reader)?;
+            let temp_ban_until = Option::read(reader)?;
+            let state = PeerListEntryState::read(reader)?;
+            let public_key = Option::<[u8; 32]>::read(reader)?.map(PublicKey::from);
 
-        Ok(Self {
-            first_seen,
-            last_seen,
-            last_connection_try,
-            fail_count,
-            local_port,
-            out_success,
-            temp_ban_until,
-            state,
-            public_key
+            Ok(Self {
+                first_seen,
+                last_seen,
+                last_connection_try,
+                fail_count,
+                local_port,
+                out_success,
+                temp_ban_until,
+                state,
+                public_key
+            })
         })
     }
 }

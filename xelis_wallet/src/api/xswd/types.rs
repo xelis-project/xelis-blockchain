@@ -1,6 +1,7 @@
 use indexmap::{IndexMap, IndexSet};
 use serde::{Serialize, Deserialize};
 use std::{
+    collections::HashMap,
     fmt,
     hash::{Hash, Hasher},
     sync::{
@@ -9,9 +10,13 @@ use std::{
     }
 };
 use xelis_common::{
+    api::daemon::NotifyEvent as DaemonNotifyEvent,
     rpc::{RpcRequest, tid},
-    serializer::*,
-    tokio::sync::Mutex
+    serializer::{Error as SerializationError, *},
+    tokio::{
+        sync::Mutex,
+        task::JoinHandle
+    }
 };
 
 use super::trim_wallet_prefix;
@@ -36,7 +41,10 @@ pub struct AppState {
     // All permissions for each method based on user config
     permissions: Mutex<IndexMap<String, Permission>>,
     // Do we have a pending request?
-    is_requesting: AtomicBool
+    is_requesting: AtomicBool,
+    // Daemon events subscribed by the application
+    // with the task forwarding them to the application
+    node_events: Mutex<HashMap<DaemonNotifyEvent, JoinHandle<()>>>,
 }
 
 tid!(AppState);
@@ -65,7 +73,8 @@ impl AppState {
             description: data.description,
             url: data.url,
             permissions: Mutex::new(data.permissions.into_iter().map(|k| (trim_wallet_prefix(&k).to_owned(), Permission::Ask)).collect()),
-            is_requesting: AtomicBool::new(false)
+            is_requesting: AtomicBool::new(false),
+            node_events: Mutex::new(HashMap::new()),
         }
     }
 
@@ -76,7 +85,8 @@ impl AppState {
             description: data.description,
             url: data.url,
             permissions: Mutex::new(permissions),
-            is_requesting: AtomicBool::new(false)
+            is_requesting: AtomicBool::new(false),
+            node_events: Mutex::new(HashMap::new()),
         }
     }
 
@@ -119,6 +129,12 @@ impl AppState {
     pub fn set_requesting(&self, value: bool) {
         self.is_requesting.store(value, Ordering::SeqCst);
     }
+
+    // Daemon events subscribed by the application
+    #[inline(always)]
+    pub(super) fn node_events(&self) -> &Mutex<HashMap<DaemonNotifyEvent, JoinHandle<()>>> {
+        &self.node_events
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -160,28 +176,32 @@ impl ApplicationData {
 }
 
 impl Serializer for ApplicationData {
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let id = reader.read_string()?;
-        let name = reader.read_string()?;
-        let description = reader.read_string()?;
-        let url = Option::read(reader)?;
-        let permissions = IndexSet::read(reader)?;
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            let id = String::read(reader)?;
+            let name = String::read(reader)?;
+            let description = String::read(reader)?;
+            let url = Option::read(reader)?;
+            let permissions = IndexSet::read(reader)?;
 
-        Ok(Self {
-            id,
-            name,
-            description,
-            url,
-            permissions
+            Ok(Self {
+                id,
+                name,
+                description,
+                url,
+                permissions
+            })
         })
     }
 
-    fn write(&self, writer: &mut Writer) {
-        self.id.write(writer);
-        self.name.write(writer);
-        self.description.write(writer);
-        self.url.write(writer);
-        self.permissions.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            self.id.write(writer)?;
+            self.name.write(writer)?;
+            self.description.write(writer)?;
+            self.url.write(writer)?;
+            self.permissions.write(writer)
+        })
     }
 }
 
@@ -205,26 +225,30 @@ pub enum EncryptionMode {
 }
 
 impl Serializer for EncryptionMode {
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let mode = reader.read_u8()?;
-        match mode {
-            0 => Ok(Self::AES { key: reader.read_bytes(32)? }),
-            1 => Ok(Self::Chacha20Poly1305 { key: reader.read_bytes(32)? }),
-            _ => Err(ReaderError::InvalidValue)
-        }
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            let mode = u8::read(reader)?;
+            match mode {
+                0 => Ok(Self::AES { key: <[u8; 32]>::read(reader)? }),
+                1 => Ok(Self::Chacha20Poly1305 { key: <[u8; 32]>::read(reader)? }),
+                tag => Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown XSWD encryption mode tag {tag}")))
+            }
+        })
     }
 
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            Self::AES { key } => {
-                writer.write_u8(0);
-                key.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                Self::AES { key } => {
+                    0u8.write(writer)?;
+                    key.write(writer)
+                }
+                Self::Chacha20Poly1305 { key } => {
+                    1u8.write(writer)?;
+                    key.write(writer)
+                }
             }
-            Self::Chacha20Poly1305 { key } => {
-                writer.write_u8(1);
-                key.write(writer);
-            }
-        }
+        })
     }
 
     fn size(&self) -> usize {
@@ -244,26 +268,33 @@ pub struct ApplicationDataRelayer {
 }
 
 impl Serializer for ApplicationDataRelayer {
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let app_data = ApplicationData::read(reader)?;
-        let n = reader.read_u16()?;
-        let relayer = reader.read_string_with_size(n as _)?;
-        let encryption_mode = Option::read(reader)?;
-        Ok(Self {
-            app_data,
-            relayer,
-            encryption_mode
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            let app_data = ApplicationData::read(reader)?;
+            let n = u16::read(reader)?;
+            let relayer = String::from_utf8(reader.read_vec(n as usize)?)
+                .map_err(|error| SerializationError::new(error)
+                    .context("decoding UTF-8 string")
+                )?;
+            let encryption_mode = Option::read(reader)?;
+            Ok(Self {
+                app_data,
+                relayer,
+                encryption_mode
+            })
         })
     }
 
-    fn write(&self, writer: &mut Writer) {
-        self.app_data.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            self.app_data.write(writer)?;
 
-        let bytes = self.relayer.as_bytes();
-        writer.write_u16(bytes.len() as u16);
-        bytes.write(writer);
+            let bytes = self.relayer.as_bytes();
+            (bytes.len() as u16).write(writer)?;
+            bytes.write(writer)?;
 
-        self.encryption_mode.write(writer);
+            self.encryption_mode.write(writer)
+        })
     }
 }
 

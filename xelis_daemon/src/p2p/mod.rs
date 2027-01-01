@@ -9,6 +9,8 @@ mod encryption;
 mod compression;
 mod chain_sync;
 mod expirable_cache;
+mod events;
+mod block_queue;
 
 pub use encryption::EncryptionKey;
 pub use config::*;
@@ -17,12 +19,12 @@ pub use packet::*;
 pub use peer_list::*;
 pub use error::*;
 pub use diffie_hellman::*;
+pub use events::PeerEvent;
 
 use std::{
     time::Instant,
     borrow::Cow,
     collections::HashSet,
-    io,
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
     cmp::Ordering as CmpOrdering,
@@ -40,18 +42,17 @@ use tokio_socks::tcp::{Socks4Stream, Socks5Stream};
 use bytes::{Bytes, BytesMut};
 use rand::{RngExt, seq::IteratorRandom};
 use futures::{
-    stream::{self, FuturesOrdered},
+    stream::{self, FuturesOrdered, FuturesUnordered},
     Stream,
     StreamExt,
-    TryStreamExt
+    TryStreamExt,
+    future::OptionFuture,
 };
 use indexmap::IndexSet;
 use lru::LruCache;
 use xelis_common::{
     api::daemon::{
         Direction,
-        NotifyEvent,
-        PeerPeerDisconnectedEvent,
         TimedDirection
     },
     block::{
@@ -76,15 +77,14 @@ use xelis_common::{
         spawn_task,
         sync::{
             broadcast,
-            mpsc,
+            mpsc::{self, Sender},
             oneshot,
             RwLock,
         },
         task::JoinHandle,
         time::{interval, sleep, timeout},
-        ThreadPool,
-        Executor,
-        Scheduler,
+        SequentialExecutor,
+        OrderedConcurrentExecutor,
     },
     transaction::Transaction
 };
@@ -99,11 +99,12 @@ use crate::{
         error::BlockchainError,
         hard_fork,
         storage::{Storage, snapshot::StorageHolder},
-        config::ProxyKind,
+        config::{P2pConfig, ProxyKind},
     },
-    rpc::rpc::get_peer_entry
+    rpc::RpcEvent,
 };
 use expirable_cache::ExpirableCache;
+use block_queue::BlockQueue;
 
 pub const TRANSACTIONS_CHANNEL_CAPACITY: usize = 128;
 
@@ -111,12 +112,10 @@ pub const TRANSACTIONS_CHANNEL_CAPACITY: usize = 128;
 // Each connection will block on a data to send or to receive
 // useful for low end hardware
 pub struct P2pServer<S: Storage> {
+    // P2P settings shared by the server and its tasks
+    config: P2pConfig,
     // unique peer id
     peer_id: u64,
-    // node tag sent on handshake
-    tag: Option<String>,
-    // max peers accepted by this server
-    max_peers: usize,
     // ip:port address to receive connections
     bind_address: SocketAddr,
     // all peers accepted
@@ -127,39 +126,21 @@ pub struct P2pServer<S: Storage> {
     is_running: AtomicBool,
     // Sender channel to pass a newly connected peer to the handler
     peer_sender: mpsc::Sender<(Peer, Rx)>,
+    // RPC notifications are delivered by one worker, independently of packets.
+    event_sender: Sender<RpcEvent>,
     // Synced cache to prevent concurrent tasks adding the block
     // Timestamp is None if block is not yet executed
     blocks_propagation_queue: RwLock<LruCache<Arc<Hash>, Option<TimestampMillis>>>,
-    // Sender for the blocks processing task to have an ordered queue
+    // Sender for bounded block preparation and dependency-aware insertion
     blocks_processor: mpsc::Sender<(Arc<Peer>, BlockHeader, Arc<Hash>)>,
     // Sender for the transactions propagated
     // Synced cache to prevent concurrent tasks adding the block
     txs_propagation_queue: RwLock<LruCache<Arc<Hash>, TimestampMillis>>,
     // Sender for the txs processing task to have an ordered queue
     txs_processor: mpsc::Sender<(Arc<Peer>, Arc<Hash>)>,
-    // allow fast syncing (only balances / assets / Smart Contracts changes)
-    // without syncing the history
-    allow_fast_sync_mode: bool,
-    // This can be used safely from a trusted node
-    // to boost the sync speed by allowing to request several blocks at same time
-    allow_boost_sync_mode: bool,
-    // max size of the chain response
-    // this is a configurable parameter for nodes to manage their resources
-    // Can be reduced for low devices, and increased for high end devices
-    // You may sync faster or slower depending on this value
-    max_chain_response_size: usize,
     // Configured exclusive nodes
     // If not empty, no other peer than those listed can connect to this node
     exclusive_nodes: IndexSet<SocketAddr>,
-    // How many outgoing peers we want to have
-    // Set to 0 for none
-    max_outgoing_peers: usize,
-    // Should we propagate the blocks from priority nodes
-    // before checking them
-    // This is useful for faster propagation through the network
-    // if we trust a peer and want to propagate its blocks asap
-    // Example: pools having several nodes want to propagate them faster
-    allow_priority_blocks: bool,
     // Are we syncing the chain with another peer
     is_syncing: AtomicBool,
     // Current syncing rate in BPS
@@ -168,106 +149,93 @@ pub struct P2pServer<S: Storage> {
     exit_sender: broadcast::Sender<()>,
     // Diffie-Hellman keypair
     dh_keypair: diffie_hellman::DHKeyPair,
-    // Diffie-Hellman key verification action
-    dh_action: diffie_hellman::KeyVerificationAction,
-    // Current stream concurrency to use
-    // This is used to limit the number of concurrency tasks in a stream
-    stream_concurrency: usize,
-    // Time to ban a peer
-    temp_ban_time: Duration,
-    // Fail count threshold to ban a peer
-    fail_count_limit: u8,
     // Sender used to notify the ping loop
     notify_ping_loop: mpsc::Sender<()>,
-    // This is used to reexecute blocks on chain sync
-    // in case the block detected is marked as orphaned
-    disable_reexecute_blocks_on_sync: bool,
-    // Log level for block propagation
-    block_propagation_log_level: log::Level,
-    // Disable fetching transactions
-    disable_fetching_txs_propagated: bool,
-    // Should we handle packets in task
-    // Each packet will be handled in a dedicated task
-    handle_peer_packets_in_dedicated_task: bool,
     // Proxy address to use in case we try to connect
     // to an outgoing peer
     proxy: Option<(ProxyKind, SocketAddr, Option<(String, String)>)>,
-    // Timeout used when initiating outgoing peer connections
-    outgoing_connection_timeout: Duration,
-    // P2P heartbeat and protocol timeouts
-    ping_interval: Duration,
-    heartbeat_interval: Duration,
-    ping_timeout: Duration,
-    timeouts: P2pTimeouts,
     // Requested objects from various peers
     requests_cache: ExpirableCache,
     // Flags to use in handshake
     flags: Flags,
-    sync_from_priority_only: bool,
-    reorg_from_priority_only: bool,
+    // Concurrent threads count for verifying transactions received from peers
+    txs_verification_concurrency: usize,
 }
 
 impl<S: Storage> P2pServer<S> {
-    pub fn new(
-        concurrency: usize,
+    pub async fn new(
+        config: P2pConfig,
         dir_path: Option<String>,
-        tag: Option<String>,
-        max_peers: usize,
-        bind_address: String,
         blockchain: Arc<Blockchain<S>>,
-        exclusive_nodes: Vec<SocketAddr>,
-        allow_fast_sync_mode: bool,
-        allow_boost_sync_mode: bool,
-        allow_priority_blocks: bool,
-        max_chain_response_size: usize,
-        sharable: bool,
-        max_outgoing_peers: usize,
-        dh_keypair: Option<diffie_hellman::DHKeyPair>,
-        dh_action: diffie_hellman::KeyVerificationAction,
-        stream_concurrency: usize,
-        temp_ban_time: Duration,
-        fail_count_limit: u8,
-        disable_reexecute_blocks_on_sync: bool,
-        block_propagation_log_level: log::Level,
-        disable_fetching_txs_propagated: bool,
-        handle_peer_packets_in_dedicated_task: bool,
-        enable_compression: bool,
-        disable_fast_sync_support: bool,
-        proxy: Option<(ProxyKind, SocketAddr, Option<(String, String)>)>,
-        outgoing_connection_timeout: Duration,
-        ping_interval: Duration,
-        heartbeat_interval: Duration,
-        ping_timeout: Duration,
-        timeouts: P2pTimeouts,
-        sync_from_priority_only: bool,
-        reorg_from_priority_only: bool,
+        event_sender: Sender<RpcEvent>,
+        txs_verification_concurrency: usize,
     ) -> Result<Arc<Self>, P2pError> {
-        if tag.as_ref().is_some_and(|tag| tag.len() == 0 || tag.len() > 16) {
+        if config.tag.as_ref().is_some_and(|tag| tag.len() == 0 || tag.len() > 16) {
             return Err(P2pError::InvalidTag);
         }
 
-        if max_chain_response_size < CHAIN_SYNC_RESPONSE_MIN_BLOCKS || max_chain_response_size > CHAIN_SYNC_RESPONSE_MAX_BLOCKS {
+        if config.max_chain_response_size < CHAIN_SYNC_RESPONSE_MIN_BLOCKS || config.max_chain_response_size > CHAIN_SYNC_RESPONSE_MAX_BLOCKS {
             return Err(P2pError::InvalidMaxChainResponseSize);
         }
 
-        if max_peers == 0 {
+        if config.max_peers == 0 {
             return Err(P2pError::InvalidMaxPeers);
         }
 
-        if temp_ban_time.is_zero() {
+        if config.concurrency_task_count_limit == 0 {
+            return Err(P2pError::InvalidConnectionConcurrency);
+        }
+
+        if config.temp_ban_duration.is_zero() {
             return Err(P2pError::InvalidTempBanTime);
         }
 
-        if fail_count_limit == 0 {
+        if config.fail_count_limit == 0 {
             return Err(P2pError::InvalidFailCount);
         }
+
+        // Resolve configured exclusive nodes before starting the server.
+        let mut exclusive_nodes = IndexSet::new();
+        for peer in &config.exclusive_nodes {
+            for peer in peer.split(",") {
+                match peer.parse::<SocketAddr>() {
+                    Ok(addr) => {
+                        exclusive_nodes.insert(addr);
+                    },
+                    Err(e) => {
+                        match lookup_host(peer).await {
+                            Ok(it) => {
+                                info!("Valid host found for {}", peer);
+                                for addr in it {
+                                    info!("IP from DNS resolution: {}", addr);
+                                    exclusive_nodes.insert(addr);
+                                }
+                            },
+                            Err(e2) => {
+                                error!("Error while parsing {} as exclusive node address: {}, {}", peer, e, e2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let proxy_auth = config.proxy.username.as_ref().zip(config.proxy.password.as_ref())
+            .map(|(username, password)| (username.clone(), password.clone()));
+        let proxy = if let (Some(kind), Some(addr)) = (config.proxy.kind, &config.proxy.address) {
+            Some((kind, addr.parse()?, proxy_auth))
+        } else {
+            None
+        };
+        let dh_keypair = config.dh_private_key.clone().map(|v| v.into())
+            .unwrap_or_else(diffie_hellman::DHKeyPair::new);
 
         // set channel to communicate with listener thread
         let mut rng = rng();
         // generate a random peer id for network
         let peer_id = rng.random::<u64>();
         // parse the bind address
-        let bind_address: SocketAddr = bind_address.parse()?;
+        let bind_address: SocketAddr = config.bind_address.parse()?;
 
         let (blocks_processor, blocks_processor_receiver) = mpsc::channel(TIPS_LIMIT * STABLE_LIMIT as usize);
         let (txs_processor, txs_processor_receiver) = mpsc::channel(TRANSACTIONS_CHANNEL_CAPACITY);
@@ -277,69 +245,49 @@ impl<S: Storage> P2pServer<S> {
 
         let (ping_sender, ping_receiver) = mpsc::channel(1);
 
-        let (sender, event_receiver) = mpsc::channel::<Arc<Peer>>(max_peers); 
         let peer_list = PeerList::new(
-            max_peers,
-            stream_concurrency,
+            config.max_peers,
+            config.stream_concurrency,
             format!("{}peerlist-{}", dir_path.unwrap_or_default(), blockchain.get_network().to_string().to_lowercase()),
-            Some(sender)
+            event_sender.clone()
         )?;
 
         // Set our flags
         let mut flags = Flags::new(Flags::NONE);
-        if sharable {
+        if !config.disable_ip_sharing {
             flags.insert(Flags::SHARED);
         }
-        if enable_compression {
+        if config.enable_compression {
             flags.insert(Flags::COMPRESSION);
         }
-        if disable_fast_sync_support {
+        if config.disable_fast_sync_support {
             flags.insert(Flags::DISABLE_FAST_SYNC);
         }
 
         let (peer_sender, peer_receiver) = mpsc::channel(1);
         let server = Self {
+            config,
             peer_id,
-            tag,
-            max_peers,
             bind_address,
             peer_list,
             blockchain,
             is_running: AtomicBool::new(true),
             peer_sender,
+            event_sender,
             blocks_propagation_queue: RwLock::new(LruCache::new(NonZeroUsize::new(STABLE_LIMIT as usize * TIPS_LIMIT).expect("non-zero blocks propagation queue"))),
             blocks_processor,
             txs_propagation_queue: RwLock::new(LruCache::new(NonZeroUsize::new(TRANSACTIONS_CHANNEL_CAPACITY).expect("non-zero transactions propagation queue"))),
             txs_processor,
-            allow_fast_sync_mode,
-            allow_boost_sync_mode,
-            max_chain_response_size,
-            exclusive_nodes: IndexSet::from_iter(exclusive_nodes.into_iter()),
-            allow_priority_blocks,
+            exclusive_nodes,
             is_syncing: AtomicBool::new(false),
             syncing_rate_bps: AtomicU64::new(0),
-            max_outgoing_peers,
             exit_sender,
-            dh_keypair: dh_keypair.unwrap_or_else(diffie_hellman::DHKeyPair::new),
-            dh_action,
-            stream_concurrency,
-            temp_ban_time,
-            fail_count_limit,
+            dh_keypair,
             notify_ping_loop: ping_sender,
-            disable_reexecute_blocks_on_sync,
-            block_propagation_log_level,
-            disable_fetching_txs_propagated,
-            handle_peer_packets_in_dedicated_task,
             proxy,
-            outgoing_connection_timeout,
-            ping_interval,
-            heartbeat_interval,
-            ping_timeout,
-            timeouts,
             requests_cache: ExpirableCache::new(),
             flags,
-            sync_from_priority_only,
-            reorg_from_priority_only,
+            txs_verification_concurrency,
         };
 
         let arc = Arc::new(server);
@@ -350,9 +298,7 @@ impl<S: Storage> P2pServer<S> {
                     peer_receiver,
                     blocks_processor_receiver,
                     txs_processor_receiver,
-                    ping_receiver,
-                    event_receiver,
-                    concurrency
+                    ping_receiver
                 ).await {
                     error!("Unexpected error on P2p module: {}", e);
                 }
@@ -362,14 +308,14 @@ impl<S: Storage> P2pServer<S> {
         Ok(arc)
     }
 
-    pub fn connect_to_priority_nodes(self: &Arc<Self>, priority_nodes: Vec<String>) {
-        if priority_nodes.is_empty() {
+    pub fn connect_to_priority_nodes(self: &Arc<Self>) {
+        if self.config.priority_nodes.is_empty() {
             return;
         }
 
         let zelf = Arc::clone(self);
         spawn_task("p2p-priority-nodes", async move {
-            zelf.connect_to_priority_nodes_list(priority_nodes).await;
+            zelf.connect_to_priority_nodes_list(&zelf.config.priority_nodes).await;
         });
     }
 
@@ -395,7 +341,7 @@ impl<S: Storage> P2pServer<S> {
 
     // connect to priority nodes
     // Try by parsing the address, and if it is a host, resolve it to an IP address
-    async fn connect_to_priority_nodes_list(&self, priority_nodes: Vec<String>) {
+    async fn connect_to_priority_nodes_list(&self, priority_nodes: &[String]) {
         for addr in priority_nodes {
             for origin in addr.split(",") {
                 match self.parse_target(origin).await {
@@ -442,9 +388,7 @@ impl<S: Storage> P2pServer<S> {
         mut peer_receiver: mpsc::Receiver<(Peer, Rx)>,
         blocks_processor_receiver: mpsc::Receiver<(Arc<Peer>, BlockHeader, Arc<Hash>)>,
         txs_processor_receiver: mpsc::Receiver<(Arc<Peer>, Arc<Hash>)>,
-        ping_receiver: mpsc::Receiver<()>,
-        event_receiver: mpsc::Receiver<Arc<Peer>>,
-        concurrency: usize
+        ping_receiver: mpsc::Receiver<()>
     ) -> Result<(), P2pError> {
         let listener = TcpListener::bind(self.get_bind_address()).await?;
         info!("P2p Server will listen on: {}", self.get_bind_address());
@@ -463,13 +407,10 @@ impl<S: Storage> P2pServer<S> {
         // Start the same task for transactions propagated
         spawn_task("p2p-transactions", Arc::clone(&self).txs_processing_task(txs_processor_receiver));
 
-        // start the event loop task to handle peer disconnect events
-        spawn_task("p2p-events", Arc::clone(&self).event_loop(event_receiver));
-
         // start another task for peerlist loop
         spawn_task("p2p-peerlist", Arc::clone(&self).peerlist_loop());
 
-        spawn_task("p2p-incoming-connections", Arc::clone(&self).handle_incoming_connections(listener, concurrency));
+        spawn_task("p2p-incoming-connections", Arc::clone(&self).handle_incoming_connections(listener));
 
         spawn_task("p2p-requests-cache", Arc::clone(&self).requests_cache_task());
 
@@ -516,9 +457,7 @@ impl<S: Storage> P2pServer<S> {
     // This task will handle an incoming connection request
     // It will verify if we can accept this connection
     // If we can, we will create a new peer and send it to the listener
-    async fn handle_incoming_connection(self: &Arc<Self>, res: io::Result<(TcpStream, SocketAddr)>, thread_pool: &ThreadPool) -> Result<(), P2pError> {
-        let (mut stream, addr) = res?;
-
+    async fn handle_incoming_connection(&self, mut stream: TcpStream, addr: SocketAddr) -> Result<(), P2pError> {
         // Verify if we can accept new connections
         let mut reject = true;
 
@@ -540,42 +479,43 @@ impl<S: Storage> P2pServer<S> {
             return Ok(())
         }
 
-        let connection = Connection::new(stream, addr, false, self.timeouts);
-        let zelf = Arc::clone(&self);
-        thread_pool.execute(async move {
-            let mut buffer = [0; 512];
-            match zelf.create_verified_peer(&mut buffer, connection, false).await {
-                Ok((peer, rx)) => {
-                    if let Err(e) = zelf.peer_sender.send((peer, rx)).await {
-                        error!("Error while sending new connection to listener: {}", e);
-                    }
-                },
-                Err(e) => {
-                    debug!("Error while handling incoming connection {}: {}", addr, e);
-                    if let Err(e) = zelf.peer_list.increase_fail_count_for_peerlist_entry(&addr.ip(), true).await {
-                        error!("Error while increasing fail count for incoming peer {} while verifying it: {}", addr, e);
-                    }
+        let connection = Connection::new(stream, addr, false, self.config.peer_config)?;
+        let mut buffer = [0; 512];
+        match self.create_verified_peer(&mut buffer, connection, false).await {
+            Ok((peer, rx)) => {
+                self.peer_sender.send((peer, rx)).await
+                    .context("Error while sending incoming peer to task")?;
+            },
+            Err(e) => {
+                debug!("Error while handling incoming connection {}: {}", addr, e);
+                if let Err(e) = self.peer_list.increase_fail_count_for_peerlist_entry(&addr.ip(), true).await {
+                    error!("Error while increasing fail count for incoming peer {} while verifying it: {}", addr, e);
                 }
-            };
-        }).await?;
+            }
+        };
 
         Ok(())
     }
 
-    // This task will handle all incoming connections requests
-    // Based on the concurrency set, it will create a thread pool to handle requests and wait when
-    // a worker is free to accept a new connection
-    async fn handle_incoming_connections(self: Arc<Self>, listener: TcpListener, concurrency: usize) {
-        let mut thread_pool = ThreadPool::new(concurrency);
+    // Poll admission checks and handshakes concurrently without a worker queue.
+    // Stop accepting while at capacity, leaving pending sockets in the TCP backlog.
+    // Keeping the futures here lets shutdown cancel every pending connection.
+    async fn handle_incoming_connections(self: Arc<Self>, listener: TcpListener) {
+        let mut connections = FuturesUnordered::new();
         let mut exit_receiver = self.exit_sender.subscribe();
-        loop {
+        while self.is_running() {
             select! {
                 biased;
                 _ = exit_receiver.recv() => {
                     debug!("Received exit message, exiting incoming connections task");
                     break;
                 }
-                res = listener.accept() => {
+                result = connections.next(), if !connections.is_empty() => {
+                    if let Some(Err(e)) = result {
+                        debug!("Error while handling incoming connection: {}", e);
+                    }
+                }
+                res = listener.accept(), if connections.len() < self.config.concurrency_task_count_limit => {
                     trace!("New listener result received (is err: {})", res.is_err());
                     counter!("xelis_p2p_incoming_connections_total").increment(1u64);
 
@@ -583,15 +523,16 @@ impl<S: Storage> P2pServer<S> {
                         break;
                     }
 
-                    self.handle_incoming_connection(res, &thread_pool).await.unwrap_or_else(|e| {
-                        debug!("Error while handling incoming connection: {}", e);
-                    });
+                    match res {
+                        Ok((stream, addr)) => connections.push(self.handle_incoming_connection(stream, addr)),
+                        Err(e) => debug!("Error while accepting incoming connection: {}", e),
+                    }
                 }
             }
         }
 
-        thread_pool.stop();
-
+        // Includes handshakes waiting for I/O and peers waiting for channel capacity.
+        drop(connections);
         debug!("incoming connections task has exited");
     }
 
@@ -648,14 +589,13 @@ impl<S: Storage> P2pServer<S> {
         Ok(())
     }
 
-    // Request the inventory of all connected peers
+    // Request the inventory of all connected peers by forcing it
     pub async fn request_peers_inventory(&self) {
         let peers = self.peer_list.get_cloned_peers().await;
         stream::iter(peers)
-            .for_each_concurrent(self.stream_concurrency, |peer| async move {
+            .for_each_concurrent(self.config.stream_concurrency, |peer| async move {
                 debug!("Requesting inventory from peer {}", peer);
-                peer.set_requested_inventory(false);
-                if let Err(e) = self.request_inventory_of(&peer).await {
+                if let Err(e) = self.request_inventory_of(&peer, true).await {
                     debug!("Error while requesting inventory from peer {}: {}", peer, e);
                 }
             })
@@ -683,7 +623,7 @@ impl<S: Storage> P2pServer<S> {
         };
 
         let handshake = Handshake::new(Cow::Owned(VERSION.to_owned()), *self.blockchain.get_network(), Cow::Borrowed(self.get_tag()), Cow::Borrowed(&NETWORK_ID), self.get_peer_id(), self.bind_address.port(), get_current_time_in_seconds(), topoheight, block.get_height(), pruned_topoheight, Cow::Borrowed(&top_hash), genesis_block, Cow::Borrowed(&cumulative_difficulty), self.flags);
-        Ok(Packet::Handshake(Cow::Owned(handshake)).to_bytes())
+        Ok(Packet::Handshake(PacketMode::Opened(Cow::Owned(handshake))).to_bytes()?)
     }
 
     // Create a valid peer using the connection, if an error happen, it will close the stream and return the error
@@ -702,10 +642,10 @@ impl<S: Storage> P2pServer<S> {
         // Otherwise he may get them in incorrect order
         let has_any_tx = {
             let mempool = self.blockchain.get_mempool().read().await;
-            mempool.size() > 0
+            mempool.size().await > 0
         };
 
-        Ok(handshake.create_peer(connection, priority, self.peer_list.clone(), !has_any_tx, self.timeouts))
+        Ok(handshake.create_peer(connection, priority, self.peer_list.clone(), !has_any_tx, self.config.peer_config))
     }
 
     // this function handle all new connections
@@ -716,7 +656,7 @@ impl<S: Storage> P2pServer<S> {
 
         // Exchange encryption keys
         let expected_key = self.peer_list.get_dh_key_for_peer(&connection.get_address().ip()).await?;
-        let new_key = connection.exchange_keys(&self.dh_keypair, expected_key.as_ref(), self.dh_action, buf).await?;
+        let new_key = connection.exchange_keys(&self.dh_keypair, expected_key.as_ref(), self.config.on_dh_key_change, buf).await?;
         self.peer_list.store_dh_key_for_peer(&connection.get_address().ip(), new_key).await?;
 
         // Start handshake now
@@ -726,11 +666,11 @@ impl<S: Storage> P2pServer<S> {
         }
 
         // wait on the handshake packet
-        let mut handshake: Handshake<'static> = match timeout(self.timeouts.handshake.into(), connection.read_packet(buf, buf.len() as u32)).await?? {
-            // only allow handshake packet
-            Packet::Handshake(h) => h.into_owned(),
-            _ => return Err(P2pError::ExpectedHandshake)
+        let Packet::Handshake(packet) = timeout(self.config.peer_config.handshake.into(), connection.read_packet(buf, buf.len() as u32)).await?? else {
+            return Err(P2pError::ExpectedHandshake)
         };
+
+        let mut handshake = packet.open()?.into_owned();
 
         trace!("received handshake packet!");
         self.verify_handshake(connection, &mut handshake).await?;
@@ -765,16 +705,7 @@ impl<S: Storage> P2pServer<S> {
 
         self.peer_list.add_peer(peer, self.get_max_peers()).await?;
 
-        if peer.shareable() {
-            trace!("Locking RPC Server to notify PeerConnected event");
-            if let Some(rpc) = self.blockchain.get_rpc().read().await.as_ref() {
-                if rpc.is_event_tracked(&NotifyEvent::PeerConnected).await {
-                    debug!("Notifying clients with PeerConnected event");
-                    rpc.notify_clients_with(&NotifyEvent::PeerConnected, get_peer_entry(&peer).await).await;
-                }
-            }
-            trace!("End locking for PeerConnected event");
-        }
+        self.notify_peer_event(PeerEvent::Connected(Arc::clone(peer)));
 
         counter!("xelis_p2p_peers_total").increment(1u64);
         self.handle_connection(peer.clone(), rx).await
@@ -854,22 +785,21 @@ impl<S: Storage> P2pServer<S> {
         let stream = if let Some((kind, proxy, auth)) = self.proxy.as_ref() {
             match kind {
                 ProxyKind::Socks5 => if let Some((username, password)) = auth {
-                        timeout(self.outgoing_connection_timeout, Socks5Stream::connect_with_password(proxy, &addr, &username, &password)).await
+                        timeout(self.config.outgoing_connection_timeout.into(), Socks5Stream::connect_with_password(proxy, &addr, &username, &password)).await
                     } else {
-                        timeout(self.outgoing_connection_timeout, Socks5Stream::connect(proxy, &addr)).await
+                        timeout(self.config.outgoing_connection_timeout.into(), Socks5Stream::connect(proxy, &addr)).await
                     }?
                     .context("Error while connecting through given SOCKS5 proxy")?
                     .into_inner(),
-                ProxyKind::Socks4 => timeout(self.outgoing_connection_timeout, Socks4Stream::connect(proxy, &addr)).await?
+                ProxyKind::Socks4 => timeout(self.config.outgoing_connection_timeout.into(), Socks4Stream::connect(proxy, &addr)).await?
                     .context("Error while connecting through given SOCKS4 proxy")?
                     .into_inner(),
             }
         } else {
-            timeout(self.outgoing_connection_timeout, TcpStream::connect(&addr)).await??
+            timeout(self.config.outgoing_connection_timeout.into(), TcpStream::connect(&addr)).await??
         };
 
-        let connection = Connection::new(stream, addr, true, self.timeouts);
-        Ok(connection)
+        Connection::new(stream, addr, true, self.config.peer_config)
     }
 
     // Send a handshake to a connection (this is used to determine if its a potential peer)
@@ -958,20 +888,20 @@ impl<S: Storage> P2pServer<S> {
                 // If we are connected to a priority node that is synced, only select priority nodes
                 // unless the peer had a sync failure before
 
-                if self.sync_from_priority_only && !is_priority {
+                if self.config.sync_from_priority_only && !is_priority {
                     debug!("{} is not a priority node for syncing, skipping...", p);
                     return None;
                 }
 
                 // Avoid selecting peers that have a weaker cumulative difficulty than us
                 let peer_cd = {
-                    let cumulative_difficulty = p.get_cumulative_difficulty().lock().await;
-                    if *cumulative_difficulty <= our_cumulative_difficulty {
+                    let cumulative_difficulty = p.get_cumulative_difficulty().await;
+                    if cumulative_difficulty <= our_cumulative_difficulty {
                         debug!("{} has a lower cumulative difficulty than us, skipping...", p);
                         return None;
                     }
 
-                    *cumulative_difficulty
+                    cumulative_difficulty
                 };
 
                 let peer_topoheight = p.get_topoheight();
@@ -1016,7 +946,7 @@ impl<S: Storage> P2pServer<S> {
                     None
                 }
             })
-            .buffer_unordered(self.stream_concurrency)
+            .buffer_unordered(self.config.stream_concurrency)
             .filter_map(|x| async move { x })
             .collect::<Vec<_>>()
             .await;
@@ -1071,13 +1001,13 @@ impl<S: Storage> P2pServer<S> {
     // Check if user has allowed fast sync mode
     // This is useful for light node by syncing only the top chain while staying fully compatible
     pub fn allow_fast_sync(&self) -> bool {
-        self.allow_fast_sync_mode
+        self.config.allow_fast_sync
     }
 
     // Check if user has allowed the boost sync mode
     // This is requesting blocks in parallel during chain sync
     pub fn allow_boost_sync(&self) -> bool {
-        self.allow_boost_sync_mode
+        self.config.allow_boost_sync
     }
 
     // Set the chain syncing state
@@ -1247,7 +1177,7 @@ impl<S: Storage> P2pServer<S> {
         debug!("Starting ping loop...");
 
         let mut last_peerlist_update = get_current_time_in_seconds();
-        let duration = self.ping_interval;
+        let duration: Duration = self.config.ping_interval.into();
         loop {
             trace!("Waiting for ping delay...");
             select! {
@@ -1291,7 +1221,7 @@ impl<S: Storage> P2pServer<S> {
                 trace!("Sending ping packet with peerlist...");
 
                 stream::iter(all_peers.iter())
-                    .for_each_concurrent(self.stream_concurrency, |peer| {
+                    .for_each_concurrent(self.config.stream_concurrency, |peer| {
                         // Clone the ping packet for each peer
                         // We need to update the shared peers in it
                         let mut ping = ping.clone();
@@ -1304,9 +1234,6 @@ impl<S: Storage> P2pServer<S> {
 
                             // Is it a peer from our local network
                             let is_local_peer = is_local_address(peer.get_connection().get_address());
-        
-                            // all the peers we already shared with this peer
-                            let mut shared_peers = peer.get_peers().lock().await;
         
                             // iterate through our peerlist to determinate which peers we have to send
                             for p in all_peers.iter() {
@@ -1329,11 +1256,16 @@ impl<S: Storage> P2pServer<S> {
                                     sent_at: get_current_time_in_millis()
                                 };
         
-                                let send = match shared_peers.get_mut(addr) {
-                                    Some(e) => e.update(direction),
-                                    None => {
-                                        shared_peers.put(*addr, direction);
-                                        true
+
+                                let send = {
+                                    // all the peers we already shared with this peer
+                                    let mut shared_peers = peer.get_peers().write().await;
+                                    match shared_peers.get_mut(addr) {
+                                        Some(e) => e.update(direction),
+                                        None => {
+                                            shared_peers.put(*addr, direction);
+                                            true
+                                        }
                                     }
                                 };
         
@@ -1352,7 +1284,7 @@ impl<S: Storage> P2pServer<S> {
                             // update the ping packet with the new peers
                             debug!("Set peers: {:?}, going to {}", ping.get_peers(), peer.get_outgoing_address());
                             // send the ping packet to the peer
-                            if let Err(e) = peer.send_packet(Packet::Ping(Cow::Borrowed(&ping))).await {
+                            if let Err(e) = peer.send_packet(Packet::Ping(Cow::Borrowed(&ping).into())).await {
                                 debug!("Error sending specific ping packet to {}: {}", peer, e);
                             } else {
                                 peer.set_last_ping_sent(current_time);
@@ -1366,13 +1298,20 @@ impl<S: Storage> P2pServer<S> {
                 last_peerlist_update = get_current_time_in_seconds();
             } else {
                 trace!("Sending generic ping packet...");
-                let packet = Packet::Ping(Cow::Owned(ping));
-                let bytes = Bytes::from(packet.to_bytes());
-                let ping_interval = self.ping_interval.as_secs();
+                let packet = Packet::Ping(PacketMode::Opened(Cow::Owned(ping)));
+                let bytes = match packet.to_bytes() {
+                    Ok(bytes) => Bytes::from(bytes),
+                    Err(e) => {
+                        error!("Error while serializing ping packet: {}", e);
+                        continue;
+                    }
+                };
+
+                let ping_interval = self.config.ping_interval.as_secs();
 
                 // broadcast directly the ping packet asap to all peers
                 stream::iter(all_peers)
-                    .for_each_concurrent(self.stream_concurrency, |peer| {
+                    .for_each_concurrent(self.config.stream_concurrency, |peer| {
                         // Move the reference only
                         let bytes = &bytes;
                         async move {
@@ -1398,7 +1337,7 @@ impl<S: Storage> P2pServer<S> {
     // this is used to prevent holding too many entries in memory
     async fn requests_cache_task(self: Arc<Self>) {
         debug!("Starting requests cache cleaning task...");
-        let duration = self.timeouts.request_object.into();
+        let duration = self.config.peer_config.request_object.into();
         loop {
             if !self.is_running() {
                 debug!("Requests cache cleaning task is stopped!");
@@ -1518,64 +1457,21 @@ impl<S: Storage> P2pServer<S> {
         }
     }
 
-    // This function is used to broadcast PeerDisconnected event to listeners
-    // We use a channel to avoid having to pass the Blockchain<S> to the Peerlist & Peers
-    async fn event_loop(self: Arc<Self>, mut receiver: mpsc::Receiver<Arc<Peer>>) {
-        debug!("Starting event loop task...");
-        let mut server_exit = self.exit_sender.subscribe();
-
-        loop {
-            select! {
-                biased;
-                _ = server_exit.recv() => {
-                    debug!("Exit message received, stopping event loop task");
-                    break;
-                },
-                peer = receiver.recv() => {
-                    if let Some(peer) = peer {
-                        if peer.shareable() {
-                            if let Some(rpc) = self.blockchain.get_rpc().read().await.as_ref() {
-                                if rpc.is_event_tracked(&NotifyEvent::PeerDisconnected).await {
-                                    debug!("Notifying clients with PeerDisconnected event");
-                                    rpc.notify_clients_with(&NotifyEvent::PeerDisconnected, get_peer_entry(&peer).await).await;
-                                }
-                            }
-                        }
-                    } else {
-                        debug!("No more events to notify, stopping event loop task");
-                        break;
-                    }
-                }
-            }
-        }
-        debug!("Event loop task is stopped!");
-    }
-
     // Request a block using its block hash if we don't have enough TXs locally
-    async fn request_block_with_storage(&self, peer: &Arc<Peer>, block_hash: &Hash, header: impl Into<Arc<BlockHeader>>, storage: StorageHolder<'_, S>) -> Result<Block, BlockchainError> {
+    async fn request_block_with_storage(&self, peer: &Arc<Peer>, header: impl Into<Arc<BlockHeader>>, storage: StorageHolder<'_, S>) -> Result<Block, BlockchainError> {
         let header = header.into();
 
         // All futures containing the TXs requested
         let mut txs_futures = FuturesOrdered::new();
         // used to know if we request the whole block or only some TXs
         // Currently, if we have at least one TX missing, we request them all
-        let mut txs_to_request = 0;
 
         for tx_hash in header.get_txs_hashes() {
-            let tx = self.blockchain.get_tx_with_storage(tx_hash, storage).await.ok();
-            if tx.is_none() {
-                txs_to_request += 1;
-                if txs_to_request > 1 {
-                    // no need to continue, we will request the whole block
-                    break;
-                }
-            }
-
             let fut = async move {
                 // check first on disk in case it was already fetch by a previous block
                 // it can happens as TXs can be integrated in multiple blocks and executed only one time
                 // check if we find it
-                if let Some(tx) = tx {
+                if let Some(tx) = self.blockchain.get_tx_with_storage(tx_hash, storage).await? {
                     trace!("Found the transaction {} on disk", tx_hash);
                     Ok(tx.into_arc())
                 } else {
@@ -1590,19 +1486,77 @@ impl<S: Storage> P2pServer<S> {
             txs_futures.push_back(fut);
         }
 
-        // If we have more than one request, lets request big block (for one time big packet)
-        let block = if txs_to_request > 1 {
-            debug!("requesting big block {} because we have more than one TX to request from peer", block_hash);
-            self.request_blocking_object_from_peer(peer, ObjectRequest::Block(Immutable::Owned(block_hash.clone()))).await?
-                .into_block()?
-                .0
-        } else {
-            let transactions = txs_futures.try_collect().await?;
-            // Assemble back the block and add it to the chain
-            Block::new(header, transactions)
-        };
+        let transactions = txs_futures.try_collect().await?;
+        // Assemble back the block and add it to the chain
+        Ok(Block::new(header, transactions))
+    }
 
-        Ok(block)
+    // Storage checks and trusted-peer forwarding run outside the packet dispatcher.
+    async fn prepare_propagated_block(self: &Arc<Self>, peer: &Arc<Peer>, header: BlockHeader, block_hash: &Arc<Hash>) -> Result<Option<Block>, BlockchainError> {
+        {
+            let storage = self.blockchain.get_storage().read().await;
+            if storage.has_block_with_hash(block_hash).await? {
+                debug!("{}: {} with hash {} is already in our chain. Skipping propagation", peer, header, block_hash);
+                return Ok(None)
+            }
+        }
+
+        debug!("Received block at height {} from {}", header.get_height(), peer);
+        if self.config.allow_priority_blocks && peer.is_priority() {
+            debug!("fast propagating block {} from {}", block_hash, peer);
+
+            let zelf = Arc::clone(self);
+            let block_hash = block_hash.clone();
+            let header = header.clone();
+            let source_peer_id = peer.get_id();
+
+            spawn_task("p2p-broadcast-priority-block", async move {
+                debug!("building generic ping packet for priority block");
+                match zelf.build_generic_ping_packet().await {
+                    Ok(mut ping) => {
+                        // We provide the highest height available
+                        ping.set_height(header.get_height().max(ping.get_height()));
+
+                        debug!("broadcasting priority block {} with ping packet to all peers", block_hash);
+                        zelf.broadcast_block_with_ping(
+                            &header,
+                            ping,
+                            &block_hash,
+                            false,
+                            false,
+                            Some(source_peer_id),
+                        ).await;
+                    },
+                    Err(e) => {
+                        error!("Error while trying to broadcast priority block {}: {}", block_hash, e);
+                    }
+                }
+            });
+        }
+
+        self.request_block_with_storage(peer, header, StorageHolder::Storage(self.blockchain.get_storage())).await.map(Some)
+    }
+
+    // cache common block will include the block hash to the peers of the provided peer
+    async fn cache_common_block(&self, peer: Arc<Peer>, block_hash: Arc<Hash>) {
+        // Avoid sending the same block to a common peer that may have already got it
+        // because we track peerlist of each peers, we can try to determinate it
+        self.get_common_peers_for(&peer).await
+            .for_each_concurrent(self.config.stream_concurrency, |common_peer| {
+                let block_hash = &block_hash;
+                let peer = &peer;
+                async move {
+                    debug!("{} is a common peer with {}, adding block {} to its cache", common_peer, peer, block_hash);
+                    let mut blocks_propagation = common_peer.get_blocks_propagation().write().await;
+                    if !blocks_propagation.contains(block_hash) {
+                        debug!("Adding block {} to common {} cache", block_hash, common_peer);
+                        // Out allow to get "In" again, because it's a prediction, don't block it completely
+                        blocks_propagation.put(block_hash.clone(), (TimedDirection::In {
+                            received_at: 0,
+                        }, true));
+                    }
+                }
+            }).await;
     }
 
     // Task for all blocks propagation
@@ -1610,91 +1564,87 @@ impl<S: Storage> P2pServer<S> {
         debug!("Starting blocks processing task");
         let mut server_exit = self.exit_sender.subscribe();
 
-        // All blocks being in the process
-        let mut pending_requests = HashSet::new();
-        // All pending blocks
-        let mut scheduler = Scheduler::new(Some(PEER_OBJECTS_CONCURRENCY));
-        // Sequential blocks executor
-        let mut blocks_executor = Executor::new();
+        let capacity = TIPS_LIMIT * STABLE_LIMIT as usize;
+        let mut queue: BlockQueue<Arc<Peer>> = BlockQueue::new();
+        let mut preparing = FuturesUnordered::new();
+        let mut bookkeeping = FuturesUnordered::new();
+        // At most one block is inserted at a time, after its pending parents.
+        let mut block_executor = None;
 
         'main: loop {
+            if block_executor.is_none() {
+                if let Some((block, block_hash, peer)) = queue.pop_ready() {
+                    let zelf = &self;
+                    block_executor = Some(Box::pin(async move {
+                        {
+                            let mut propagation = zelf.blocks_propagation_queue.write().await;
+                            if let Some(timestamp) = propagation.peek_mut(&block_hash) {
+                                *timestamp = Some(get_current_time_in_millis());
+                            }
+                        }
+
+                        debug!("Adding received block {} from {} to chain", block_hash, peer);
+                        match zelf.blockchain.add_new_block(block, PreVerifyBlock::Hash(Immutable::Arc(block_hash.clone())), BroadcastOption::All, false).await {
+                            Ok(()) | Err(BlockchainError::AlreadyInChain) => peer.set_sync_chain_failed(false),
+                            Err(e) => {
+                                warn!("Error while adding new block {} from {}: {}", block_hash, peer, e);
+                                zelf.clear_block_propagation(&block_hash).await;
+                                peer.increment_fail_count();
+                            }
+                        }
+                        block_hash
+                    }));
+                }
+            }
+
+            gauge!("xelis_p2p_blocks_processing_queue").set(preparing.len() as f64);
+            gauge!("xelis_p2p_blocks_executor_queue").set((queue.prepared_len() + usize::from(block_executor.is_some())) as f64);
+
             select! {
                 biased;
                 _ = server_exit.recv() => {
                     debug!("Exit message received, stopping blocks processing task");
                     break 'main;
-                }
-                msg = receiver.recv() => {
-                    let Some((peer, header, block_hash)) = msg else {
-                        debug!("No more blocks to process, stopping blocks processing task");
-                        break 'main;
-                    };
-
-                    // prevent any duplicated block
-                    if !pending_requests.insert(block_hash.clone()) {
-                        debug!("Block {} is already being processed, skipping it", block_hash);
-                        continue;
-                    }
-
-                    counter!("xelis_p2p_incoming_blocks_propagated_total").increment(1u64);
-
-                    let future = async {
-                       let res = self.request_block_with_storage(&peer, &block_hash, header, StorageHolder::Storage(self.blockchain.get_storage())).await;
-
-                       (res, block_hash, peer)
-                    };
-
-                    scheduler.push_back(future);
-                    gauge!("xelis_p2p_blocks_processing_queue").set(scheduler.len() as f64);
                 },
-                Some(block_hash) = blocks_executor.next() => {
-                    pending_requests.remove(&block_hash);
-                    scheduler.increment_n();
-                    gauge!("xelis_p2p_blocks_executor_queue").set(blocks_executor.len() as f64);
+                Some(block_hash) = OptionFuture::from(block_executor.as_mut()) => {
+                    block_executor = None;
+                    queue.complete(&block_hash);
                 },
-                Some((res, block_hash, peer)) = scheduler.next() => {
-                    gauge!("xelis_p2p_blocks_processing_queue").set(scheduler.len() as f64);
-                    // Mark the timestamp of when its being added
+                Some((res, block_hash, peer)) = preparing.next() => {
                     match res {
-                        Ok(block) => {
-                            let zelf = &self;
-                            let future = async move {
-                                {
-                                    debug!("Locking blocks propagation queue to mark the execution timestamp for {}", block_hash);
-                                    let mut blocks_propagation_queue = zelf.blocks_propagation_queue.write().await;
-                                    match blocks_propagation_queue.peek_mut(&block_hash) {
-                                        Some(v) => {
-                                            *v = Some(get_current_time_in_millis());
-                                        },
-                                        None => {
-                                            warn!("Block propagation {} not found in queue, are we overloaded?", block_hash);
-                                        }
-                                    }
-                                }
-    
-                                debug!("Adding received block {} from {} to chain", block_hash, peer);
-                                if let Err(e) = zelf.blockchain.add_new_block(block, PreVerifyBlock::Hash(Immutable::Arc(block_hash.clone())), BroadcastOption::All, false).await {
-                                    warn!("Error while adding new block {} from {}: {}", block_hash, peer, e);
-                                    zelf.clear_block_propagation(&block_hash).await;
-                                    peer.increment_fail_count();
-                                } else {
-                                    peer.set_sync_chain_failed(false);
-                                }
-
-                                block_hash
-                            };
-
-                            scheduler.decrement_n();
-                            blocks_executor.push_back(future);
-                            gauge!("xelis_p2p_blocks_executor_queue").set(blocks_executor.len() as f64);
+                        Ok(Some(block)) => queue.push(block, block_hash, peer),
+                        Ok(None) => {
+                            queue.complete(&block_hash);
+                            self.clear_block_propagation(&block_hash).await;
                         },
                         Err(e) => {
-                            pending_requests.remove(&block_hash);
+                            queue.complete(&block_hash);
                             self.clear_block_propagation(&block_hash).await;
                             warn!("Error on blocks processing task: {}", e);
                         }
                     }
-                }
+                },
+                msg = receiver.recv(), if queue.len() < capacity && preparing.len() < PEER_OBJECTS_CONCURRENCY => {
+                    let Some((peer, header, block_hash)) = msg else {
+                        debug!("No more blocks to process, stopping blocks processing task");
+                        break 'main;
+                    };
+                    if !queue.reserve(block_hash.clone()) {
+                        debug!("Block {} is already being processed, skipping it", block_hash);
+                        continue;
+                    }
+                    counter!("xelis_p2p_incoming_blocks_propagated_total").increment(1u64);
+                    // Common-peer predictions are optional bookkeeping. Bound them
+                    // separately so their cache locks cannot delay block admission.
+                    if bookkeeping.len() < capacity {
+                        bookkeeping.push(self.cache_common_block(Arc::clone(&peer), Arc::clone(&block_hash)));
+                    }
+                    preparing.push(async {
+                        let res = self.prepare_propagated_block(&peer, header, &block_hash).await;
+                        (res, block_hash, peer)
+                    });
+                },
+                Some(()) = bookkeeping.next() => {},
             }
         }
 
@@ -1709,10 +1659,9 @@ impl<S: Storage> P2pServer<S> {
         debug!("Requesting TX {} from {}", hash, peer);
 
         // First, re-check that we don't already have it somewhere
-        if self.blockchain.has_tx(&hash).await? {
+        if let Some(tx) = self.blockchain.get_tx(&hash).await? {
             debug!("TX {} was found in chain, retrieve it instead of requesting {}", hash, peer);
-            let tx = self.blockchain.get_tx(&hash).await?;
-            return Ok::<_, BlockchainError>(Some(tx.into_arc()))
+            return Ok(Some(tx.into_arc()))
         }
 
         debug!("Requesting TX object {}", hash);
@@ -1731,9 +1680,9 @@ impl<S: Storage> P2pServer<S> {
         let mut pending_requests = HashSet::new();
 
         let mut server_exit = self.exit_sender.subscribe();
-        let mut futures = Scheduler::new(Some(PEER_OBJECTS_CONCURRENCY));
+        let mut futures = OrderedConcurrentExecutor::new(Some(PEER_OBJECTS_CONCURRENCY));
         // Sequential executor for TXs
-        let mut txs_executor = Executor::new();
+        let mut txs_executor = OrderedConcurrentExecutor::new(self.txs_verification_concurrency);
 
         'main: loop {
             select! {
@@ -1748,7 +1697,7 @@ impl<S: Storage> P2pServer<S> {
                         debug!("Error while processing TX: {}", e);
                     }
                 },
-                Some((peer, hash)) = receiver.recv() => {
+                Some((peer, hash)) = receiver.recv(), if pending_requests.len() + txs_executor.len() < TRANSACTIONS_CHANNEL_CAPACITY => {
                     if !pending_requests.insert(hash.clone()) {
                         debug!("TX {} is already requested, skipping it", hash);
                         continue;
@@ -1818,9 +1767,9 @@ impl<S: Storage> P2pServer<S> {
     async fn handle_connection_write_side(&self, peer: &Arc<Peer>, rx: &mut Rx, mut task_rx: oneshot::Receiver<()>) -> Result<(), P2pError> {
         let mut server_exit = self.exit_sender.subscribe();
         let mut peer_exit = peer.get_exit_receiver();
-        let mut interval = interval(self.heartbeat_interval);
+        let mut interval = interval(self.config.heartbeat_interval.into());
         loop {
-            select! {
+            let bytes = select! {
                 biased;
                 // exit message from the read task
                 _ = &mut task_rx => {
@@ -1839,20 +1788,25 @@ impl<S: Storage> P2pServer<S> {
                     trace!("Checking heartbeat of {}", peer);
                     // Last time we got a ping packet from him
                     let last_ping = peer.get_last_ping();
-                    if last_ping != 0 && get_current_time_in_seconds() - last_ping > self.ping_timeout.as_secs() {
-                        debug!("{} has not sent a ping packet for {} seconds, closing connection...", peer, self.ping_timeout.as_secs());
+                    if last_ping != 0 && get_current_time_in_seconds() - last_ping > self.config.ping_timeout.as_secs() {
+                        debug!("{} has not sent a ping packet for {} seconds, closing connection...", peer, self.config.ping_timeout.as_secs());
                         break;
                     }
+                    continue;
                 },
-                // all packets to be sent to the peer are received here
-                Some(bytes) = rx.recv() => {
-                    // there is a overhead of 4 for each packet (packet size u32 4 bytes, packet id u8 is counted in the packet size)
-                    trace!("Sending packet with real length: {} and packet id #{}", bytes.len(), bytes[0]);
-                    let mut buffer = BytesMut::from(bytes);
-                    peer.get_connection().send_bytes(&mut buffer).await?;
-                    trace!("data sucessfully sent!");
-                }
-            }
+                // Block announcements take priority over every ordinary packet.
+                Some(block) = rx.blocks.recv() => match peer.prepare_block_broadcast(block, self.config.block_propagation_log_level.into()).await {
+                    Some(bytes) => bytes,
+                    None => continue,
+                },
+                Some(bytes) = rx.packets.recv() => bytes,
+            };
+
+            let packet_id = bytes[0];
+            trace!("sending packet with real length: {} and packet id #{}", bytes.len(), packet_id);
+            let mut buffer = BytesMut::from(bytes);
+            peer.get_connection().send_bytes(&mut buffer).await?;
+            trace!("packet #{} sucessfully sent!", packet_id);
         }
         Ok(())
     }
@@ -1864,15 +1818,28 @@ impl<S: Storage> P2pServer<S> {
         let mut peer_exit = peer.get_exit_receiver();
 
         // Read peer packets from a dedicated task
-        async fn read_peer_packet_task(peer: Arc<Peer>, sender: mpsc::Sender<Packet<'static>>) -> Result<(), P2pError> {
+        async fn read_peer_packet_task(peer: Arc<Peer>, sender: mpsc::Sender<(Packet<'static>, Option<oneshot::Sender<()>>)>) -> Result<(), P2pError> {
             let mut buf = [0u8; 1024];
             loop {
                 let packet = peer.get_connection()
                     .read_packet(&mut buf, PEER_MAX_PACKET_SIZE).await?;
                 trace!("received a new packet #{} from {}", packet.get_id(), peer);
 
-                sender.send(packet).await
+                // The next frame may use the new key. Wait for dispatch to
+                // apply the rotation before reading and decrypting it.
+                let (handled, wait) = if matches!(&packet, Packet::KeyExchange(_)) {
+                    let (sender, receiver) = oneshot::channel();
+                    (Some(sender), Some(receiver))
+                } else {
+                    (None, None)
+                };
+
+                sender.send((packet, handled)).await
                     .context("Error while sending raw packet")?;
+
+                if let Some(wait) = wait {
+                    wait.await.context("Error while waiting for peer key rotation")?;
+                }
             }
         }
 
@@ -1932,7 +1899,8 @@ impl<S: Storage> P2pServer<S> {
                 peer.set_write_task_state(TaskState::Exiting).await;
 
                 // clean shutdown
-                rx.close();
+                rx.blocks.close();
+                rx.packets.close();
 
                 debug!("Closing {} from write task", peer);
                 if let Err(e) = peer.close().await {
@@ -1978,7 +1946,7 @@ impl<S: Storage> P2pServer<S> {
         let our_height = self.blockchain.get_height().await;
         let peer_height = peer.get_height();
         if our_height == peer_height {
-            if let Err(e) = self.request_inventory_of(&peer).await {
+            if let Err(e) = self.request_inventory_of(&peer, false).await {
                 warn!("Error while requesting inventory of {}: {}", peer, e);
             }
         }
@@ -1997,7 +1965,7 @@ impl<S: Storage> P2pServer<S> {
         debug!("get common peers for {}", peer);
         trace!("locked peer_list, locking peers received (common peers)");
         let peer_peers = {
-            let lock = peer.get_peers().lock().await;
+            let lock = peer.get_peers().read().await;
             lock.iter()
                 .map(|(addr, direction)| (*addr, *direction))
                 .collect::<Vec<_>>()
@@ -2022,10 +1990,64 @@ impl<S: Storage> P2pServer<S> {
             })
     }
 
+    async fn prepare_wrapped_packet<'a, T: Serializer + Clone>(&self, peer: &Arc<Peer>, packet: &mut PacketMode<PacketWrapper<'a, T>>) -> Result<(), P2pError> {
+        let packet = packet.open_mut()?;
+        self.update_peer(peer, packet.take_ping().into_owned()).await
+    }
+
+    // Apply embedded peer state in receive order, before handlers can run in
+    // different lanes. Slow body processing must never replay an older ping.
+    async fn prepare_incoming_packet(&self, peer: &Arc<Peer>, packet: &mut Packet<'static>) -> Result<(), P2pError> {
+        match packet {
+            Packet::TransactionPropagation(packet) => self.prepare_wrapped_packet(peer, packet).await,
+            Packet::BlockPropagation(packet) => self.prepare_wrapped_packet(peer, packet).await,
+            Packet::NotifyInventoryRequest(packet) => self.prepare_wrapped_packet(peer, packet).await,
+            Packet::ChainRequest(packet) => {
+                {
+                    let mut last_request = peer.get_last_chain_sync().lock().await;
+                    let time = get_current_time_in_seconds();
+                    // Enforce the rate limit before decoding a chain request.
+                    if (*last_request * MILLIS_PER_SECOND) + (CHAIN_SYNC_DELAY * MILLIS_PER_SECOND * 2 / 3) > time * MILLIS_PER_SECOND {
+                        return Err(P2pError::RequestSyncChainTooFast)
+                    }
+                    *last_request = time;
+                }
+
+                self.prepare_wrapped_packet(peer, packet).await
+            },
+            _ => Ok(())
+        }
+    }
+
+    async fn handle_packet_error(&self, peer: &Arc<Peer>, packet_id: u8, error: P2pError) -> bool {
+        counter!(
+            "xelis_p2p_packet_errors_total",
+            "peer_id" => peer.get_id().to_string(),
+            "packet_id" => packet_id.to_string()
+        ).increment(1u64);
+        warn!("Error while handling packet #{} from {}: {}", packet_id, peer, error);
+
+        if error.is_fatal() {
+            if let Err(e) = peer.close().await {
+                debug!("Error while closing {} after fatal error: {}", peer, e);
+            }
+            return true
+        }
+
+        if peer.get_fail_count() >= self.config.fail_count_limit && !peer.is_priority() {
+            warn!("High fail count detected for {}! Closing connection...", peer);
+            if let Err(e) = peer.close_and_temp_ban(self.config.temp_ban_duration.into()).await {
+                error!("Error while trying to close connection with {} due to high fail count: {}", peer, e);
+            }
+            return true
+        }
+        false
+    }
+
     // Main function used by every nodes connections
     // This is handling each packet available in our p2p protocol
     // Each packet is a enum variant
-    async fn handle_incoming_packet(self: &Arc<Self>, peer: &Arc<Peer>, packet: Packet<'_>) -> Result<(), P2pError> {
+    async fn handle_incoming_packet(self: &Arc<Self>, peer: &Arc<Peer>, packet: Packet<'static>) -> Result<(), P2pError> {
         match packet {
             Packet::Handshake(_) => {
                 error!("{} sent us handshake packet (not valid!)", peer);
@@ -2034,19 +2056,19 @@ impl<S: Storage> P2pServer<S> {
             },
             Packet::KeyExchange(key) => {
                 trace!("{}: Rotate key packet", peer);
-                let key = key.into_owned();
+                let key = key.open()?.into_owned();
                 peer.get_connection().rotate_peer_key(key).await?;
             },
             Packet::TransactionPropagation(packet_wrapper) => {
                 trace!("{}: Transaction Propagation packet", peer);
-                let (hash, ping) = packet_wrapper.consume();
-                let hash = Arc::new(hash.into_owned());
-
-                ping.into_owned().update_peer(peer, &self.blockchain).await?;
+                let hash = Arc::new(packet_wrapper.open()?
+                    .packet()
+                    .into_owned()
+                );
 
                 // peer should not send us twice the same transaction
                 debug!("Received tx hash {} from {}", hash, peer.get_outgoing_address());
-                if self.disable_fetching_txs_propagated {
+                if self.config.disable_fetching_txs_propagated {
                     debug!("skipping TX {} due to fetching disabled", hash);                    
                     return Ok(())
                 }
@@ -2069,7 +2091,7 @@ impl<S: Storage> P2pServer<S> {
                 // because we track peerlist of each peers, we can try to determinate it
                 // iterate over all common peers of this peer broadcaster
                 self.get_common_peers_for(&peer).await
-                    .for_each_concurrent(self.stream_concurrency, |common_peer| {
+                    .for_each_concurrent(self.config.stream_concurrency, |common_peer| {
                         let hash = &hash;
                         async move {
                             trace!("{} is a common peer with {}, adding TX {} to its cache", common_peer, peer, hash);
@@ -2089,19 +2111,16 @@ impl<S: Storage> P2pServer<S> {
                    return Ok(())
                 }
 
-                // Check that we are not already waiting on it
+                // Check and reserve the hash under the same write lock.
                 {
                     debug!("checking TX {} in propagation queue", hash);
-                    let txs_propagation_queue = self.txs_propagation_queue.read().await;
+                    let mut txs_propagation_queue = self.txs_propagation_queue.write().await;
                     if txs_propagation_queue.contains(&hash) {
                         debug!("TX {} propagated is already in processing from another peer", hash);
                         return Ok(())
                     }
-                }
 
-                {
                     debug!("adding TX {} in propagation queue", hash);
-                    let mut txs_propagation_queue = self.txs_propagation_queue.write().await;
                     txs_propagation_queue.put(hash.clone(), get_current_time_in_millis());
                 }
 
@@ -2115,14 +2134,14 @@ impl<S: Storage> P2pServer<S> {
             },
             Packet::BlockPropagation(packet_wrapper) => {
                 trace!("Received a block propagation packet from {}", peer);
-                let (header, ping) = packet_wrapper.consume();
-                ping.into_owned().update_peer(peer, &self.blockchain).await?;
+                let header = packet_wrapper.open()?
+                    .packet()
+                    .into_owned();
 
                 // check that the block height is valid
-                let header = header.into_owned();
                 let block_hash = Arc::new(header.hash());
 
-                log!(self.block_propagation_log_level, "Received block {} from {}", block_hash, peer);
+                log!(self.config.block_propagation_log_level.into(), "Received block {} from {}", block_hash, peer);
 
                 // verify that this block wasn't already sent by him
                 let direction = TimedDirection::In {
@@ -2130,7 +2149,7 @@ impl<S: Storage> P2pServer<S> {
                 };
 
                 {
-                    let mut blocks_propagation = peer.get_blocks_propagation().lock().await;
+                    let mut blocks_propagation = peer.get_blocks_propagation().write().await;
                     if let Some((origin, is_common)) = blocks_propagation.get_mut(&block_hash) {
                         let tmp = *is_common;
 
@@ -2157,83 +2176,17 @@ impl<S: Storage> P2pServer<S> {
                     }
                 }
 
-                // Avoid sending the same block to a common peer that may have already got it
-                // because we track peerlist of each peers, we can try to determinate it
-                self.get_common_peers_for(&peer).await
-                    .for_each_concurrent(self.stream_concurrency, |common_peer| {
-                        let block_hash = &block_hash;
-                        async move {
-                            debug!("{} is a common peer with {}, adding block {} to its cache", common_peer, peer, block_hash);
-                            let mut blocks_propagation = common_peer.get_blocks_propagation().lock().await;
-                            if !blocks_propagation.contains(block_hash) {
-                                debug!("Adding block {} to common {} cache", block_hash, common_peer);
-                                // Out allow to get "In" again, because it's a prediction, don't block it completely
-                                blocks_propagation.put(block_hash.clone(), (TimedDirection::In {
-                                    received_at: 0,
-                                }, true));
-                            }
-                        }
-                    }).await;
-
-                // check that we don't have this block in our chain
-                {
-                    debug!("locking storage for block propagation {}", block_hash);
-                    let storage = self.blockchain.get_storage().read().await;
-                    debug!("storage read acquired for block propagation");
-                    if storage.has_block_with_hash(&block_hash).await? {
-                        debug!("{}: {} with hash {} is already in our chain. Skipping", peer, header, block_hash);
-                        return Ok(())
-                    }
-                }
-
-                // Check that we are not already waiting on it
+                // Check and reserve the hash under the same write lock.
                 {
                     debug!("checking block {} in propagation queue", block_hash);
-                    let blocks_propagation_queue = self.blocks_propagation_queue.read().await;
+                    let mut blocks_propagation_queue = self.blocks_propagation_queue.write().await;
                     if blocks_propagation_queue.contains(&block_hash) {
                         debug!("Block {} propagated is already in processing from another peer", block_hash);
                         return Ok(())
                     }
-                }
 
-                // Add it in queue
-                {
                     debug!("adding block {} in propagation queue", block_hash);
-                    let mut blocks_propagation_queue = self.blocks_propagation_queue.write().await;
                     blocks_propagation_queue.put(block_hash.clone(), None);
-                }
-
-                debug!("Received block at height {} from {}", header.get_height(), peer);
-                if self.allow_priority_blocks && peer.is_priority() {
-                    debug!("fast propagating block {} from {}", block_hash, peer);
-
-                    let zelf = Arc::clone(self);
-                    let block_hash = block_hash.clone();
-                    let header = header.clone();
-                    let source_peer_id = peer.get_id();
-
-                    spawn_task("p2p-broadcast-priority-block", async move {
-                        debug!("building generic ping packet for priority block");
-                        match zelf.build_generic_ping_packet().await {
-                            Ok(mut ping) => {
-                                // We provide the highest height available
-                                ping.set_height(header.get_height().max(ping.get_height()));
-
-                                debug!("broadcasting priority block {} with ping packet to all peers", block_hash);
-                                zelf.broadcast_block_with_ping(
-                                    &header,
-                                    ping,
-                                    &block_hash,
-                                    false,
-                                    false,
-                                    Some(source_peer_id),
-                                ).await;
-                            },
-                            Err(e) => {
-                                error!("Error while trying to broadcast priority block {}: {}", block_hash, e);
-                            }
-                        }
-                    });
                 }
 
                 let peer = Arc::clone(peer);
@@ -2246,18 +2199,10 @@ impl<S: Storage> P2pServer<S> {
             },
             Packet::ChainRequest(packet_wrapper) => {
                 trace!("Received a chain request from {}", peer);
-                let (request, ping) = packet_wrapper.consume();
-                ping.into_owned().update_peer(peer, &self.blockchain).await?;
-                let request = request.into_owned();
-                let last_request = peer.get_last_chain_sync();
-                let time = get_current_time_in_seconds();
-                // Node is trying to ask too fast our chain
-                // Don't allow faster than 1/3 of the delay
-                if (last_request * MILLIS_PER_SECOND)  + (CHAIN_SYNC_DELAY * MILLIS_PER_SECOND * 2 / 3) > time * MILLIS_PER_SECOND {
-                    debug!("{} requested sync chain too fast!", peer);
-                    return Err(P2pError::RequestSyncChainTooFast)
-                }
-                peer.set_last_chain_sync(time);
+
+                let request = packet_wrapper.open()?
+                    .packet()
+                    .into_owned();
 
                 // at least one block necessary (genesis block)
                 let request_size = request.len();
@@ -2270,8 +2215,8 @@ impl<S: Storage> P2pServer<S> {
 
                 // This can be configured by node operators
                 // Verify that the requested size is not bigger than our limit
-                if accepted_response_size > self.max_chain_response_size {
-                    accepted_response_size = self.max_chain_response_size;
+                if accepted_response_size > self.config.max_chain_response_size {
+                    accepted_response_size = self.config.max_chain_response_size;
                 }
 
                 let blocks = request.get_blocks();
@@ -2279,17 +2224,19 @@ impl<S: Storage> P2pServer<S> {
             },
             Packet::ChainResponse(response) => {
                 trace!("Received a chain response from {}", peer);
+
                 let sender = peer.get_sync_chain_channel()
                     .lock().await
                     .take()
                     .ok_or(P2pError::UnrequestedChainResponse)?;
 
-                if sender.send(response).is_err() {
+                if sender.send(response.open()?).is_err() {
                     error!("Error while sending chain response to channel of {}", peer);
                 }
             },
             Packet::Ping(ping) => {
                 trace!("Received a ping packet from {}", peer);
+                let ping = ping.open()?;
                 let current_time = get_current_time_in_seconds();
                 let empty_peer_list = ping.get_peers().is_empty();
 
@@ -2322,11 +2269,11 @@ impl<S: Storage> P2pServer<S> {
                     }
                 }
 
-                ping.into_owned().update_peer(peer, &self.blockchain).await?;
+                self.update_peer(peer, ping.into_owned()).await?;
             },
             Packet::ObjectRequest(request) => {
                 trace!("Received a object request from {}", peer);
-                let request = request.into_owned();
+                let request = request.open()?.into_owned();
                 match &request {
                     ObjectRequest::Block(hash) => {
                         debug!("{} asked full block {}", peer, hash);
@@ -2339,11 +2286,11 @@ impl<S: Storage> P2pServer<S> {
                         match block {
                             Ok(block) => {
                                 debug!("block {} found, sending it", hash);
-                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::Block(Cow::Borrowed(&block)))).await?;
+                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::Block(Cow::Borrowed(&block)).into())).await?;
                             },
                             Err(e) => {
                                 debug!("{} asked block '{}' but not present in our chain: {}", peer, hash, e);
-                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::NotFound(request))).await?;
+                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::NotFound(request).into())).await?;
                             }
                         };
                     },
@@ -2358,24 +2305,24 @@ impl<S: Storage> P2pServer<S> {
                         match block {
                             Ok(block) => {
                                 debug!("block header {} found, sending it", hash);
-                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::BlockHeader(Cow::Borrowed(&block)))).await?;
+                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::BlockHeader(Cow::Borrowed(&block)).into())).await?;
                             },
                             Err(e) => {
                                 debug!("{} asked block header '{}' but not present in our chain: {}", peer, hash, e);
-                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::NotFound(request))).await?;
+                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::NotFound(request).into())).await?;
                             }
                         };
                     },
                     ObjectRequest::Transaction(hash) => {
                         debug!("{} asked tx {}", peer, hash);
-                        match self.blockchain.get_tx(hash).await {
-                            Ok(tx) => {
+                        match self.blockchain.get_tx(hash).await? {
+                            Some(tx) => {
                                 debug!("tx {} found, sending it", hash);
-                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::Transaction(Cow::Borrowed(&tx)))).await?;
+                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::Transaction(Cow::Borrowed(&tx)).into())).await?;
                             },
-                            Err(e) => {
-                                debug!("{} asked tx '{}' but not present in our chain: {}", peer, hash, e);
-                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::NotFound(request))).await?;
+                            None => {
+                                debug!("{} asked tx '{}' but not present in our chain", peer, hash);
+                                peer.send_packet(Packet::ObjectResponse(ObjectResponse::NotFound(request).into())).await?;
                             }
                         }
                     }
@@ -2383,7 +2330,7 @@ impl<S: Storage> P2pServer<S> {
             },
             Packet::ObjectResponse(response) => {
                 trace!("Received a object response from {}", peer);
-                let response = response.to_owned();
+                let response = response.open()?.to_owned();
                 trace!("Object response received is {}", response.get_hash());
 
                 // check if we requested it from this peer directly
@@ -2401,10 +2348,9 @@ impl<S: Storage> P2pServer<S> {
             },
             Packet::NotifyInventoryRequest(packet_wrapper) => {
                 trace!("Received a inventory request from {}", peer);
-                let (request, ping) = packet_wrapper.consume();
-                ping.into_owned().update_peer(peer, &self.blockchain).await?;
-
-                let request = request.into_owned();
+                let request = packet_wrapper.open()?
+                    .packet()
+                    .into_owned();
 
                 let page = request.page();
                 let page_id = page.unwrap_or(0);
@@ -2412,6 +2358,7 @@ impl<S: Storage> P2pServer<S> {
 
                 let (is_last, packet) = {
                     let mempool = self.blockchain.get_mempool().read().await;
+                    let mempool = mempool.read().await;
                     let txs = mempool.get_txs()
                         .keys()
                         .skip(skip)
@@ -2429,7 +2376,7 @@ impl<S: Storage> P2pServer<S> {
                     };
 
                     let is_last = next_page.is_none();
-                    let packet = Packet::NotifyInventoryResponse(NotifyInventoryResponse::new(next_page, Cow::Owned(txs))).to_bytes();
+                    let packet = Packet::NotifyInventoryResponse(NotifyInventoryResponse::new(next_page, Cow::Owned(txs)).into()).to_bytes()?;
                     (is_last, packet)
                 };
 
@@ -2447,14 +2394,16 @@ impl<S: Storage> P2pServer<S> {
                 }
             },
             Packet::NotifyInventoryResponse(inventory) => {
-                debug!("Received a notify inventory from {}: {} txs", peer, inventory.len());
-                if !peer.has_requested_inventory() {
+                let mut guard = peer.get_requested_inventory().lock().await;
+                if !*guard {
                     warn!("Received a notify inventory from {} but we didn't request it", peer);
                     return Err(P2pError::UnrequestedPacket)
                 }
 
+                let inventory = inventory.open()?;
+                debug!("Received a notify inventory from {}: {} txs", peer, inventory.len());
                 // we received the inventory
-                peer.set_requested_inventory(false);
+                *guard = false;
                 peer.set_last_inventory(get_current_time_in_seconds());
 
                 let next_page = inventory.next();
@@ -2486,8 +2435,8 @@ impl<S: Storage> P2pServer<S> {
                     trace!("Requesting next page of inventory from {}", peer);
                     let packet = Cow::Owned(NotifyInventoryRequest::new(next_page));
                     let ping = Cow::Owned(self.build_generic_ping_packet().await?);
-                    peer.set_requested_inventory(true);
-                    peer.send_packet(Packet::NotifyInventoryRequest(PacketWrapper::new(packet, ping))).await?;
+                    peer.send_packet(Packet::NotifyInventoryRequest(PacketWrapper::new(packet, ping).into())).await?;
+                    *guard = true;
                 } else {
                     // Last inventory response has been processed,
                     // we can know send back any TX in case we have any
@@ -2496,10 +2445,14 @@ impl<S: Storage> P2pServer<S> {
                 }
             },
             Packet::BootstrapChainRequest(request) => {
-                let response = self.handle_bootstrap_chain_request(peer, request).await?;
-                peer.send_packet(Packet::BootstrapChainResponse(response)).await?;
+                if self.flags.contains(Flags::DISABLE_FAST_SYNC) {
+                    return Err(P2pError::FastSyncDisabled)
+                }
+                let response = self.handle_bootstrap_chain_request(peer, request.open()?).await?;
+                peer.send_packet(Packet::BootstrapChainResponse(response.into())).await?;
             },
             Packet::BootstrapChainResponse(response) => {
+                let response = response.open()?;
                 debug!("Received a bootstrap chain response ({:?}) from {}", response.kind(), peer);
                 if let Some(sender) = peer.get_bootstrap_request_with_id(response.id()).await {
                     trace!("Sending bootstrap chain response ({:?})", response.kind());
@@ -2514,29 +2467,20 @@ impl<S: Storage> P2pServer<S> {
             },
             Packet::PeerDisconnected(packet) => {
                 // This packet is used to keep sync between peers being shared
-                let addr = packet.to_addr();
+                let addr = packet.open()?.to_addr();
                 debug!("{} disconnected from {}", addr, peer);
                 {
-                    let mut shared_peers = peer.get_peers().lock().await;
+                    let mut shared_peers = peer.get_peers().write().await;
                     if shared_peers.pop(&addr).is_none() {
                         debug!("{} disconnected from {} but its not in our shared peer, maybe it disconnected from us too", addr, peer.get_outgoing_address());
                         return Ok(())
                     }
                 }
 
-                if peer.shareable() {
-                    trace!("Locking RPC Server to notify PeerDisconnected event");
-                    if let Some(rpc) = self.blockchain.get_rpc().read().await.as_ref() {
-                        if rpc.is_event_tracked(&NotifyEvent::PeerPeerDisconnected).await {
-                            let value = PeerPeerDisconnectedEvent {
-                                peer_id: peer.get_id(),
-                                peer_addr: addr
-                            };
-                            rpc.notify_clients_with(&NotifyEvent::PeerPeerDisconnected, value).await;
-                        }
-                    }
-                    trace!("End locking for PeerDisconnected event");
-                }
+                self.notify_peer_event(PeerEvent::PeerDisconnected {
+                    peer: Arc::clone(peer),
+                    addr,
+                });
             }
         };
         Ok(())
@@ -2544,8 +2488,9 @@ impl<S: Storage> P2pServer<S> {
 
     // Listen to incoming packets from a connection
     // Packet is read from the same task always, while its handling is delegated to a unique task
-    async fn listen_connection(self: &Arc<Self>, peer: &Arc<Peer>, mut receiver: mpsc::Receiver<Packet<'static>>) -> Result<(), P2pError> {
-        let mut executor = Executor::new();
+    async fn listen_connection(self: &Arc<Self>, peer: &Arc<Peer>, mut receiver: mpsc::Receiver<(Packet<'static>, Option<oneshot::Sender<()>>)>) -> Result<(), P2pError> {
+        let mut executor = SequentialExecutor::new();
+        let mut independent = FuturesUnordered::new();
         let mut peer_exit = peer.get_exit_receiver();
 
         loop {
@@ -2555,72 +2500,70 @@ impl<S: Storage> P2pServer<S> {
                     debug!("Peer {} has exited, stopping packet listener...", peer);
                     break;
                 },
-                Some(packet) = receiver.recv() => {
+                Some(close) = executor.next() => {
+                    if close {
+                        break;
+                    }
+                },
+                Some(close) = independent.next() => {
+                    if close {
+                        break;
+                    }
+                },
+                Some((mut packet, handled)) = receiver.recv() => {
+                    let packet_id = packet.get_id();
+                    trace!("received packet #{} from {}", packet_id, peer);
+                    counter!(
+                        "xelis_p2p_packets_total",
+                        "peer_id" => peer.get_id().to_string(),
+                        "packet_id" => packet_id.to_string()
+                    ).increment(1u64);
+
+                    match self.prepare_incoming_packet(peer, &mut packet).await {
+                        Ok(packet) => packet,
+                        Err(e) => {
+                            if self.handle_packet_error(peer, packet_id, e).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
                     let dependent = packet.is_order_dependent();
+                    // Blocks have a short admission path, with no storage lookup
+                    // or common-peer scans. Run it before queued TX body handlers.
+                    // Peer-state packets also run inline to preserve receive order.
+                    let immediate = packet.is_immediate() || handled.is_some();
                     let future = {
                         let zelf = Arc::clone(self);
                         let peer = Arc::clone(peer);
 
                         async move {
-                            let packet_id = packet.get_id();
                             trace!("handling received packet #{} from {}", packet_id, peer);
-                            counter!(
-                                "xelis_p2p_packets_total",
-                                "peer_id" => peer.get_id().to_string(),
-                                "packet_id" => packet_id.to_string()
-                            ).increment(1u64);
                             if let Err(e) = zelf.handle_incoming_packet(&peer, packet).await {
-                                counter!(
-                                    "xelis_p2p_packet_errors_total",
-                                    "peer_id" => peer.get_id().to_string(),
-                                    "packet_id" => packet_id.to_string()
-                                ).increment(1u64);
-                                warn!("Error while handling packet #{} from {}: {}", packet_id, peer, e);
-                                // check that we don't have too many fails
-                                // otherwise disconnect peer
-                                // Priority nodes are not disconnected
-                                if peer.get_fail_count() >= zelf.fail_count_limit && !peer.is_priority() {
-                                    warn!("High fail count detected for {}! Closing connection...", peer);
-                                    if let Err(e) = peer.close_and_temp_ban(zelf.temp_ban_time).await {
-                                        error!("Error while trying to close connection with {} due to high fail count: {}", peer, e);
-                                    }
-
+                                if zelf.handle_packet_error(&peer, packet_id, e).await {
                                     return true
                                 }
+                            }
+
+                            if let Some(handled) = handled {
+                                let _ = handled.send(());
                             }
 
                             false
                         }
                     };
 
-                    if !self.handle_peer_packets_in_dedicated_task {
-                        // If we don't handle packets in dedicated task, we can just run it directly
-                        // This is useful when we want to handle packets immediately
+                    // Responses and block admission bypass the ordinary backlog.
+                    // Keep backpressure when the ordinary handler limit is reached.
+                    if immediate || executor.len() + independent.len() >= self.config.concurrency_task_count_limit {
                         if future.await {
                             break;
                         }
+                    } else if self.config.handle_peer_packets_in_dedicated_task && !dependent {
+                        independent.push(future);
                     } else {
-                        if dependent {
-                            executor.push_back(future);
-                        } else {
-                            // Detached packet handlers must still stop when their peer
-                            // is removed, otherwise they retain Arc<Peer> and its socket.
-                            let mut peer_exit = peer.get_exit_receiver();
-                            let future = async move {
-                                select! {
-                                    biased;
-                                    _ = peer_exit.recv() => true,
-                                    result = future => result
-                                }
-                            };
-                            tokio::spawn(future);
-                        }
-                    }
-
-                },
-                Some(res) = executor.next() => {
-                    if res {
-                        break;
+                        executor.push_back(future);
                     }
                 },
                 else => {
@@ -2702,13 +2645,14 @@ impl<S: Storage> P2pServer<S> {
         let mut count = 0;
         for peer in self.peer_list.get_peers().read().await.values() {
             if peer.is_priority() {
-                if let Some(cumulative_difficulty) = &cumulative_difficulty {
-                    let peer_cumulative_difficulty = peer.get_cumulative_difficulty().lock().await;
-                    if *peer_cumulative_difficulty < *cumulative_difficulty {
+                if let Some(cumulative_difficulty) = cumulative_difficulty.as_ref() {
+                    let peer_cumulative_difficulty = peer.get_cumulative_difficulty().await;
+                    if peer_cumulative_difficulty < *cumulative_difficulty {
                         debug!("Skipping {} because its cumulative difficulty is lower than ours in is_connected_to_a_synced_priority_node", peer);
                         continue
                     }
                 }
+
                 let peer_topoheight = peer.get_topoheight();
                 if peer_topoheight >= topoheight || topoheight - peer_topoheight < STABLE_LIMIT {
                     count += 1;
@@ -2721,12 +2665,12 @@ impl<S: Storage> P2pServer<S> {
 
     // Get the optional tag set 
     pub fn get_tag(&self) -> &Option<String> {
-        &self.tag
+        &self.config.tag
     }
 
     // Get the maximum peers count allowed to be connected
     pub fn get_max_peers(&self) -> usize {
-        self.max_peers
+        self.config.max_peers
     }
 
     // Get our unique peer ID
@@ -2741,7 +2685,7 @@ impl<S: Storage> P2pServer<S> {
 
     // Check if we are accepting new connections by verifying if we have free outgoing slots available
     pub fn accept_new_outgoing_connections(&self) -> bool {
-        self.peer_list.get_outgoing_peers_count() < self.max_outgoing_peers 
+        self.peer_list.get_outgoing_peers_count() < self.config.max_outgoing_peers 
     }
 
     // Returns the count of peers connected
@@ -2811,7 +2755,7 @@ impl<S: Storage> P2pServer<S> {
         let direction = TimedDirection::In {
             received_at: get_current_time_in_millis()
         };
-        let mut blocks_propagation = peer.get_blocks_propagation().lock().await;
+        let mut blocks_propagation = peer.get_blocks_propagation().write().await;
         match blocks_propagation.get_mut(&hash) {
             Some((origin, is_common)) => {
                 *is_common = false;
@@ -2839,14 +2783,20 @@ impl<S: Storage> P2pServer<S> {
         };
         debug!("Ping packet has been generated for tx broadcast");
         let current_topoheight = ping.get_topoheight();
-        let packet = Packet::TransactionPropagation(PacketWrapper::new(Cow::Borrowed(&tx), Cow::Owned(ping)));
+        let packet = Packet::TransactionPropagation(PacketWrapper::new(Cow::Borrowed(tx.as_ref()), Cow::Owned(ping)).into());
         // transform packet to bytes (so we don't need to transform it for each peer)
-        let bytes = Bytes::from(packet.to_bytes());
+        let bytes = match packet.to_bytes() {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(e) => {
+                error!("Error while serializing tx propagation packet: {}", e);
+                return
+            }
+        };
         trace!("Locking peer list for tx broadcast");
         let peers = self.peer_list.get_cloned_peers().await;
         trace!("Lock acquired for tx broadcast");
 
-        stream::iter(peers).for_each_concurrent(self.stream_concurrency, |peer| {
+        stream::iter(peers).for_each_concurrent(self.config.stream_concurrency, |peer| {
             // Move the references only
             let bytes = &bytes;
             let tx = &tx;
@@ -2905,9 +2855,21 @@ impl<S: Storage> P2pServer<S> {
         counter!("xelis_p2p_broadcast_block").increment(1u64);
 
         // Build the block propagation packet
-        let block_packet = Packet::BlockPropagation(PacketWrapper::new(Cow::Borrowed(block), Cow::Borrowed(&ping)));
-        let packet_block_bytes = Bytes::from(block_packet.to_bytes());
-        let packet_ping_bytes = Bytes::from(Packet::Ping(Cow::Owned(ping)).to_bytes());
+        let block_packet = Packet::BlockPropagation(PacketWrapper::new(Cow::Borrowed(block), Cow::Borrowed(&ping)).into());
+        let packet_block_bytes = match block_packet.to_bytes() {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(e) => {
+                error!("Error while serializing block packet: {}", e);
+                return;
+            }
+        };
+        let packet_ping_bytes = match Packet::Ping(PacketMode::Opened(Cow::Owned(ping))).to_bytes() {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(e) => {
+                error!("Error while serializing ping packet: {}", e);
+                return;
+            }
+        };
 
         // Lock the block from being handled again as we are broadcasting it
         if is_from_mining {
@@ -2917,103 +2879,33 @@ impl<S: Storage> P2pServer<S> {
         }
 
         trace!("start broadcasting block {} to all peers", hash);
-        // Move the reference only which is copy
-        let packet_block_bytes = &packet_block_bytes;
-        let packet_ping_bytes = &packet_ping_bytes;
+        let announcement = BlockBroadcast {
+            hash: Arc::clone(hash),
+            height: block.get_height(),
+            stable_limit: get_stable_limit(block.get_version()),
+            block_bytes: packet_block_bytes,
+            ping_bytes: packet_ping_bytes,
+            is_from_mining,
+            send_ping,
+        };
 
-        let stable_limit = get_stable_limit(block.get_version());
-
+        // Enqueue without waiting on any peer. Its writer prioritizes this channel
+        // and rechecks eligibility and duplicate suppression before transmission.
         // Prepare all the futures to execute them in parallel
+        let announcement = &announcement;
         stream::iter(self.peer_list.get_cloned_peers().await)
-            .for_each_concurrent(self.stream_concurrency, |peer| async move {
-                // A propagated block must never be sent back to the peer it
-                // came from. The per-peer propagation cache provides a second
-                // layer of protection, but this explicit identity check also
-                // covers fast propagation before the block is fully queued.
+            .for_each_concurrent(None, |peer| async move {
                 if exclude_peer_id.is_some_and(|peer_id| peer.get_id() == peer_id) {
-                    trace!("Skipping {} for block {} because it is the source peer", peer, hash);
                     return;
                 }
 
-                // if the peer can directly accept this new block, send it
-                let peer_height = peer.get_height();
-
-                // if the peer is not too far from us, send the block
-                // check that peer height is greater or equal to block height but still under or equal to STABLE_LIMIT
-                // or, check that peer height has a difference of maximum 1 block
-                // (block height is always + 1 above the highest tip height, so we can just check that peer height is not above block height + 1, it's enough in 90% of time)
-                // chain can accept old blocks (up to STABLE_LIMIT) but new blocks only N+1
-                // Easier way: we could simply check that the block height is above peer stable height
-                if (peer_height >= block.get_height() && peer_height - block.get_height() <= stable_limit) || (peer_height <= block.get_height() && block.get_height() - peer_height <= 1) {
-                    // Don't lock the blocks propagation while sending the packet
-                    let send_block = {
-                        trace!("locking blocks propagation for peer {}", peer);
-                        let mut blocks_propagation = peer.get_blocks_propagation().lock().await;
-                        trace!("end locking blocks propagation for peer {}", peer);
-
-                        // If the peer is marked as common, lets send him anyway for better propagation
-                        let send = is_from_mining || blocks_propagation.peek(hash)
-                            .map_or(true, |(_, is_common)| *is_common);
-
-                        // check that this block was never shared with this peer
-                        if send {
-                            // we broadcasted to him, add it to the cache
-                            // he should not send it back to us if it's a block found by us
-                            // Because only us is aware of this block
-                            let direction = if is_from_mining {
-                                TimedDirection::Both {
-                                    sent_at: get_current_time_in_millis(),
-                                    // Never received, but locked
-                                    received_at: 0
-                                }
-                            } else {
-                                TimedDirection::Out {
-                                    sent_at: get_current_time_in_millis()
-                                }
-                            };
-                            blocks_propagation.put(hash.clone(), (direction, false));
-                        }
-
-                        send
-                    };
-
-                    if send_block {
-                        log!(self.block_propagation_log_level, "Broadcast {} to {}", hash, peer);
-
-                        // We update the peer height to the block height
-                        // As we expect that the peer will accept this block
-                        peer.set_height(block.get_height().max(peer.get_height()));
-
-                        if let Err(e) = peer.send_bytes(packet_block_bytes.clone()).await {
-                            debug!("Error on broadcast block {} to {}: {}", hash, peer, e);
-                        }
-                        trace!("{} has been broadcasted to {}", hash, peer);
-                    } else if send_ping {
-                        log!(self.block_propagation_log_level, "{} contains {}, don't broadcast block to him", peer, hash);
-                        // But we can notify him with a ping packet that we got the block
-                        if let Err(e) = peer.send_bytes(packet_ping_bytes.clone()).await {
-                            debug!("Error on sending ping for notifying that we accepted the block {} to {}: {}", hash, peer, e);
-                        } else {
-                            trace!("{} has been notified that we have the block {}", peer, hash);
-                            peer.set_last_ping_sent(get_current_time_in_seconds());
-                        }
-                    }
-                } else if send_ping && peer_height >= block.get_height().saturating_sub(stable_limit) {
-                    // Peer is above us, send him a ping packet to inform him we got a block propagated
-                    log!(self.block_propagation_log_level, "send ping (block {}) for propagation to {}", hash, peer);
-                    if let Err(e) = peer.send_bytes(packet_ping_bytes.clone()).await {
-                        debug!("Error on sending ping to peer for notifying that we got the block {} to {}: {}", hash, peer, e);
-                    } else {
-                        trace!("{} has been notified that we received the block {}", peer, hash);
-                        peer.set_last_ping_sent(get_current_time_in_seconds());
-                    }
-                } else {
-                    // Peer is too far, don't send the block and neither the ping packet
-                    log::log!(self.block_propagation_log_level, "Cannot broadcast {} at height {} to {}, too far", hash, block.get_height(), peer);
+                if let Err(e) = peer.queue_block_broadcast(announcement.clone()).await {
+                    counter!("xelis_p2p_block_broadcast_queue_errors_total").increment(1u64);
+                    debug!("Error scheduling block {} broadcast to {}: {}", hash, peer, e);
                 }
-        }).await;
+            }).await;
 
-        debug!("broadcasting block {} is done", hash);
+        debug!("Block {} broadcast scheduled", hash);
     }
 
     // Build a block id list to share our DAG order and chain state
@@ -3049,13 +2941,15 @@ impl<S: Storage> P2pServer<S> {
 
     // Request the inventory of a peer
     // This will sends him a request packet so we get notified of all its TXs hashes in its mempool
-    async fn request_inventory_of(&self, peer: &Arc<Peer>) -> Result<(), BlockchainError> {
-        if self.disable_fetching_txs_propagated {
+    async fn request_inventory_of(&self, peer: &Arc<Peer>, force: bool) -> Result<(), BlockchainError> {
+        if self.config.disable_fetching_txs_propagated {
             debug!("skipping inventory request from {} due to fetching disabled", peer);                    
             return Ok(())
         }
 
-        if peer.has_requested_inventory() {
+        // Keep the lock until we've sent the request to avoid sending multiple requests to the same peer
+        let mut inventory = peer.get_requested_inventory().lock().await;
+        if !force && *inventory {
             debug!("skipping inventory request from {} due to already requested", peer);                    
             return Ok(())
         }
@@ -3065,8 +2959,9 @@ impl<S: Storage> P2pServer<S> {
 
         let packet = Cow::Owned(NotifyInventoryRequest::new(None));
         let ping = Cow::Owned(self.build_generic_ping_packet().await?);
-        peer.set_requested_inventory(true);
-        peer.send_packet(Packet::NotifyInventoryRequest(PacketWrapper::new(packet, ping))).await?;
+        peer.send_packet(Packet::NotifyInventoryRequest(PacketWrapper::new(packet, ping).into())).await?;
+        *inventory = true;
+
         Ok(())
     }
 

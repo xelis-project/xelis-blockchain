@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use xelis_vm::{ValueCell, tid};
+use matriochka::Error;
+use xelis_vm::{OwnedValue, tid};
 
 use crate::{
     account::CiphertextCache,
@@ -12,12 +13,14 @@ use crate::{
         ContractProvider,
         ContractStorage,
     },
-    crypto::Hash,
+    crypto::{Hash, PublicKey},
 };
 
 #[derive(Debug, Default, Clone)]
 pub struct MockStorageProvider {
-    pub contracts: HashMap<Hash, HashMap<ValueCell, (TopoHeight, Option<ValueCell>)>>,
+    pub contracts: HashMap<Hash, HashMap<OwnedValue, (TopoHeight, Option<OwnedValue>)>>,
+    // Stored event callbacks registrations: (contract, event id, listener)
+    pub event_callbacks: HashSet<(Hash, u64, Hash)>,
 }
 
 tid!(MockStorageProvider);
@@ -27,18 +30,18 @@ impl ContractStorage for MockStorageProvider {
     async fn load_data(
         &self,
         contract: &Hash,
-        key: &ValueCell,
+        key: &OwnedValue,
         _: TopoHeight,
-    ) -> Result<Option<(TopoHeight, Option<ValueCell>)>, anyhow::Error> {
+    ) -> Result<Option<(TopoHeight, Option<OwnedValue>)>, Error> {
         Ok(self.contracts.get(contract).and_then(|c| c.get(key).cloned()))
     }
 
     async fn load_data_latest_topoheight(
         &self,
         contract: &Hash,
-        key: &ValueCell,
+        key: &OwnedValue,
         _: TopoHeight,
-    ) -> Result<Option<TopoHeight>, anyhow::Error> {
+    ) -> Result<Option<TopoHeight>, Error> {
         Ok(self
             .contracts
             .get(contract)
@@ -46,7 +49,7 @@ impl ContractStorage for MockStorageProvider {
             .map(|(topo, _)| *topo))
     }
 
-    async fn has_contract(&self, contract: &Hash, _: TopoHeight) -> Result<bool, anyhow::Error> {
+    async fn has_contract(&self, contract: &Hash, _: TopoHeight) -> Result<bool, Error> {
         Ok(self.contracts.contains_key(contract))
     }
 }
@@ -58,16 +61,16 @@ impl<'ty> ContractProvider<'ty> for MockStorageProvider {
         _: &Hash,
         _: &Hash,
         _: TopoHeight,
-    ) -> Result<Option<(TopoHeight, u64)>, anyhow::Error> {
+    ) -> Result<Option<(TopoHeight, u64)>, Error> {
         Ok(None)
     }
 
     async fn get_account_balance_for_asset(
         &self,
-        _: &crate::crypto::PublicKey,
+        _: &PublicKey,
         _: &Hash,
         _: TopoHeight,
-    ) -> Result<Option<(TopoHeight, CiphertextCache)>, anyhow::Error> {
+    ) -> Result<Option<(TopoHeight, CiphertextCache)>, Error> {
         Ok(None)
     }
 
@@ -75,11 +78,11 @@ impl<'ty> ContractProvider<'ty> for MockStorageProvider {
         &self,
         _: &Hash,
         _: TopoHeight,
-    ) -> Result<bool, anyhow::Error> {
+    ) -> Result<bool, Error> {
         Ok(false)
     }
 
-    async fn asset_exists(&self, _: &Hash, _: TopoHeight) -> Result<bool, anyhow::Error> {
+    async fn asset_exists(&self, _: &Hash, _: TopoHeight) -> Result<bool, Error> {
         Ok(false)
     }
 
@@ -87,7 +90,7 @@ impl<'ty> ContractProvider<'ty> for MockStorageProvider {
         &self,
         _: &Hash,
         _: TopoHeight,
-    ) -> Result<Option<(TopoHeight, AssetData)>, anyhow::Error> {
+    ) -> Result<Option<(TopoHeight, AssetData)>, Error> {
         Ok(None)
     }
 
@@ -95,15 +98,15 @@ impl<'ty> ContractProvider<'ty> for MockStorageProvider {
         &self,
         _: &Hash,
         _: TopoHeight,
-    ) -> Result<(TopoHeight, u64), anyhow::Error> {
+    ) -> Result<(TopoHeight, u64), Error> {
         Ok((0, 0))
     }
 
     async fn account_exists(
         &self,
-        _: &crate::crypto::PublicKey,
+        _: &PublicKey,
         _: TopoHeight,
-    ) -> Result<bool, anyhow::Error> {
+    ) -> Result<bool, Error> {
         Ok(false)
     }
 
@@ -111,17 +114,17 @@ impl<'ty> ContractProvider<'ty> for MockStorageProvider {
         &self,
         _: &Hash,
         _: TopoHeight,
-    ) -> Result<Option<(TopoHeight, Option<ContractModule>)>, anyhow::Error> {
+    ) -> Result<Option<(TopoHeight, Option<ContractModule>)>, Error> {
         Ok(None)
     }
 
     async fn has_contract_callback_for_event(
         &self,
-        _: &Hash,
-        _: u64,
-        _: &Hash,
+        contract: &Hash,
+        event_id: u64,
+        listener: &Hash,
         _: TopoHeight,
-    ) -> Result<bool, anyhow::Error> {
-        Ok(false)
+    ) -> Result<bool, Error> {
+        Ok(self.event_callbacks.contains(&(contract.clone(), event_id, listener.clone())))
     }
 }

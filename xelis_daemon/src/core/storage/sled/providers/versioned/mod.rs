@@ -101,7 +101,7 @@ impl SledStorage {
                 match new_topo_pointer {
                     Some(topo) => {
                         trace!("overwriting the topo pointer");
-                        Self::insert_into_disk(snapshot.as_mut(), tree_pointer, key, topo.to_bytes())?;
+                        Self::insert_into_disk(snapshot.as_mut(), tree_pointer, key, topo.to_bytes()?)?;
                     },
                     None => {
                         trace!("no new topo pointer to set, deleting the pointer from tree");
@@ -151,16 +151,17 @@ impl SledStorage {
                             patched = true;
                             data.set_previous_topoheight(None);
 
-                            Self::insert_into_disk(snapshot.as_mut(), tree_versioned, &versioned_key, data.to_bytes())?;
+                            Self::insert_into_disk(snapshot.as_mut(), tree_versioned, &versioned_key, data.to_bytes()?)?;
                         }
                     }
                 }
             }
         } else {
-            for el in Self::iter_keys::<TopoHeight>(cloned.as_ref(), tree_versioned) {
-                let topo = el?;
-                if topo < topoheight {
-                    Self::remove_from_disk_without_reading(snapshot.as_mut(), tree_versioned, &topo.to_be_bytes())?;
+            for el in Self::iter_raw(cloned.as_ref(), tree_versioned) {
+                let (key, _) = el?;
+                // Only the prefix is the topoheight. Deletion needs the entire key.
+                if TopoHeight::from_bytes_non_strict(&key)? < topoheight {
+                    Self::remove_from_disk_without_reading(snapshot.as_mut(), tree_versioned, &key)?;
                 }
             }
         }

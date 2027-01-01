@@ -1,4 +1,17 @@
-use crate::{block::Algorithm, serializer::{Reader, ReaderError, Serializer, Writer}};
+use xelis_vm::Opaque;
+use crate::{
+    block::Algorithm,
+    contract::{v2_opaque_cost, HASH_32_BYTES_GAS, EQ_32_BYTES_GAS},
+    serializer::{
+        Error as SerializationError,
+        Readable,
+        Reader,
+        ReaderError,
+        Serializer,
+        Writable,
+        Writer,
+    },
+};
 use std::{
     borrow::Cow,
     convert::TryInto,
@@ -17,8 +30,16 @@ use xelis_hash::{v1, v2, v3};
 pub const HASH_SIZE: usize = 32; // 32 bytes / 256 bits
 
 /// A cryptographic hash represented as a 32-byte array.
-#[derive(Eq, PartialEq, PartialOrd, Ord, Clone, Debug, JsonSchema)]
+#[derive(Eq, PartialEq, PartialOrd, Ord, Clone, Debug, JsonSchema, Opaque, Default)]
 #[schemars(with = "String")]
+#[opaque(
+    name = "Hash",
+    json,
+    display,
+    serializable,
+    hash_cost = v2_opaque_cost(context, HASH_32_BYTES_GAS),
+    eq_cost = v2_opaque_cost(context, EQ_32_BYTES_GAS)
+)]
 pub struct Hash([u8; HASH_SIZE]);
 
 impl Hash {
@@ -98,13 +119,14 @@ pub fn pow_hash(work: &[u8], algorithm: Algorithm) -> Result<Hash, XelisHashErro
 }
 
 impl Serializer for Hash {
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let hash = reader.read_hash()?;
-        Ok(hash)
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            <[u8; HASH_SIZE]>::read(reader).map(Hash::new)
+        })
     }
 
-    fn write(&self, writer: &mut Writer) {
-        writer.write_hash(self);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| writer.extend_bytes(self.as_bytes()))
     }
 
     fn size(&self) -> usize {
@@ -155,7 +177,7 @@ impl<'a> Deserialize<'a> for Hash {
 pub trait Hashable: Serializer {
     #[inline(always)]
     fn hash(&self) -> Hash {
-        let bytes = self.to_bytes();
+        let bytes = self.to_bytes().expect("serialization for hashing failed");
         hash(&bytes)
     }
 }
@@ -180,7 +202,32 @@ impl<'a> Into<Cow<'a, Hash>> for &'a Hash {
 
 #[cfg(test)]
 mod tests {
+    use crate::contract::ContractVersion;
+    use xelis_vm::{OpaqueValue, VMContext};
+
     use super::*;
+
+    #[test]
+    fn hash_opaque_costs_are_charged_only_in_v2() {
+        let hash = Hash::zero();
+        for (version, expected_hash, expected_eq) in [
+            (None, 0, 0),
+            (Some(ContractVersion::V0), 0, 0),
+            (Some(ContractVersion::V1), 0, 0),
+            (Some(ContractVersion::V2), HASH_32_BYTES_GAS, EQ_32_BYTES_GAS),
+        ] {
+            let mut context = VMContext::with_gas_limit(1_000);
+            if let Some(version) = version {
+                context.insert(version);
+            }
+
+            hash.pre_hash_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), expected_hash);
+
+            hash.pre_eq_cost(&mut context).unwrap();
+            assert_eq!(context.current_gas_usage(), expected_hash + expected_eq);
+        }
+    }
 
     #[test]
     fn test_ordering() {

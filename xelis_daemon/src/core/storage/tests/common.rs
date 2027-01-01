@@ -6,19 +6,29 @@ use indexmap::IndexSet;
 use xelis_common::{
     account::{BalanceType, VersionedBalance, VersionedNonce},
     asset::{AssetData, AssetOwner, MaxSupplyMode, VersionedAssetData},
-    block::{BlockHeader, BlockVersion, EXTRA_NONCE_SIZE},
+    block::{BlockHeader, BlockVersion, TopoHeight, EXTRA_NONCE_SIZE},
     config::XELIS_ASSET,
     contract::{ContractLog, ContractLogs, ContractModule, EventCallbackRegistration, ScheduledExecution, ScheduledExecutionKind, Source},
     crypto::{Hash, KeyPair, PublicKey},
     difficulty::Difficulty,
     immutable::Immutable,
     network::Network,
+    tokio::sync::RwLock,
     transaction::MultiSigPayload,
     varuint::VarUint,
     versioned::Versioned
 };
-use xelis_vm::{Module, Primitive, ValueCell};
-use crate::core::storage::Storage;
+use xelis_vm::{
+    PrimitiveInteger,
+    Module,
+    Primitive,
+    OwnedValue
+};
+use crate::core::storage::{
+    snapshot::{RwSnapshotWrapper, SnapshotWrapper},
+    types::TopoHeightMetadata,
+    Storage
+};
 
 pub struct TestData {
     pub network: Network,
@@ -226,7 +236,7 @@ pub async fn test_contract_event_callback_storage<S: Storage>(mut storage: S) ->
     assert!(retrieved_versioned.get().is_some(), "Callback registration should exist");
     let retrieved_callback = retrieved_versioned.get().as_ref().unwrap();
     assert_eq!(retrieved_callback.chunk_id, 0, "Chunk ID mismatch");
-    assert_eq!(retrieved_callback.max_gas, 100, "Max gas mismatch");
+    assert_eq!(retrieved_callback.max_gas().unwrap(), 100, "Max gas mismatch");
     
     Ok(())
 }
@@ -290,6 +300,23 @@ pub async fn test_contract_event_callback_retrieval<S: Storage>(mut storage: S) 
     Ok(())
 }
 
+// A contract deployed in the block being applied is not stored yet.
+// Emitting an event from it must find no listener instead of failing.
+pub async fn test_event_callbacks_for_unknown_contract<S: Storage>(storage: S) -> Result<()> {
+    let contract_hash = Hash::new([30u8; 32]);
+
+    let callbacks = storage.get_event_callbacks_available_at_maximum_topoheight(
+        &contract_hash,
+        42u64,
+        10u64,
+    ).await.context("Failed to get event callbacks of unknown contract")?;
+
+    pin_mut!(callbacks);
+    assert!(callbacks.next().await.is_none(), "Unknown contract must have no listener");
+
+    Ok(())
+}
+
 pub async fn test_contract_event_callback_versioning<S: Storage>(mut storage: S) -> Result<()> {
     let contract_hash = Hash::new([30u8; 32]);
     let listener_hash = Hash::new([31u8; 32]);
@@ -342,7 +369,7 @@ pub async fn test_contract_event_callback_versioning<S: Storage>(mut storage: S)
     
     assert!(result_v1.is_some(), "Should find v1 at topoheight 8");
     let result_v1 = result_v1.unwrap();
-    assert_eq!(result_v1.1.get().as_ref().unwrap().max_gas, 300, "v1 max_gas should be 300");
+    assert_eq!(result_v1.1.get().as_ref().unwrap().max_gas().unwrap(), 300, "v1 max_gas should be 300");
     
     // Get at topoheight 15 should return v2
     let result_v2 = storage.get_event_callback_for_contract_at_maximum_topoheight(
@@ -354,7 +381,7 @@ pub async fn test_contract_event_callback_versioning<S: Storage>(mut storage: S)
     
     assert!(result_v2.is_some(), "Should find v2 at topoheight 15");
     let result_v2 = result_v2.unwrap();
-    assert_eq!(result_v2.1.get().as_ref().unwrap().max_gas, 400, "v2 max_gas should be 400");
+    assert_eq!(result_v2.1.get().as_ref().unwrap().max_gas().unwrap(), 400, "v2 max_gas should be 400");
     
     Ok(())
 }
@@ -430,15 +457,14 @@ pub async fn test_contract_scheduled_execution_storage<S: Storage>(mut storage: 
     storage.set_last_contract_to(&contract_hash, topoheight, &versioned).await.context("Failed to create contract")?;
     
     // Create a scheduled execution
-    let execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([51u8; 32])),
-        contract: contract_hash.clone(),
-        kind: ScheduledExecutionKind::TopoHeight(execution_topoheight),
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 1000,
-        gas_sources: Default::default(),
-    };
+    let execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([51u8; 32])),
+        contract_hash.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: topoheight },
+        [(Source::Contract(contract_hash.clone()), 1000)].into(),
+    ).unwrap();
     
     // Store scheduled execution
     storage.set_contract_scheduled_execution_at_topoheight(
@@ -486,15 +512,14 @@ pub async fn test_contract_scheduled_execution_retrieval<S: Storage>(mut storage
     
     // Store multiple scheduled executions for different contracts at the same execution topoheight
     for (idx, contract) in vec![(0u64, contract1), (1u64, contract2)].into_iter() {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([62u8 + idx as u8; 32])),
-            contract: contract.clone(),
-            kind: ScheduledExecutionKind::TopoHeight(execution_topoheight),
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 2000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([62u8 + idx as u8; 32])),
+            contract.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight, registration_topoheight: topoheight + idx },
+            [(Source::Contract(contract.clone()), 2000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract,
@@ -536,15 +561,14 @@ pub async fn test_contract_scheduled_execution_at_topoheight_range<S: Storage>(m
     
     // Store scheduled executions registered at different topoheights
     for reg_topo in 0u64..5 {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([71 + reg_topo as u8; 32])),
-            contract: contract_hash.clone(),
-            kind: ScheduledExecutionKind::TopoHeight(100 + reg_topo),
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 3000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([71 + reg_topo as u8; 32])),
+            contract_hash.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 100 + reg_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract_hash.clone()), 3000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract_hash,
@@ -664,15 +688,14 @@ pub async fn test_cleanup_below_topoheight_with_mixed_data<S: Storage>(mut stora
     storage.set_last_contract_to(&contract_hash, 0u64, &versioned).await.context("Failed to create contract")?;
     
     for topo in 0u64..10 {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([141u8 + topo as u8; 32])),
-            contract: contract_hash.clone(),
-            kind: ScheduledExecutionKind::TopoHeight(50 + topo),
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 6000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([141u8 + topo as u8; 32])),
+            contract_hash.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 50 + topo, registration_topoheight: topo },
+            [(Source::Contract(contract_hash.clone()), 6000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract_hash,
@@ -735,15 +758,14 @@ pub async fn test_cleanup_all_data_types_at_topoheight<S: Storage>(mut storage: 
     ).await.context("Failed to set callback")?;
     
     // Set scheduled execution at target topoheight
-    let execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([152u8; 32])),
-        contract: contract_hash.clone(),
-        kind: ScheduledExecutionKind::TopoHeight(60),
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 4000,
-        gas_sources: Default::default(),
-    };
+    let execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([152u8; 32])),
+        contract_hash.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight: 60, registration_topoheight: target_topo },
+        [(Source::Contract(contract_hash.clone()), 4000)].into(),
+    ).unwrap();
     storage.set_contract_scheduled_execution_at_topoheight(
         &contract_hash,
         target_topo,
@@ -809,7 +831,10 @@ pub async fn test_cleanup_all_data_types_at_topoheight<S: Storage>(mut storage: 
 
 pub async fn test_contract_logs_cleanup<S: Storage>(mut storage: S) -> Result<()> {
     let caller = Hash::new([230u8; 32]);
-    let logs = ContractLogs::from(vec![ContractLog::RefundGas { amount: 10 }]);
+    let logs = ContractLogs::from(vec![ContractLog::RefundGas {
+        amount: 10,
+        source: Source::Contract(caller.clone()),
+    }]);
 
     storage.set_contract_logs_for_caller(&caller, &logs).await?;
     assert!(storage.has_contract_logs_for_caller(&caller).await?, "contract logs should exist before cleanup");
@@ -913,15 +938,14 @@ pub async fn test_versioned_scheduled_execution_in_range<S: Storage>(mut storage
     
     // Register scheduled executions at various topoheights
     for reg_topo in 0u64..10 {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([171 + reg_topo as u8; 32])),
-            contract: contract_hash.clone(),
-            kind: ScheduledExecutionKind::TopoHeight(100 + reg_topo),
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 5000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([171 + reg_topo as u8; 32])),
+            contract_hash.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: 100 + reg_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract_hash.clone()), 5000)].into(),
+        ).unwrap();
         
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract_hash,
@@ -1810,7 +1834,7 @@ pub async fn test_event_callbacks_available_at_maximum_topoheight<S: Storage>(mu
     let mut found = std::collections::HashMap::new();
     while let Some(result) = stream.next().await {
         let (listener, cb) = result.context("Failed to read from available callbacks stream")?;
-        found.insert(cb.chunk_id, (listener, cb.max_gas));
+        found.insert(cb.chunk_id, (listener, cb.max_gas().unwrap()));
     }
 
     assert_eq!(found.len(), 3, "Should have 3 active callbacks, got {}", found.len());
@@ -2184,9 +2208,9 @@ pub async fn test_contract_data_lifecycle<S: Storage>(mut storage: S) -> Result<
     let contract = Hash::new([240u8; 32]);
     register_contract(&mut storage, &contract, 0).await?;
 
-    let key = ValueCell::Primitive(Primitive::U64(42));
-    let val_v1 = ValueCell::Primitive(Primitive::U64(100));
-    let val_v2 = ValueCell::Primitive(Primitive::U64(200));
+    let key = OwnedValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(42)));
+    let val_v1 = OwnedValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(100)));
+    let val_v2 = OwnedValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(200)));
 
     // topo 1: key does not exist yet
     let missing = storage.get_contract_data_at_maximum_topoheight_for(&contract, &key, 1).await?;
@@ -2252,9 +2276,9 @@ pub async fn test_contract_data_rewind<S: Storage>(mut storage: S) -> Result<()>
     let contract = Hash::new([241u8; 32]);
     register_contract(&mut storage, &contract, 0).await?;
 
-    let key   = ValueCell::Primitive(Primitive::U64(99));
-    let val_a = ValueCell::Primitive(Primitive::U64(10));
-    let val_b = ValueCell::Primitive(Primitive::U64(20));
+    let key   = OwnedValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(99)));
+    let val_a = OwnedValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(10)));
+    let val_b = OwnedValue::Primitive(Primitive::Integer(PrimitiveInteger::U64(20)));
 
     // topo 3: create val_a
     storage.set_last_contract_data_to(
@@ -2381,15 +2405,14 @@ pub async fn test_scheduled_execution_lifecycle<S: Storage>(mut storage: S) -> R
 
     // Register executions at different registration topoheights, each targeting different execution topoheights
     for (reg_topo, exec_topo) in [(1u64, 10u64), (3, 20), (5, 30), (8, 40)] {
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([1 + reg_topo as u8; 32])),
-            contract: contract.clone(),
-            kind: ScheduledExecutionKind::TopoHeight(exec_topo),
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 1000,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([1 + reg_topo as u8; 32])),
+            contract.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: exec_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract.clone()), 1000)].into(),
+        ).unwrap();
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract, reg_topo, &execution, exec_topo,
         ).await?;
@@ -2430,15 +2453,14 @@ pub async fn test_scheduled_execution_range_query<S: Storage>(mut storage: S) ->
     // Register 6 executions spanning topoheights 1..=6
     for reg_topo in 1u64..=6 {
         let exec_topo = 100 + reg_topo;
-        let execution = ScheduledExecution {
-            hash: Arc::new(Hash::new([254u8; 32])),
-            contract: contract.clone(),
-            kind: ScheduledExecutionKind::TopoHeight(exec_topo),
-            params: vec![],
-            chunk_id: 0,
-            max_gas: 500,
-            gas_sources: Default::default(),
-        };
+        let execution = ScheduledExecution::try_new(
+            Arc::new(Hash::new([254u8; 32])),
+            contract.clone(),
+            0,
+            vec![],
+            ScheduledExecutionKind::TopoHeight { execution_topoheight: exec_topo, registration_topoheight: reg_topo },
+            [(Source::Contract(contract.clone()), 500)].into(),
+        ).unwrap();
         storage.set_contract_scheduled_execution_at_topoheight(
             &contract, reg_topo, &execution, exec_topo,
         ).await?;
@@ -2700,28 +2722,26 @@ pub async fn test_scheduled_execution_prune_keeps_future_execution<S: Storage>(m
     let contract = Hash::new([251u8; 32]);
     register_contract(&mut storage, &contract, 0).await?;
 
-    let future_execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([250u8; 32])),
-        contract: contract.clone(),
-        kind: ScheduledExecutionKind::TopoHeight(100),
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 1000,
-        gas_sources: Default::default(),
-    };
+    let future_execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([250u8; 32])),
+        contract.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight: 100, registration_topoheight: 1 },
+        [(Source::Contract(contract.clone()), 1000)].into(),
+    ).unwrap();
     storage.set_contract_scheduled_execution_at_topoheight(
         &contract, 1, &future_execution, 100,
     ).await?;
 
-    let past_execution = ScheduledExecution {
-        hash: Arc::new(Hash::new([249u8; 32])),
-        contract: contract.clone(),
-        kind: ScheduledExecutionKind::TopoHeight(3),
-        params: vec![],
-        chunk_id: 0,
-        max_gas: 1000,
-        gas_sources: Default::default(),
-    };
+    let past_execution = ScheduledExecution::try_new(
+        Arc::new(Hash::new([249u8; 32])),
+        contract.clone(),
+        0,
+        vec![],
+        ScheduledExecutionKind::TopoHeight { execution_topoheight: 3, registration_topoheight: 2 },
+        [(Source::Contract(contract.clone()), 1000)].into(),
+    ).unwrap();
     storage.set_contract_scheduled_execution_at_topoheight(
         &contract, 2, &past_execution, 3,
     ).await?;
@@ -2744,6 +2764,227 @@ pub async fn test_scheduled_execution_prune_keeps_future_execution<S: Storage>(m
         }
     }
     assert!(found, "future execution must remain indexed by execution topoheight");
+
+    Ok(())
+}
+
+// Add an ordered block and move the chain cache on it
+async fn add_ordered_block<S: Storage>(storage: &mut S, data: &TestData, id: u8, topoheight: TopoHeight) -> Result<Hash> {
+    let hash = Hash::new([id; 32]);
+    let mut header = data.block_header.clone();
+    header.height = topoheight;
+    storage.save_block(
+        Arc::new(header), &[], Default::default(), Difficulty::zero(),
+        0u64.into(), VarUint::from(0u32), 0, Immutable::Owned(hash.clone())
+    ).await?;
+    storage.set_topo_height_for_block(&hash, topoheight).await?;
+    storage.set_metadata_at_topoheight(topoheight, TopoHeightMetadata {
+        block_reward: 0,
+        emitted_supply: 0,
+        total_fees: 0,
+        total_fees_burned: 0,
+        is_side_block: false,
+    }).await?;
+    storage.chain_cache_mut().await?.topoheight = topoheight;
+
+    Ok(hash)
+}
+
+// Verify that the chain is exactly made of these blocks, starting at topoheight 1
+async fn assert_ordered_blocks<S: Storage>(storage: &S, expected: &[&Hash], missing: &[&Hash]) -> Result<()> {
+    for (i, hash) in expected.iter().enumerate() {
+        let topoheight = i as u64 + 1;
+        assert_eq!(storage.get_hash_at_topo_height(topoheight).await?, **hash);
+        assert_eq!(storage.get_topo_height_for_hash(hash).await?, topoheight);
+        assert!(storage.is_block_topological_ordered(hash).await?);
+    }
+
+    for hash in missing {
+        assert!(!storage.is_block_topological_ordered(hash).await?, "block {} must not be ordered", hash);
+    }
+
+    assert!(!storage.has_hash_at_topoheight(expected.len() as u64 + 1).await?);
+    assert_eq!(storage.chain_cache().await.topoheight, expected.len() as u64);
+    Ok(())
+}
+
+pub async fn test_snapshot_wrapper<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+
+    // Not applied: everything is discarded
+    let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+    let second = add_ordered_block(&mut *wrapper, data, 2, 2).await?;
+    assert_ordered_blocks(&*wrapper, &[&first, &second], &[]).await?;
+    drop(wrapper);
+    assert!(!storage.has_snapshot().await?);
+    assert_ordered_blocks(&storage, &[&first], &[&second]).await?;
+
+    let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+    let second = add_ordered_block(&mut *wrapper, data, 2, 2).await?;
+    wrapper.apply().await?;
+    assert!(!storage.has_snapshot().await?);
+    assert_ordered_blocks(&storage, &[&first, &second], &[]).await
+}
+
+pub async fn test_nested_snapshot_wrapper<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+
+    for apply in [false, true] {
+        storage.start_snapshot().await?;
+        let second = add_ordered_block(&mut storage, data, 2, 2).await?;
+
+        // Not applied: only the changes of the outer snapshot stay
+        let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+        let third = add_ordered_block(&mut *wrapper, data, 3, 3).await?;
+        assert_ordered_blocks(&*wrapper, &[&first, &second, &third], &[]).await?;
+        drop(wrapper);
+        assert!(storage.has_snapshot().await?);
+        assert_ordered_blocks(&storage, &[&first, &second], &[&third]).await?;
+
+        // Applied: the outer snapshot has all the changes
+        let mut wrapper = SnapshotWrapper::new(&mut storage, true).await?;
+        let third = add_ordered_block(&mut *wrapper, data, 3, 3).await?;
+        wrapper.apply().await?;
+        assert!(storage.has_snapshot().await?);
+        assert_ordered_blocks(&storage, &[&first, &second, &third], &[]).await?;
+
+        // But only the outer snapshot can write them
+        storage.end_snapshot(apply).await?;
+        if apply {
+            assert_ordered_blocks(&storage, &[&first, &second, &third], &[]).await?;
+        } else {
+            assert_ordered_blocks(&storage, &[&first], &[&second, &third]).await?;
+        }
+    }
+
+    Ok(())
+}
+
+// The blocks cached before the snapshot must not be served once deleted or replaced in it
+pub async fn test_snapshot_replaced_blocks<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+    let second = add_ordered_block(&mut storage, data, 2, 2).await?;
+
+    for apply in [false, true] {
+        assert_ordered_blocks(&storage, &[&first, &second], &[]).await?;
+        assert!(storage.get_block_header_by_hash(&second).await.is_ok());
+
+        storage.start_snapshot().await?;
+
+        // Reorder without deleting first, like a DAG reorg
+        let replacement = add_ordered_block(&mut storage, data, 3, 2).await?;
+        assert_ordered_blocks(&storage, &[&first, &replacement], &[&second]).await?;
+
+        // It must delete the current block, not the one replaced
+        let (deleted, _) = storage.delete_block_at_topoheight(2).await?;
+        assert_eq!(deleted, replacement);
+        assert!(!storage.has_block_with_hash(&replacement).await?);
+        assert!(storage.has_block_with_hash(&second).await?);
+
+        storage.delete_block_by_hash(&second).await?;
+        let replacement = add_ordered_block(&mut storage, data, 4, 2).await?;
+        storage.delete_dag_order_above_topoheight(1).await?;
+        assert!(!storage.has_hash_at_topoheight(2).await?);
+        assert!(storage.get_hash_at_topo_height(2).await.is_err());
+        storage.set_topo_height_for_block(&replacement, 2).await?;
+        assert_ordered_blocks(&storage, &[&first, &replacement], &[&second]).await?;
+        assert!(!storage.has_block_with_hash(&second).await?);
+        assert!(storage.get_block_header_by_hash(&second).await.is_err());
+
+        storage.end_snapshot(apply).await?;
+        if apply {
+            assert_ordered_blocks(&storage, &[&first, &replacement], &[&second]).await?;
+            assert!(!storage.has_block_with_hash(&second).await?);
+            assert!(storage.get_block_header_by_hash(&second).await.is_err());
+        }
+    }
+
+    Ok(())
+}
+
+// Used by the chain sync: the storage is released between each block
+pub async fn test_rw_snapshot_wrapper<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    let first = add_ordered_block(&mut storage, data, 1, 1).await?;
+    let storage = RwLock::new(storage);
+
+    for (has_outer, apply) in [(false, false), (true, false), (true, true), (false, true)] {
+        if has_outer {
+            storage.write().await.start_snapshot().await?;
+        }
+
+        let wrapper = RwSnapshotWrapper::new(&storage);
+        let second = add_ordered_block(&mut *wrapper.lock().await?, data, 2, 2).await?;
+        assert_ordered_blocks(&*storage.read().await, &[&first], &[&second]).await?;
+
+        let third = {
+            let mut guard = wrapper.lock().await?;
+            let mut nested = SnapshotWrapper::new(&mut *guard, true).await?;
+            let third = add_ordered_block(&mut *nested, data, 3, 3).await?;
+            nested.apply().await?;
+            assert_ordered_blocks(&*guard, &[&first, &second, &third], &[]).await?;
+            third
+        };
+        assert_ordered_blocks(&*storage.read().await, &[&first], &[&second, &third]).await?;
+
+        wrapper.end(apply).await?;
+
+        let mut storage = storage.write().await;
+        if apply {
+            assert_ordered_blocks(&*storage, &[&first, &second, &third], &[]).await?;
+        } else {
+            assert_ordered_blocks(&*storage, &[&first], &[&second, &third]).await?;
+        }
+
+        // Nothing has been written if there is another snapshot
+        assert_eq!(storage.has_snapshot().await?, has_outer);
+        if has_outer {
+            storage.end_snapshot(false).await?;
+            assert_ordered_blocks(&*storage, &[&first], &[&second, &third]).await?;
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn test_snapshot_event_listeners<S: Storage>(mut storage: S) -> Result<()> {
+    let contracts = [Hash::new([1; 32]), Hash::new([2; 32])];
+    for contract in &contracts {
+        register_contract(&mut storage, contract, 0).await?;
+    }
+
+    // The next contract has a listener on disk, while the first one has it in the snapshot
+    let [first, second] = &contracts;
+    let callback = EventCallbackRegistration::new(0, 1000, Source::Contract(first.clone()));
+    storage.set_last_contract_event_callback(second, 7, first, Versioned::new(Some(callback.clone()), None), 1).await?;
+    storage.start_snapshot().await?;
+    storage.set_last_contract_event_callback(first, 7, second, Versioned::new(Some(callback), None), 2).await?;
+
+    for (contract, listener) in [(first, second), (second, first)] {
+        let stream = storage.get_listeners_for_contract_events(contract, 0, 10).await?;
+        pin_mut!(stream);
+        let (event_id, found, _) = stream.next().await
+            .context("listener not found")??;
+        assert_eq!((event_id, &found), (7, listener));
+        assert!(stream.next().await.is_none());
+    }
+
+    Ok(())
+}
+
+// Reloading the caches in a snapshot must not change those of the storage
+pub async fn test_snapshot_reloaded_caches<S: Storage>(mut storage: S, data: &TestData) -> Result<()> {
+    add_ordered_block(&mut storage, data, 1, 1).await?;
+
+    storage.start_snapshot().await?;
+    add_ordered_block(&mut storage, data, 2, 2).await?;
+    storage.set_pruned_topoheight(Some(1)).await?;
+    storage.clear_objects_cache().await?;
+    assert_eq!(storage.count_blocks().await?, 2);
+    assert_eq!(storage.get_pruned_topoheight().await?, Some(1));
+
+    storage.end_snapshot(false).await?;
+    assert_eq!(storage.count_blocks().await?, 1);
+    assert_eq!(storage.get_pruned_topoheight().await?, None);
 
     Ok(())
 }

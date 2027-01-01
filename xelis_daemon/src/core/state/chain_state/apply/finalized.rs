@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
 };
 use log::{debug, trace, warn};
-use indexmap::{IndexSet};
+use indexmap::IndexSet;
 use xelis_common::{
     account::{BalanceType, VersionedBalance, VersionedNonce},
     asset::VersionedAssetData,
@@ -250,15 +250,21 @@ impl<'a> FinalizedChainState<'a> {
         for (key, assets) in self.contract_manager.tracker.aggregated_transfers.iter() {
             for (asset, amount) in assets {
                 trace!("Transfering {} {} to {} at topoheight {}", amount, asset, key.as_address(storage.is_mainnet()), self.topoheight);
-                let receiver_balance = match self.receiver_balances.entry(Cow::Borrowed(&key)).or_insert_with(HashMap::new).entry(Cow::Borrowed(asset)) {
+                let version = match self.receiver_balances.entry(Cow::Borrowed(key)).or_default().entry(Cow::Borrowed(asset)) {
                     Entry::Occupied(o) => o.into_mut(),
                     Entry::Vacant(e) => {
-                        let (version, _) = storage.get_new_versioned_balance(&key, &asset, self.topoheight).await?;
+                        let (version, _) = storage.get_new_versioned_balance(key, asset, self.topoheight).await?;
                         e.insert(version)
                     }
-                }.get_mut_balance().computable()?;
+                };
 
-                *receiver_balance += *amount;
+                // Preserve the post-spend balance for queued transactions before the first input.
+                if version.get_balance_type() == BalanceType::Output {
+                    version.set_output_balance(Some(version.get_balance().clone()));
+                    version.set_balance_type(BalanceType::Both);
+                }
+
+                version.add_plaintext_to_balance(*amount)?;
             }
         }
 
@@ -270,11 +276,11 @@ impl<'a> FinalizedChainState<'a> {
 
         // Apply all scheduled executions at their topoheight
         debug!("applying scheduled executions at topoheights");
-        for hash in self.contract_manager.executions.at_topoheight {
-            let execution = self.contract_manager.executions.executions.get(&hash)
+        for execution_hash in self.contract_manager.executions.at_topoheight {
+            let execution = self.contract_manager.executions.executions.get(&execution_hash)
                 .ok_or(BlockchainError::ScheduledExecutionNotFound)?;
 
-            if let ScheduledExecutionKind::TopoHeight(execution_topoheight) = execution.kind {
+            if let ScheduledExecutionKind::TopoHeight { execution_topoheight, .. } = execution.kind {
                 trace!("storing scheduled execution of contract {} with caller {} at topoheight {}", execution.contract, execution.hash, self.topoheight);
                 storage.set_contract_scheduled_execution_at_topoheight(&execution.contract, self.topoheight, &execution, execution_topoheight).await?;
             } else {

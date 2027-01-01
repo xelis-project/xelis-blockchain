@@ -1,8 +1,7 @@
-use std::hash::Hasher;
 
 use xelis_vm::{
-    impl_opaque,
-    traits::{DynEq, DynHash, Serializable},
+    Heap,
+    traits::DynSerializable,
     VMContext,
     EnvironmentError,
     FnInstance,
@@ -24,76 +23,54 @@ use crate::{
         elgamal::{PedersenCommitment, PublicKey},
         proofs::CommitmentEqProof
     },
-    serializer::*
+    serializer::{Error as SerializationError, *},
 };
 
-impl_opaque!("CommitmentEqualityProof", CommitmentEqProof, json);
-impl_opaque!("CommitmentEqualityProof", CommitmentEqProof);
-
-impl DynEq for CommitmentEqProof {
-    fn is_equal(&self, _: &dyn DynEq) -> bool {
-        false
+impl DynSerializable for CommitmentEqProof {
+    fn get_size(&self) -> Result<usize, SerializationError> {
+        Ok(self.size())
     }
 
-    fn as_eq(&self) -> &dyn DynEq {
-        self
-    }
-}
-
-impl DynHash for CommitmentEqProof {
-    fn dyn_hash(&self, _: &mut dyn Hasher) {}
-
-    fn is_hashable(&self) -> bool {
-        false
+    fn serialize(&self, buffer: &mut Vec<u8>) -> Result<usize, SerializationError> {
+        let start = buffer.len();
+        let mut writer = Writer::new(&mut *buffer);
+        COMMITMENT_EQUALITY_PROOF_OPAQUE_ID.write(&mut writer)?;
+        self.write(&mut writer)?;
+        Ok(buffer.len() - start)
     }
 }
 
-impl Serializable for CommitmentEqProof {
-    fn get_size(&self) -> usize {
-        self.size()
-    }
-
-    fn is_serializable(&self) -> bool {
-        true
-    }
-
-    fn serialize(&self, buffer: &mut Vec<u8>) -> usize {
-        let mut writer = Writer::new(buffer);
-        writer.write_u8(COMMITMENT_EQUALITY_PROOF_OPAQUE_ID);
-        self.write(&mut writer);
-        writer.total_write()
-    }
-}
-
-pub fn commitment_eq_proof_verify(zelf: FnInstance, mut params: FnParams, _: &ModuleMetadata<'_>, _: &mut VMContext) -> FnReturnType<ContractMetadata> {
-    let source_pubkey = PublicKey::from_point(
-        params[0]
-            .as_mut()
-            .as_opaque_type_mut::<OpaqueRistrettoPoint>()?
-            .decompressed()?
-            .clone()
-    );
-    let ciphertext = params[1]
-        .as_mut()
-        .as_opaque_type_mut::<CiphertextCache>()?
-        .decompressed()
-        .map_err(|e| EnvironmentError::Any(e.into()))?
-        .clone();
-    let commitment = PedersenCommitment::from_point(
-        params[2]
-            .as_mut()
-            .as_opaque_type_mut::<OpaqueRistrettoPoint>()?
-            .decompressed()?
-            .clone()
-    );
-    let transcript: &mut OpaqueTranscript = params[3]
-        .as_mut()
-        .as_opaque_type_mut()?;
-
+pub fn commitment_eq_proof_verify(zelf: FnInstance, params: FnParams<'_>, _: &ModuleMetadata<'_>, _: &mut VMContext, heap: &mut Heap) -> FnReturnType<ContractMetadata> {
     let zelf = zelf?;
-    let zelf: &CommitmentEqProof = zelf.as_opaque_type()?;
-    let valid = zelf.verify(&source_pubkey, &ciphertext, &commitment, &mut transcript.0)
-        .is_ok();
+    heap.with_value(zelf, |zelf, heap| {
+        let source_pubkey = PublicKey::from_point(
+            params[0]
+                .as_mut(heap)
+                .as_opaque_type_mut::<OpaqueRistrettoPoint>()?
+                .decompressed()?
+                .clone()
+        );
+        let ciphertext = params[1]
+            .as_mut(heap)
+            .as_opaque_type_mut::<CiphertextCache>()?
+            .decompressed()
+            .map_err(|e| EnvironmentError::Any(SerializationError::new(e)))?
+            .clone();
+        let commitment = PedersenCommitment::from_point(
+            params[2]
+                .as_mut(heap)
+                .as_opaque_type_mut::<OpaqueRistrettoPoint>()?
+                .decompressed()?
+                .clone()
+        );
+        let transcript: &mut OpaqueTranscript = params[3]
+            .as_mut(heap)
+            .as_opaque_type_mut()?;
 
-    Ok(SysCallResult::Return(Primitive::Boolean(valid).into()))
+        let zelf: &CommitmentEqProof = zelf.as_opaque_type()?;
+        let valid = zelf.verify(&source_pubkey, &ciphertext, &commitment, &mut transcript.0)
+            .is_ok();
+
+        Ok(SysCallResult::Return(Primitive::Boolean(valid).into()))
+    })
 }

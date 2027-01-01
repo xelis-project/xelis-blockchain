@@ -1,5 +1,8 @@
 pub mod rpc;
 pub mod getwork;
+mod events;
+
+pub use events::{RpcEvent, RpcEventBatch, RpcEventWorker, RPC_EVENT_CHANNEL_CAPACITY};
 
 use crate::core::{
     blockchain::Blockchain,
@@ -222,6 +225,7 @@ impl<S: Storage> DaemonRpcServer<S> {
         }
 
         if let Some(getwork) = &self.getwork {
+            getwork.get_handler().stop().await;
             if let Err(e) = getwork.clear_connections().await {
                 error!("Error while clearing GetWork WebSocket connections: {}", e);
             }

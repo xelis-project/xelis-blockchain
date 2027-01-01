@@ -5,7 +5,16 @@ use serde::{Deserialize, Serialize};
 use crate::{
     block::TopoHeight,
     crypto::Hash,
-    serializer::{Reader, ReaderError, Serializer, Writer},
+    serializer::{
+        DecodeError,
+        Error as SerializationError,
+        Readable,
+        Reader,
+        ReaderError,
+        Serializer,
+        Writable,
+        Writer,
+    },
     versioned::Versioned
 };
 
@@ -94,41 +103,43 @@ impl AssetOwner {
 }
 
 impl Serializer for AssetOwner {
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            Self::None => {
-                writer.write_u8(0);
-            },
-            Self::Creator { contract, id } => {
-                writer.write_u8(1);
-                contract.write(writer);
-                id.write(writer);
-            },
-            Self::Owner { origin, origin_id, owner } => {
-                writer.write_u8(2);
-                origin.write(writer);
-                origin_id.write(writer);
-                owner.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                Self::None => 0u8.write(writer),
+                Self::Creator { contract, id } => {
+                    1u8.write(writer)?;
+                    contract.write(writer)?;
+                    id.write(writer)
+                },
+                Self::Owner { origin, origin_id, owner } => {
+                    2u8.write(writer)?;
+                    origin.write(writer)?;
+                    origin_id.write(writer)?;
+                    owner.write(writer)
+                }
             }
-        }
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        match reader.read_u8()? {
-            0 => Ok(Self::None),
-            1 => {
-                let contract = reader.read()?;
-                let id = reader.read()?;
-                Ok(Self::Creator { contract, id })
-            },
-            2 => {
-                let origin = reader.read()?;
-                let origin_id = reader.read()?;
-                let owner = reader.read()?;
-                Ok(Self::Owner { origin, origin_id, owner })
-            },
-            _ => Err(ReaderError::InvalidValue)
-        }
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            match u8::read(reader)? {
+                0 => Ok(Self::None),
+                1 => {
+                    let contract = Hash::read(reader)?;
+                    let id = u64::read(reader)?;
+                    Ok(Self::Creator { contract, id })
+                },
+                2 => {
+                    let origin = Hash::read(reader)?;
+                    let origin_id = u64::read(reader)?;
+                    let owner = Hash::read(reader)?;
+                    Ok(Self::Owner { origin, origin_id, owner })
+                },
+                tag => Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown asset owner tag {tag}")))
+            }
+        })
     }
 
     fn size(&self) -> usize {
@@ -178,29 +189,31 @@ impl MaxSupplyMode {
 }
 
 impl Serializer for MaxSupplyMode {
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            Self::None => {
-                writer.write_u8(0);
-            },
-            Self::Fixed(max) => {
-                writer.write_u8(1);
-                max.write(writer);
-            },
-            Self::Mintable(max) => {
-                writer.write_u8(2);
-                max.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            match self {
+                Self::None => 0u8.write(writer),
+                Self::Fixed(max) => {
+                    1u8.write(writer)?;
+                    max.write(writer)
+                },
+                Self::Mintable(max) => {
+                    2u8.write(writer)?;
+                    max.write(writer)
+                }
             }
-        }
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        match reader.read_u8()? {
-            0 => Ok(Self::None),
-            1 => Ok(Self::Fixed(reader.read_u64()?)),
-            2 => Ok(Self::Mintable(reader.read_u64()?)),
-            _ => Err(ReaderError::InvalidValue)
-        }
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            match u8::read(reader)? {
+                0 => Ok(Self::None),
+                1 => Ok(Self::Fixed(u64::read(reader)?)),
+                2 => Ok(Self::Mintable(u64::read(reader)?)),
+                tag => Err(SerializationError::new(DecodeError::InvalidValue).context(format!("unknown maximum supply mode tag {tag}")))
+            }
+        })
     }
 }
 
@@ -264,22 +277,26 @@ impl AssetData {
 }
 
 impl Serializer for AssetData {
-    fn write(&self, writer: &mut Writer) {
-        self.decimals.write(writer);
-        self.name.write(writer);
-        self.ticker.write(writer);
-        self.max_supply.write(writer);
-        self.owner.write(writer);
+    fn write<'ty, 'r, W: Writable>(&self, writer: &mut Writer<'ty, 'r, W>) -> Result<(), SerializationError> {
+        writer.write_with_context::<Self>(|writer| {
+            self.decimals.write(writer)?;
+            self.name.write(writer)?;
+            self.ticker.write(writer)?;
+            self.max_supply.write(writer)?;
+            self.owner.write(writer)
+        })
     }
 
-    fn read(reader: &mut Reader) -> Result<Self, ReaderError> {
-        let decimals = reader.read()?;
-        let name = reader.read()?;
-        let ticker = reader.read()?;
-        let max_supply = reader.read()?;
-        let owner = reader.read()?;
+    fn read<'ty, 'r, R: Readable>(reader: &mut Reader<'ty, 'r, R>) -> Result<Self, ReaderError> {
+        reader.read_with_context(|reader| {
+            let decimals = u8::read(reader)?;
+            let name = String::read(reader)?;
+            let ticker = String::read(reader)?;
+            let max_supply = MaxSupplyMode::read(reader)?;
+            let owner = AssetOwner::read(reader)?;
 
-        Ok(Self::new(decimals, name, ticker, max_supply, owner))
+            Ok(Self::new(decimals, name, ticker, max_supply, owner))
+        })
     }
 
     fn size(&self) -> usize {

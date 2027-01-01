@@ -201,6 +201,8 @@ pub const PEER_PEERS_CACHE_SIZE: usize = 1024;
 pub const PEER_BLOCK_CACHE_SIZE: usize = 1024;
 // Peer packet channel size
 pub const PEER_PACKET_CHANNEL_SIZE: usize = 1024;
+// Reserved block announcement channel size, prioritized by each peer's writer.
+pub const PEER_BLOCK_BROADCAST_CHANNEL_SIZE: usize = 64;
 // Peer timeout for packet channel
 // Millis
 pub const PEER_SEND_BYTES_TIMEOUT: u64 = 3_000;
@@ -259,13 +261,13 @@ const HARD_FORKS: [HardFork; 8] = [
         // Expected date: around 26/07/2026
         height: 6909122,
         version: BlockVersion::V7,
-        changelog: "Emergency hard fork",
+        changelog: "Smart Contracts improvements",
         version_requirement: Some(">=1.24.0")
     }
 ];
 
 // Testnet / Stagenet / Devnet hard forks
-const OTHERS_NETWORK_HARD_FORKS: [HardFork; 7] = [
+const OTHERS_NETWORK_HARD_FORKS: [HardFork; 8] = [
     HardFork {
         height: 0,
         version: BlockVersion::V0,
@@ -307,6 +309,12 @@ const OTHERS_NETWORK_HARD_FORKS: [HardFork; 7] = [
         version: BlockVersion::V6,
         changelog: "BlockDAG improvements",
         version_requirement: Some(">=1.22.0")
+    },
+    HardFork {
+        height: 35,
+        version: BlockVersion::V7,
+        changelog: "Smart Contracts improvements",
+        version_requirement: Some(">=1.24.0")
     }
 ];
 
@@ -314,7 +322,7 @@ const OTHERS_NETWORK_HARD_FORKS: [HardFork; 7] = [
 const DEV_NET_HARD_FORKS: [HardFork; 1] = [
     HardFork {
         height: 0,
-        version: BlockVersion::V6,
+        version: BlockVersion::V7,
         changelog: "Initial version for devnet with all features enabled",
         version_requirement: None
     }
